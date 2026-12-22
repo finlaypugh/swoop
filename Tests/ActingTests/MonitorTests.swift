@@ -349,6 +349,13 @@ final class MonitorTests: XCTestCase {
         XCTAssertFalse(isOwn([marker, dock, other, panel], x: 150))
         XCTAssertFalse(isOwn([], x: 150))
 
+        // Under Swoop's own marker, and past the Dock's see-through window.
+        func front(_ windows: [ScreenWindow]) -> Int? {
+            ScreenWindow.front(at: CGPoint(x: 150, y: 150), except: 5, windows: windows, display: display)?.number
+        }
+        XCTAssertEqual(front([marker, dock, other]), 4)
+        XCTAssertNil(front([marker, dock]))
+
         // Swoop itself keeps away from its windows even when they are covered, and when it cannot tell.
         let inside = CGPoint(x: 150, y: 150)
         func mayTouch(_ place: CGPoint?, _ windows: [ScreenWindow]?) -> Bool {

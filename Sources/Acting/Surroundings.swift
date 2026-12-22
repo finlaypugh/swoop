@@ -15,6 +15,8 @@ protocol Surroundings: Sendable {
     /// True when a click or scroll there could reach one of Swoop's own windows, or when that cannot be told.
     /// Without a point: where the pointer is.
     func isSwoop(at point: ScreenPoint?) async -> Bool
+    /// What a click there would hit, in any window of any app.
+    func clickPlace(at point: ScreenPoint) async -> ClickPlace
     /// Known limit: a panel that takes the keys without its app coming to the front, such as Spotlight, is not seen.
     func keyTarget() async -> KeyTarget
 }
@@ -34,6 +36,8 @@ struct LiveSurroundings: Surroundings {
                 windows: ScreenWindow.onScreen())
         }
     }
+
+    func clickPlace(at point: ScreenPoint) async -> ClickPlace { await ClickPlace.read(at: point) }
 
     func keyTarget() async -> KeyTarget {
         await MainActor.run {
@@ -88,6 +92,17 @@ struct ScreenWindow: Equatable, Sendable {
         var count: UInt32 = 0
         guard CGGetDisplaysWithPoint(point, 1, &display, &count) == .success, count > 0 else { return nil }
         return CGDisplayBounds(display)
+    }
+
+    /// The window of another process than the given one that a click at the point goes to, as far as can be told.
+    static func front(
+        at point: CGPoint, except processID: Int32, windows: [ScreenWindow], display: CGRect?
+    ) -> ScreenWindow? {
+        windows.first { window in
+            guard window.processID != processID, window.frame.contains(point) else { return false }
+            guard window.layer > 0, let display else { return true }
+            return !window.frame.contains(display)
+        }
     }
 
     /// True when a click at the point goes to one of the given windows of the given process.

@@ -19,6 +19,10 @@ public enum ActingError: Error, Equatable, LocalizedError {
     case secureInputActive
     /// The action would have gone to one of Swoop's own windows, or that could not be ruled out.
     case ownWindow
+    /// There is a password field at the place of the click.
+    case passwordField
+    /// It could not be found out what is at the place of the click, so it may be a password field.
+    case placeUnreadable
     /// The app in front is not the one that was checked, or it is unknown which app is there.
     case focusChanged
     /// macOS does not let Swoop send input.
@@ -47,6 +51,8 @@ public enum ActingError: Error, Equatable, LocalizedError {
         case .practiceModeChanged: return "Not finished, because practice mode was switched."
         case .secureInputActive: return "Secure keyboard entry is on, which hides Escape, so Swoop will not act."
         case .ownWindow: return "Swoop does not act where one of its own windows is, or may be."
+        case .passwordField: return "There is a password field there, so Swoop did not click."
+        case .placeUnreadable: return "Swoop could not check what is there, so it did not click."
         case .focusChanged: return "Another app came to the front, so Swoop sent no more keys."
         case .inputNotAllowed: return "Swoop needs Accessibility permission to use the mouse and keyboard."
         case .unsupportedKey(let key): return "Swoop cannot press the key \"\(key)\" with this keyboard layout."

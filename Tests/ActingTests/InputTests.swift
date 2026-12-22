@@ -133,6 +133,55 @@ final class InputTests: XCTestCase {
         }
     }
 
+    func testNoClickOnAPasswordFieldOrAnUnreadablePlace() async {
+        let cases: [(ClickPlace, ActingError)] = [
+            (.passwordField, .passwordField), (.unreadable, .placeUnreadable),
+        ]
+        for (place, expected) in cases {
+            for button in [MouseButton.left, .right] {
+                let rig = Rig()
+                rig.surroundings.setPlace(place)
+                await assertThrows(expected, rig, .click(at: point, button: button, count: 2))
+                XCTAssertEqual(rig.poster.events, [.mouseMoved(to: point)])
+            }
+        }
+        // One that appears after the first click of two.
+        let hook = OSAllocatedUnfairLock<FakeSurroundings?>(initialState: nil)
+        let rig = Rig(onPost: { if $0 == 3 { hook.withLock { $0 }?.setPlace(.passwordField) } })
+        hook.withLock { $0 = rig.surroundings }
+        await assertThrows(.passwordField, rig, .click(at: point, button: .left, count: 2))
+        XCTAssertEqual(rig.poster.events.count, 3)
+    }
+
+    func testAStopWhileThePlaceIsReadPreventsTheClick() async {
+        let gate = openGate()
+        let rig = Rig(gate: gate)
+        // Two questions about Swoop's own windows come first, for the move and for the press.
+        rig.surroundings.setHook { if $0 == 3 { gate.stop() } }
+        await assertThrows(.stopped, rig, .click(at: point, button: .left, count: 1))
+        XCTAssertEqual(rig.poster.events, [.mouseMoved(to: point)])
+    }
+
+    func testWhatCountsAsAPasswordField() {
+        /// Elements are numbers, and each lies inside the next one.
+        func judge(secure: Int?, unreadable: Int? = nil, last: Int, isCutOff: Bool = false) -> ClickPlace {
+            ClickPlace.judge(
+                0, isSecure: { $0 == unreadable ? nil : $0 == secure },
+                parent: { $0 < last ? .value($0 + 1) : (isCutOff ? .failed : .nothing) })
+        }
+        XCTAssertEqual(judge(secure: nil, last: 3), .harmless)
+        XCTAssertEqual(judge(secure: nil, last: 100), .harmless)
+        XCTAssertEqual(judge(secure: 0, last: 3), .passwordField)
+        XCTAssertEqual(judge(secure: 2, last: 3), .passwordField)
+        XCTAssertEqual(judge(secure: nil, unreadable: 0, last: 3), .unreadable)
+        XCTAssertEqual(judge(secure: nil, last: 1, isCutOff: true), .unreadable)
+
+        XCTAssertEqual(ClickPlace.isSecure([.value("AXSecureTextField"), .failed]), true)
+        XCTAssertEqual(ClickPlace.isSecure([.nothing, .value("AXSecureTextField")]), true)
+        XCTAssertEqual(ClickPlace.isSecure([.nothing, .value("AXButton")]), false)
+        XCTAssertNil(ClickPlace.isSecure([.failed, .value("AXTextField")]))
+    }
+
     func testNoQuestionIsAskedWhileModifiersAreHeld() async throws {
         let poster = OSAllocatedUnfairLock<RecordingPoster?>(initialState: nil)
         let rig = Rig()

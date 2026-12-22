@@ -295,6 +295,12 @@ public final class InputPerformer: Sendable {
             let up = try poster.prepare(.mouseUp(button: button, at: point, clickState: clickState))
             await settle()
             try await mouseCheckpoint(at: point, run)
+            switch await surroundings.clickPlace(at: point) {
+            case .harmless: break
+            case .passwordField: throw ActingError.passwordField
+            case .unreadable: throw ActingError.placeUnreadable
+            }
+            try checkpoint(run)
             down.post()
             defer { up.post() }
             await settle()

@@ -81,6 +81,7 @@ final class FakeSurroundings: Surroundings {
         var ownFrame: ScreenRect?
         var pointer = ScreenPoint(x: 3_000, y: 3_000)
         var target = KeyTarget.app(processID: 7, bundleID: "test.front")
+        var place = ClickPlace.harmless
         var questions = 0
         var hook: (@Sendable (Int) -> Void)?
     }
@@ -94,6 +95,7 @@ final class FakeSurroundings: Surroundings {
 
     func setOwnFrame(_ frame: ScreenRect?) { state.withLock { $0.ownFrame = frame } }
     func setPointer(_ place: ScreenPoint) { state.withLock { $0.pointer = place } }
+    func setPlace(_ place: ClickPlace) { state.withLock { $0.place = place } }
     func setTarget(_ new: KeyTarget) { state.withLock { $0.target = new } }
     /// Runs while the performer waits for an answer, and is told how many questions there were so far.
     func setHook(_ hook: @escaping @Sendable (Int) -> Void) { state.withLock { $0.hook = hook } }
@@ -103,6 +105,11 @@ final class FakeSurroundings: Surroundings {
     func isSwoop(at point: ScreenPoint?) async -> Bool {
         ask()
         return state.withLock { $0.ownFrame?.contains(point ?? $0.pointer) ?? false }
+    }
+
+    func clickPlace(at point: ScreenPoint) async -> ClickPlace {
+        ask()
+        return state.withLock { $0.place }
     }
 
     func keyTarget() async -> KeyTarget {
