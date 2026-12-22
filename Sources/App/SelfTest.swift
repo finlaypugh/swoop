@@ -1,6 +1,8 @@
 import Foundation
+import SwoopCore
+import SwoopShared
 
-/// Checks that the packaged app is put together correctly. The task that assembles the app adds checks of its modules.
+/// Checks that the packaged app is put together correctly. Also a few checks that need no permission.
 enum SelfTest {
     /// Info.plist entries without which macOS refuses the app a permission.
     static let requiredTexts = ["NSMicrophoneUsageDescription", "NSSpeechRecognitionUsageDescription"]
@@ -13,6 +15,19 @@ enum SelfTest {
         if info["LSUIElement"] as? Bool != true { problems.append("LSUIElement is not set") }
         for key in requiredTexts where (info[key] as? String ?? "").isEmpty {
             problems.append("\(key) is missing")
+        }
+        return problems
+    }
+
+    /// Checks that reading and judging commands works in the packaged app. Nothing is read from the screen or sent.
+    static func moduleProblems() -> [String] {
+        var problems: [String] = []
+        var reader = ReplyReader()
+        if reader.read(#"{"cmd":"done"}"#) != .command(.done(nil)) { problems.append("a reply could not be read") }
+        if InstantCommands.action(for: "scroll down") == nil { problems.append("instant commands do not work") }
+        let screen = ScreenSnapshot(isAccessibilityAvailable: false, isSecureInputActive: false, isComplete: false)
+        if case .run = StepGate().check(instant: .type(text: "x"), now: screen) {
+            problems.append("typing is allowed with no app known to be in front")
         }
         return problems
     }

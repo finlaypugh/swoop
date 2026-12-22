@@ -1,0 +1,620 @@
+import Foundation
+import SwoopActing
+import SwoopBrain
+import SwoopCore
+import SwoopSeeing
+import SwoopShared
+
+/// The task loop: takes the user's request, looks, asks the model, has every command checked, and acts.
+///
+/// Rules it keeps:
+/// - Every action goes through the task's one `StepGate`, judged on a snapshot taken just before. Only `.run` is run.
+/// - `ModelRequest.text` holds the user's words or fixed words of Swoop's, never anything from the screen.
+/// - Nothing runs while a question is open or the task is paused.
+/// - In practice mode nothing is handed to the mouse and keyboard at all.
+/// - After any await, a task that was stopped or replaced does nothing more.
+@MainActor
+final class TaskCoordinator: AssistantControlling {
+    /// Most requests to the model in one task.
+    static let maxRounds = 20
+    /// Failed attempts in a row after which the task is given up. The model is changed after two.
+    static let maxFailures = 4
+
+    static let performedText = "The commands were carried out. Here is the screen now. Send done if the task is finished."
+    static let lookText = "Here is the screen now."
+    static let practiceText = "Practice mode: nothing is really done. Carry on as if the step worked, or send done."
+    static let refusedText = "Swoop did not carry out the last command, because it is not allowed or the screen changed."
+    static let brokenText = "The last reply could not be read. Reply only with command lines. Here is the screen now."
+    static let failedText = "The last step failed, and part of it may have been done. Look before going on."
+    static let resumedText = "The user used the mouse or keyboard, so the task paused, and has now resumed. "
+        + "Part of the last step may not have been done. Look before going on."
+
+    /// One task.
+    private final class Run {
+        let request: String
+        let gate = StepGate()
+        var practice: Bool
+        var session: (any ActionSession)?
+        var steps: [TaskStep] = []
+        var practised: [String] = []
+        var said: String?
+        var rounds = 0
+        var failures = 0
+        var wantsImage = false
+        var isPaused = false
+        var pauses = 0
+        var resumeMark: StopGate.Mark?
+        /// The question on screen, and its answer.
+        var question: UUID?
+        var answer = false
+        /// The loop, waiting for an answer or for Resume. False when the task is over.
+        var waiter: CheckedContinuation<Bool, Never>?
+
+        init(request: String, practice: Bool) {
+            self.request = request
+            self.practice = practice
+        }
+    }
+
+    /// How a step or a reply ended.
+    private enum Outcome {
+        /// The next command of the reply may run.
+        case carryOn
+        /// Drop the rest of the reply and ask again, with these words.
+        case again(String)
+        /// An attempt failed. Ask again, or give up.
+        case failure(String, String)
+        /// The task is over, or a newer one has taken its place.
+        case over
+    }
+
+    private weak var presenter: (any AssistantPresenting)?
+    private let screen: any ScreenReading
+    private let model: any AssistantModel
+    private let hands: any AssistantHands
+    private let monitor: any InterruptMonitoring
+    private let holdKeyModifiers: Set<KeyModifier>
+    private let settle: @Sendable () async -> Void
+
+    private var router = ModelRouter()
+    private var isPracticeMode = false
+    private var isMonitoring = false
+    private var current: Run?
+    private var cleanup: Task<Void, Never>?
+    /// The latest task's work, so that tests can wait for it.
+    private(set) var work: Task<Void, Never>?
+
+    init(
+        presenter: any AssistantPresenting,
+        screen: any ScreenReading,
+        model: any AssistantModel,
+        hands: any AssistantHands,
+        monitor: any InterruptMonitoring,
+        holdKeyModifiers: Set<KeyModifier>,
+        settle: @escaping @Sendable () async -> Void = { try? await Task.sleep(for: .milliseconds(300)) }
+    ) {
+        self.presenter = presenter
+        self.screen = screen
+        self.model = model
+        self.hands = hands
+        self.monitor = monitor
+        self.holdKeyModifiers = holdKeyModifiers
+        self.settle = settle
+    }
+
+    var isRunning: Bool { current != nil }
+
+    // MARK: From the user
+
+    func submit(_ text: String) {
+        if let old = current { end(old, with: .idle) }
+        // Taken now, so that a stop from here on keeps the task from ever acting.
+        let mark = hands.mark
+        if let problem = startMonitoring() {
+            presenter?.show(status: .failed(problem))
+            return
+        }
+        let run = Run(request: text, practice: isPracticeMode)
+        do {
+            run.session = try hands.begin(since: mark)
+        } catch {
+            presenter?.show(status: .failed(Self.message(error)))
+            return
+        }
+        current = run
+        presenter?.show(status: .thinking)
+        let earlier = cleanup
+        work = Task { [weak self] in
+            await earlier?.value
+            await self?.perform(run)
+        }
+    }
+
+    func confirm(_ id: UUID, approved: Bool) {
+        guard let run = current, run.question == id, let waiter = run.waiter else {
+            if current == nil { presenter?.show(status: .idle) }
+            return
+        }
+        run.question = nil
+        run.answer = approved
+        run.waiter = nil
+        presenter?.show(status: .thinking)
+        waiter.resume(returning: true)
+    }
+
+    func stop() {
+        if let run = current {
+            end(run, with: .finished("Stopped."))
+        } else {
+            hands.stop()
+            presenter?.show(status: .idle)
+        }
+    }
+
+    func resume() {
+        guard let run = current, run.isPaused, let mark = run.resumeMark else {
+            if current == nil { presenter?.show(status: .idle) }
+            return
+        }
+        do {
+            run.session = try hands.begin(since: mark)
+        } catch {
+            end(run, with: .failed(Self.message(error)))
+            return
+        }
+        run.isPaused = false
+        presenter?.show(status: .thinking)
+        let waiter = run.waiter
+        run.waiter = nil
+        waiter?.resume(returning: true)
+    }
+
+    func setModelChoice(_ choice: ModelChoice) {
+        router.setChoice(choice)
+        if case .fixed(let tier) = choice { model.prepare(tier: tier) }
+    }
+
+    func setPracticeMode(_ on: Bool) {
+        isPracticeMode = on
+        // A task that was ever practised stays practised: its earlier steps never happened.
+        if on { current?.practice = true }
+        hands.setPracticeMode(on)
+    }
+
+    // MARK: Interrupts
+
+    func interrupted(_ interrupt: UserInterrupt) {
+        if interrupt == .monitoringLost { isMonitoring = false }
+        guard let run = current else { return }
+        switch interrupt {
+        case .stop:
+            end(run, with: .finished("Stopped."))
+        case .monitoringLost:
+            end(run, with: .failed("Swoop can no longer see double Escape, so it stopped."))
+        case .userInput:
+            // Moving to the question's buttons is how it gets answered, and nothing runs meanwhile.
+            if run.question == nil { pause(run) }
+        }
+    }
+
+    private func startMonitoring() -> String? {
+        if isMonitoring { return nil }
+        do {
+            try monitor.start { [weak self] interrupt in
+                let owner = self
+                Task { @MainActor in owner?.interrupted(interrupt) }
+            }
+        } catch {
+            return Self.message(error)
+        }
+        isMonitoring = true
+        return nil
+    }
+
+    private func pause(_ run: Run) {
+        guard !run.isPaused else { return }
+        run.isPaused = true
+        run.pauses += 1
+        run.resumeMark = hands.mark
+        run.session = nil
+        presenter?.show(status: .paused("Paused because you used the mouse or keyboard."))
+    }
+
+    // MARK: Ending
+
+    private func end(_ run: Run, with status: AssistantStatus) {
+        guard current === run else { return }
+        current = nil
+        run.session = nil
+        hands.stop()
+        work?.cancel()
+        let waiter = run.waiter
+        run.waiter = nil
+        waiter?.resume(returning: false)
+        let model = self.model
+        let screen = self.screen
+        cleanup = Task {
+            await model.cancel()
+            await screen.stop()
+        }
+        presenter?.hideMarker()
+        presenter?.show(status: status)
+    }
+
+    private func finish(_ run: Run, _ text: String) {
+        var result = text
+        if !run.practised.isEmpty {
+            result = "Practice mode, nothing was sent. Would: \(run.practised.joined(separator: "; ")). \(text)"
+        }
+        end(run, with: .finished(result))
+    }
+
+    private func isAlive(_ run: Run) -> Bool { current === run }
+
+    private func show(_ status: AssistantStatus, for run: Run) {
+        if isAlive(run), !run.isPaused { presenter?.show(status: status) }
+    }
+
+    // MARK: The loop
+
+    private func perform(_ run: Run) async {
+        guard isAlive(run) else { return }
+        if let action = InstantCommands.action(for: run.request), await instant(action, run) { return }
+        guard isAlive(run) else { return }
+        await model.newTask()
+        guard isAlive(run) else { return }
+
+        let route = router.startTask(run.request)
+        if case .choiceChanged(let choice) = route.decision {
+            finish(run, "The model is now \(Self.name(choice)).")
+            return
+        }
+        var text = route.text
+        while isAlive(run) {
+            let pauses = run.pauses
+            if run.isPaused {
+                guard await wait(run) else { return }
+                text = Self.resumedText
+                continue
+            }
+            guard run.rounds < Self.maxRounds else {
+                end(run, with: .failed("This task took too many tries, so Swoop stopped."))
+                return
+            }
+            guard let tier = await tier(for: run) else { return }
+            run.rounds += 1
+            var outcome = await round(run, text: text, tier: tier)
+            guard isAlive(run) else { return }
+            if run.isPaused || run.pauses != pauses { outcome = .again(Self.resumedText) }
+            switch outcome {
+            case .carryOn:
+                text = run.practice ? Self.practiceText : Self.performedText
+            case .again(let words):
+                text = words
+            case .failure(let words, let message):
+                run.failures += 1
+                guard run.failures < Self.maxFailures else {
+                    end(run, with: .failed(message))
+                    return
+                }
+                _ = router.recordFailure()
+                run.wantsImage = true
+                text = words
+            case .over:
+                return
+            }
+        }
+    }
+
+    /// The tier for the next request, asking about Fable first if need be. Nil when the task is over.
+    private func tier(for run: Run) async -> ModelTier? {
+        var decision = router.decide()
+        while true {
+            switch decision {
+            case .use(let tier):
+                presenter?.showModel(tier)
+                return tier
+            case .confirmFable:
+                let request = ConfirmationRequest(
+                    title: "Use Fable?", detail: "Fable may cost extra on your account.", confirmLabel: "Use Fable")
+                guard let approved = await ask(request, run) else { return nil }
+                decision = router.answerFable(approved: approved)
+            case .choiceChanged, .noneAvailable:
+                end(run, with: .failed("No model is available on this account."))
+                return nil
+            }
+        }
+    }
+
+    /// Waits for the answer to a question. Nil when the task is over.
+    private func ask(_ request: ConfirmationRequest, _ run: Run) async -> Bool? {
+        guard isAlive(run) else { return nil }
+        run.question = request.id
+        let isOpen = await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+            run.waiter = continuation
+            presenter?.show(status: .awaitingConfirmation(request))
+        }
+        return isOpen && isAlive(run) ? run.answer : nil
+    }
+
+    /// Waits for Resume. False when the task is over.
+    private func wait(_ run: Run) async -> Bool {
+        guard isAlive(run) else { return false }
+        let isOpen = await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+            run.waiter = continuation
+        }
+        return isOpen && isAlive(run)
+    }
+
+    /// One request and its reply.
+    private func round(_ run: Run, text: String, tier: ModelTier) async -> Outcome {
+        show(.thinking, for: run)
+        let seen = await screen.snapshot()
+        guard isAlive(run) else { return .over }
+        var image: ScreenImage?
+        if run.wantsImage || ImageNeed.isNeeded(for: seen) {
+            // Without screen recording permission the element list has to do.
+            image = try? await screen.image()
+            guard isAlive(run) else { return .over }
+        }
+        run.wantsImage = false
+        let request = ModelRequest(
+            text: text, snapshot: seen, image: image, tier: tier,
+            taskSummary: run.rounds > 1 || !run.steps.isEmpty
+                ? TaskSummary.make(request: run.request, steps: run.steps) : nil)
+
+        var reader = ReplyReader()
+        var commands = 0
+        let pauses = run.pauses
+        do {
+            for try await line in model.send(request, fableApproval: router.fableApproval) {
+                guard isAlive(run) else { return .over }
+                if run.isPaused || run.pauses != pauses { return .again(Self.resumedText) }
+                switch reader.read(line) {
+                case .blank:
+                    continue
+                case .broken:
+                    return .failure(Self.brokenText, "The model's replies could not be read.")
+                case .afterEnd:
+                    return .carryOn
+                case .command(let command):
+                    commands += 1
+                    let outcome = await handle(command, seen: seen, image: image, run)
+                    guard case .carryOn = outcome else { return outcome }
+                }
+            }
+        } catch BrainError.modelUnavailable(let missing) {
+            guard isAlive(run) else { return .over }
+            _ = router.markUnavailable(missing)
+            let tiers = await model.availableTiers()
+            guard isAlive(run) else { return .over }
+            presenter?.showAvailableModels(tiers)
+            return .again(text)
+        } catch let error as BrainError {
+            guard isAlive(run) else { return .over }
+            guard Self.mayRetry(error) else {
+                end(run, with: .failed(Self.message(error)))
+                return .over
+            }
+            return .failure(Self.failedText, Self.message(error))
+        } catch {
+            guard isAlive(run) else { return .over }
+            return .failure(Self.failedText, Self.message(error))
+        }
+        // A cancelled stream ends without an error.
+        guard isAlive(run), !Task.isCancelled else { return .over }
+        if run.isPaused || run.pauses != pauses { return .again(Self.resumedText) }
+        if commands == 0 { return .failure(Self.brokenText, "The model gave an empty reply.") }
+        router.recordSuccess()
+        run.failures = 0
+        // A reply that only talks is the answer.
+        if let said = run.said {
+            finish(run, said)
+            return .over
+        }
+        return .carryOn
+    }
+
+    private func handle(
+        _ command: ModelCommand, seen: ScreenSnapshot, image: ScreenImage?, _ run: Run
+    ) async -> Outcome {
+        if case .action(.key(let stroke), _) = command, isHoldKey(stroke) {
+            run.steps.append(.failed)
+            return .again(Self.refusedText)
+        }
+        let pauses = run.pauses
+        let now = await screen.snapshot()
+        guard isAlive(run) else { return .over }
+        if run.isPaused || run.pauses != pauses { return .again(Self.resumedText) }
+
+        switch run.gate.check(command, seen: seen, image: image, now: now) {
+        case .run(let resolved):
+            guard case .action(let action, _) = command else { return .over }
+            // The answer came before the action did, so an earlier "say" is not the last word.
+            run.said = nil
+            return await act(action, resolved, now: now, run)
+        case .needsConfirmation(let request, let marker):
+            guard case .action(let action, _) = command else { return .over }
+            run.said = nil
+            if run.practice {
+                run.practised.append("ask before: \(request.title)")
+                return .carryOn
+            }
+            return await confirmThenAct(action, request, marker, run)
+        case .refused:
+            run.steps.append(.failed)
+            return .again(Self.refusedText)
+        case .budgetExhausted:
+            end(run, with: .failed("This task reached its limit of \(TaskLimits.maxSteps) steps."))
+            return .over
+        case .notAnAction(let command):
+            switch command {
+            case .say(let words):
+                run.said = words
+                show(.acting(words), for: run)
+                return .carryOn
+            case .done(let words):
+                router.recordSuccess()
+                finish(run, words ?? run.said ?? "Done.")
+                return .over
+            case .look:
+                run.wantsImage = true
+                run.steps.append(.looked)
+                return .again(Self.lookText)
+            case .escalate:
+                _ = router.escalate()
+                return .again(Self.lookText)
+            case .action:
+                return .over
+            }
+        }
+    }
+
+    private func confirmThenAct(
+        _ action: Action, _ request: ConfirmationRequest, _ marker: StepMarker?, _ run: Run
+    ) async -> Outcome {
+        // Taken as the card is shown: a stop after this keeps the answer from counting.
+        let mark = hands.mark
+        if let marker { presenter?.showMarker(at: marker.point, label: marker.label) }
+        guard let approved = await ask(request, run) else { return .over }
+        presenter?.hideMarker()
+        guard approved else {
+            end(run, with: .finished("You said no, so Swoop did not do that."))
+            return .over
+        }
+        do {
+            run.session = try hands.begin(since: mark)
+        } catch {
+            end(run, with: .failed(Self.message(error)))
+            return .over
+        }
+        // Time for the app behind the card to have the keyboard again.
+        await settle()
+        let now = await screen.snapshot()
+        guard isAlive(run) else { return .over }
+        if run.isPaused { return .again(Self.resumedText) }
+        guard case .run(let resolved) = run.gate.confirm(request.id, approved: true, now: now) else {
+            run.steps.append(.failed)
+            return .again(Self.refusedText)
+        }
+        return await act(action, resolved, now: now, run)
+    }
+
+    private func act(_ action: Action, _ resolved: ResolvedAction, now: ScreenSnapshot, _ run: Run) async -> Outcome {
+        let point: ScreenPoint?
+        switch resolved {
+        case .click(let place, _, _): point = place
+        case .scroll(_, _, let place): point = place
+        case .type, .key, .openApp, .quitApp, .wait: point = nil
+        }
+        let title = ActionDescriber.describe(action, snapshot: now, point: point)
+        show(.acting(run.practice ? "Practice: \(title)" : title), for: run)
+        if let point { presenter?.showMarker(at: point, label: title) }
+        defer { if point != nil { presenter?.hideMarker() } }
+
+        if run.practice {
+            run.practised.append(title)
+            run.steps.append(TaskStep(action))
+            return .carryOn
+        }
+        let pauses = run.pauses
+        do {
+            guard let session = run.session else { throw ActingError.superseded }
+            try await session.perform(resolved, checkedIn: now.app)
+        } catch {
+            guard isAlive(run) else { return .over }
+            run.steps.append(.failed)
+            if run.pauses != pauses { return .again(Self.resumedText) }
+            switch error as? ActingError {
+            case .paused:
+                pause(run)
+                return .again(Self.resumedText)
+            case .stopped:
+                end(run, with: .finished("Stopped."))
+                return .over
+            case .practiceModeChanged, .superseded, .notMonitoring, .secureInputActive, .inputNotAllowed:
+                end(run, with: .failed(Self.message(error)))
+                return .over
+            default:
+                return .failure(Self.failedText, Self.message(error))
+            }
+        }
+        guard isAlive(run) else { return .over }
+        run.steps.append(TaskStep(action))
+        await settle()
+        return isAlive(run) ? .carryOn : .over
+    }
+
+    // MARK: Without a model
+
+    /// Carries out a simple request. False when the model should have it after all.
+    private func instant(_ action: Action, _ run: Run) async -> Bool {
+        let now = await screen.snapshot()
+        guard isAlive(run) else { return true }
+        if run.isPaused {
+            guard await wait(run) else { return true }
+            return await instant(action, run)
+        }
+        let outcome: Outcome
+        switch run.gate.check(instant: action, now: now) {
+        case .run(let resolved):
+            outcome = await act(action, resolved, now: now, run)
+        case .needsConfirmation(let request, let marker):
+            if run.practice {
+                run.practised.append("ask before: \(request.title)")
+                outcome = .carryOn
+            } else {
+                outcome = await confirmThenAct(action, request, marker, run)
+            }
+        case .refused(let reason):
+            end(run, with: .failed(reason))
+            return true
+        case .budgetExhausted, .notAnAction:
+            end(run, with: .failed("Swoop could not do that."))
+            return true
+        }
+        guard isAlive(run) else { return true }
+        switch outcome {
+        case .carryOn:
+            finish(run, "Done.")
+        case .failure(_, let message):
+            // "open Gmail" may name no app; the model can find another way.
+            if case .openApp = action { return false }
+            end(run, with: .failed(message))
+        case .again:
+            end(run, with: .failed("That was interrupted, so it may not have been done."))
+        case .over:
+            break
+        }
+        return true
+    }
+
+    // MARK: Words
+
+    /// The model must never press the talk key, which would turn the microphone on.
+    private func isHoldKey(_ stroke: KeyStroke) -> Bool {
+        stroke.canonicalKey == "space" && stroke.modifiers == holdKeyModifiers
+    }
+
+    /// Failures of one reply, which another attempt or a stronger model may get past.
+    private static func mayRetry(_ error: BrainError) -> Bool {
+        switch error {
+        case .endedAtOnce, .processExited, .timedOut, .brokenStream, .oversizeLine, .replyRestarted, .replyCutShort,
+             .emptyReply, .overloaded:
+            return true
+        default:
+            return false
+        }
+    }
+
+    private static func name(_ choice: ModelChoice) -> String {
+        switch choice {
+        case .auto: return "Auto"
+        case .fixed(let tier): return tier.displayName
+        }
+    }
+
+    private static func message(_ error: Error) -> String {
+        (error as? LocalizedError)?.errorDescription ?? "Something went wrong."
+    }
+}
