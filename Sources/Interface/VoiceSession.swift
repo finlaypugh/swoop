@@ -205,11 +205,11 @@ final class VoiceSession {
             guard current == generation else { return }
             state = .idle
             onActivity(.off)
-            let wasSent = deliver(spoken, ending)
-            guard isHeld, state == .idle else { return }
-            if wasSent {
-                onNotice(Self.alreadySentNotice)
-            } else {
+            // Read first, because sending a command cancels voice, which forgets the key.
+            let isHeldAgain = isHeld
+            if deliver(spoken, ending) {
+                if isHeldAgain { onNotice(Self.alreadySentNotice) }
+            } else if isHeld, state == .idle {
                 press()
             }
         }
