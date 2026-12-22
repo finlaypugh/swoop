@@ -155,8 +155,8 @@ struct ConfirmationView: View {
             detail: request.detail,
             confirmTitle: request.confirmLabel,
             isDestructive: Self.isDestructive,
-            onConfirm: { model.answer(request.id, approved: true) },
-            onCancel: { model.answer(request.id, approved: false) }
+            onConfirm: { model.answer(request, approved: true) },
+            onCancel: { model.answer(request, approved: false) }
         )
         .padding(Spacing.extraLarge)
     }

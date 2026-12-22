@@ -9,22 +9,63 @@ enum SpeechUpdate: Equatable, Sendable {
 }
 
 /// The text of one recognition. A text counts as final only when Speech said so without an error.
+///
+/// Speech may start its text again after a pause and drop the earlier words. Those are kept here, and the
+/// result is then never final, so the user checks it before it is sent.
 @MainActor
 final class Transcript {
-    private var text = ""
+    /// Longer without news than this counts as a pause.
+    static let pause: Duration = .seconds(1)
+
+    /// Words from before Speech started again.
+    private var earlier = ""
+    private var latest = ""
+    private var latestTime: ContinuousClock.Instant?
+    private var text: String { earlier.isEmpty ? latest : earlier + " " + latest }
     private var ending: SpokenText?
     private var waiter: CheckedContinuation<SpokenText, Never>?
 
     /// Takes in an update and returns what the voice session should hear about it.
-    func apply(_ update: SpeechUpdate) -> SpeechEvent? {
+    func apply(_ update: SpeechUpdate, at time: ContinuousClock.Instant = .now) -> SpeechEvent? {
         guard ending == nil else { return nil }
         guard case .recognised(let newText, let isFinal, let failed) = update else { return .deviceChanged }
         // An empty ending after some words means that something was lost.
         let lostWords = (newText ?? "").isEmpty && !text.isEmpty
-        if let newText, !newText.isEmpty { text = newText }
+        if let newText, !newText.isEmpty { take(newText, at: time) }
         guard isFinal || failed else { return .partial(text) }
-        end(isFinal: isFinal && !failed && !lostWords)
+        end(isFinal: isFinal && !failed && !lostWords && earlier.isEmpty)
         return .ended
+    }
+
+    private func take(_ newText: String, at time: ContinuousClock.Instant) {
+        let afterPause = latestTime.map { time - $0 >= Self.pause } ?? false
+        if Self.startsAgain(newText, after: latest, afterPause: afterPause) { earlier = text }
+        latest = newText
+        latestTime = time
+    }
+
+    /// Whether `new` leaves out what was heard before, rather than continuing or correcting it. When in doubt it
+    /// says yes after a pause, which only costs the user a look at the text.
+    static func startsAgain(_ new: String, after old: String, afterPause: Bool) -> Bool {
+        let (newWords, oldWords) = (words(new), words(old))
+        guard let newFirst = newWords.first, let oldFirst = oldWords.first else { return false }
+        let newLength = newWords.joined().count
+        let oldLength = oldWords.joined().count
+        if afterPause {
+            let hasSameStart = newFirst.hasPrefix(oldFirst) || oldFirst.hasPrefix(newFirst)
+            return !hasSameStart || newLength * 4 < oldLength * 3
+        }
+        let isMuchShorter = oldLength >= 12 && newLength * 2 <= oldLength
+        let sharesNothing = oldWords.count >= 2 && Set(newWords).isDisjoint(with: oldWords)
+        return isMuchShorter || sharesNothing
+    }
+
+    /// Lowercase words without punctuation, which Speech often corrects.
+    private static func words(_ text: String) -> [String] {
+        text.lowercased()
+            .split(whereSeparator: \.isWhitespace)
+            .map { word in String(word.filter { $0.isLetter || $0.isNumber }) }
+            .filter { !$0.isEmpty }
     }
 
     func end(isFinal: Bool) {
