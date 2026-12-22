@@ -1,3 +1,4 @@
+import ApplicationServices
 import SwoopShared
 import XCTest
 @testable import SwoopSeeing
@@ -11,11 +12,21 @@ private final class FakeSystem: ScreenSystem, @unchecked Sendable {
     var contents = WindowContents(title: "Library")
     var window: ScreenRect?
     private(set) var reads = 0
+    /// Runs during each read, on the thread that would block.
+    var duringRead: (@Sendable (_ isCancelled: @Sendable () -> Bool) -> Void)?
+    /// Runs before each answer about the front app.
+    var beforeFrontApp: (@Sendable () async -> Void)?
 
-    func frontApp() async -> FrontApp? { app }
+    func frontApp() async -> FrontApp? {
+        await beforeFrontApp?()
+        return app
+    }
 
-    func readWindow(processID: Int32) -> WindowContents {
+    func readWindow(
+        processID: Int32, deadline: Double, isCancelled: @escaping @Sendable () -> Bool
+    ) -> WindowContents {
         reads += 1
+        duringRead?(isCancelled)
         return contents
     }
 
@@ -26,19 +37,27 @@ private final class FakeSource: FrameSource, @unchecked Sendable {
     private let lock = NSLock()
     private var starts = 0
     private var stops = 0
+    private var windows: [ScreenRect?] = []
     var failure: ScreenReadingError?
+    /// Runs while a frame is being made.
+    var duringFrame: (@Sendable () async -> Void)?
 
+    var requestedWindows: [ScreenRect?] { lock.withLock { windows } }
     var frameCount: Int { lock.withLock { starts } }
     var stopCount: Int { lock.withLock { stops } }
 
     func frame(for window: ScreenRect?) async throws -> CapturedFrame {
-        lock.withLock { starts += 1 }
+        lock.withLock {
+            starts += 1
+            windows.append(window)
+        }
+        await duringFrame?()
         if let failure { throw failure }
         guard let image = makeImage(width: 1600, height: 1000) else { throw ScreenReadingError.noFrame }
         return CapturedFrame(image: image, displayFrame: ScreenRect(x: 0, y: 0, width: 800, height: 500))
     }
 
-    func stop() async {
+    func stop(endOfTask: Bool) async {
         lock.withLock { stops += 1 }
     }
 }
@@ -58,7 +77,8 @@ final class ReaderTests: XCTestCase {
     func testSnapshotCarriesAppWindowAndSecureInput() async {
         let system = FakeSystem()
         system.isSecureInputActive = true
-        let button = UIElement(id: 1, role: "AXButton", label: "Play", frame: ScreenRect(x: 0, y: 0, width: 9, height: 9))
+        let button = UIElement(
+            id: 1, role: "AXButton", label: "Play", frame: ScreenRect(x: 0, y: 0, width: 9, height: 9), isSecure: false)
         system.contents.elements = [button]
         system.contents.focused = button
         let snapshot = await ScreenReader(system: system, source: FakeSource()).snapshot()
@@ -120,15 +140,15 @@ final class ReaderTests: XCTestCase {
         // Each sleep of the watchdog moves the clock forward instead of waiting.
         let keeper = FrameKeeper(source: source, now: { clock.now }, sleep: { clock.advance($0) })
         _ = try await keeper.frame(for: nil)
-        let watchdog = await keeper.watchdog
-        await watchdog?.value
+        // The watchdog may already be done, so wait for what it does.
+        await eventually { source.stopCount == 1 }
         XCTAssertEqual(clock.now, 120)
         XCTAssertEqual(source.stopCount, 1)
         let running = await keeper.isRunning
         XCTAssertFalse(running)
     }
 
-    func testCaptureInUseIsKeptAndRestartsAfterStopping() async throws {
+    func testCaptureUsedInTheLastTwoMinutesIsKeptAndRestartsAfterStopping() async throws {
         let clock = FakeClock()
         let source = FakeSource()
         let keeper = FrameKeeper(source: source, now: { clock.now }, sleep: { _ in
@@ -171,18 +191,186 @@ final class ReaderTests: XCTestCase {
 
     func testImageNeededOnlyWhenTheListIsSparse() {
         let frame = ScreenRect(x: 0, y: 0, width: 9, height: 9)
-        let many = (1...5).map { UIElement(id: $0, role: "AXButton", label: "b\($0)", frame: frame) }
-        XCTAssertFalse(ImageNeed.isNeeded(for: ScreenSnapshot(elements: many)))
+        let many = (1...5).map { UIElement(id: $0, role: "AXButton", label: "b\($0)", frame: frame, isSecure: false) }
+        XCTAssertFalse(isImageNeeded(many))
         var few = many
         few[0].label = ""
-        XCTAssertTrue(ImageNeed.isNeeded(for: ScreenSnapshot(elements: few)))
-        few[0].value = "on"
-        XCTAssertFalse(ImageNeed.isNeeded(for: ScreenSnapshot(elements: few)))
+        XCTAssertTrue(isImageNeeded(few))
+        few[0] = UIElement(id: 1, role: "AXButton", label: "", value: "on", frame: frame, isSecure: false)
+        XCTAssertFalse(isImageNeeded(few))
+        few[0].isEnabled = false
+        XCTAssertTrue(isImageNeeded(few))
+        XCTAssertTrue(isImageNeeded(many, isAvailable: false))
     }
 
-    func testPermissionChecksDoNotPrompt() {
-        // Only the status checks: the request functions would prompt.
-        _ = ScreenPermissions.hasAccessibility
-        _ = ScreenPermissions.hasScreenRecording
+    func testImageNeededWhenAWebPageIsMissing() {
+        let toolbar = (1...6).map {
+            UIElement(
+                id: $0, role: "AXButton", label: "b\($0)", frame: ScreenRect(x: 0, y: 0, width: 9, height: 9),
+                isSecure: false)
+        }
+        let page = UIElement(
+            id: 7, role: "AXWebArea", label: "Sample", frame: ScreenRect(x: 0, y: 100, width: 500, height: 500),
+            isSecure: false)
+        let link = UIElement(
+            id: 8, role: "AXLink", label: "News", frame: ScreenRect(x: 10, y: 110, width: 50, height: 10),
+            isSecure: false)
+        XCTAssertTrue(isImageNeeded(toolbar, bundleID: "com.google.Chrome.beta"))
+        XCTAssertFalse(isImageNeeded(toolbar, bundleID: "org.example.player"))
+        XCTAssertTrue(isImageNeeded(toolbar + [page], bundleID: "org.example.browser"))
+        XCTAssertFalse(isImageNeeded(toolbar + [page, link], bundleID: "com.google.Chrome"))
     }
+
+    private func isImageNeeded(
+        _ elements: [UIElement], bundleID: String = "org.example.player", isAvailable: Bool = true
+    ) -> Bool {
+        ImageNeed.isNeeded(for: ScreenSnapshot(
+            app: AppInfo(bundleID: bundleID, name: "Sample"), elements: elements,
+            isAccessibilityAvailable: isAvailable, isSecureInputActive: false))
+    }
+
+    // MARK: Snapshots
+
+    func testFailedReadAsksForAnImage() async {
+        let system = FakeSystem()
+        system.contents.isReadFailed = true
+        let snapshot = await ScreenReader(system: system, source: FakeSource()).snapshot()
+        XCTAssertFalse(snapshot.isAccessibilityAvailable)
+        XCTAssertNil(snapshot.focused)
+        XCTAssertTrue(ImageNeed.isNeeded(for: snapshot))
+    }
+
+    func testSecureInputTurnedOnDuringTheReadIsReported() async {
+        let system = FakeSystem()
+        system.duringRead = { [unowned system] _ in system.isSecureInputActive = true }
+        let snapshot = await ScreenReader(system: system, source: FakeSource()).snapshot()
+        XCTAssertTrue(snapshot.isSecureInputActive)
+    }
+
+    func testAppChangeDuringTheReadIsReadAgain() async {
+        let system = FakeSystem()
+        system.duringRead = { [unowned system] _ in
+            system.app = FrontApp(processID: 3, bundleID: "org.example.notes", name: "Notes")
+        }
+        let snapshot = await ScreenReader(system: system, source: FakeSource()).snapshot()
+        XCTAssertEqual(system.reads, 2)
+        XCTAssertEqual(snapshot.app?.name, "Notes")
+        XCTAssertEqual(snapshot.windowTitle, "Library")
+    }
+
+    func testAppThatKeepsChangingGivesNoElements() async {
+        let system = FakeSystem()
+        system.contents.elements = [UIElement(
+            id: 1, role: "AXButton", label: "Play", frame: ScreenRect(x: 0, y: 0, width: 9, height: 9), isSecure: false)]
+        system.duringRead = { [unowned system] _ in system.app?.processID += 1 }
+        let snapshot = await ScreenReader(system: system, source: FakeSource()).snapshot()
+        XCTAssertEqual(system.reads, 2)
+        XCTAssertTrue(snapshot.elements.isEmpty)
+        XCTAssertFalse(snapshot.isAccessibilityAvailable)
+    }
+
+    func testCancellationReachesABlockedReadAndStopDoesNotWaitForIt() async {
+        let system = FakeSystem()
+        let started = Flag()
+        system.duringRead = { isCancelled in
+            started.set()
+            let giveUp = Date().addingTimeInterval(20)
+            while !isCancelled(), Date() < giveUp { Thread.sleep(forTimeInterval: 0.005) }
+        }
+        let reader = ScreenReader(system: system, source: FakeSource())
+        let begin = Date()
+        let task = Task { await reader.snapshot() }
+        await eventually { started.isSet }
+        await reader.stop()
+        task.cancel()
+        _ = await task.value
+        XCTAssertLessThan(Date().timeIntervalSince(begin), 15)
+    }
+
+    // MARK: Images
+
+    func testImageWithSwoopOrNothingInFrontShowsTheWholeDisplay() async throws {
+        let system = FakeSystem()
+        system.window = ScreenRect(x: 100, y: 100, width: 300, height: 200)
+        let source = FakeSource()
+        let reader = ScreenReader(system: system, source: source)
+        for app in [FrontApp(processID: 1, bundleID: "org.example.swoop", name: "Swoop"), nil] {
+            system.app = app
+            let image = try await reader.image()
+            XCTAssertEqual(image.screenFrame, ScreenRect(x: 0, y: 0, width: 800, height: 500))
+        }
+        XCTAssertEqual(source.requestedWindows, [nil, nil])
+        await reader.stop()
+    }
+
+    func testStopWhileLookingForTheFrontAppStartsNoCapture() async {
+        let system = FakeSystem()
+        let source = FakeSource()
+        let reader = ScreenReader(system: system, source: source)
+        system.beforeFrontApp = { await reader.stop() }
+        do {
+            _ = try await reader.image()
+            XCTFail("expected an error")
+        } catch {
+            XCTAssertEqual(error as? ScreenReadingError, .noFrame)
+        }
+        system.beforeFrontApp = nil
+        XCTAssertEqual(source.frameCount, 0)
+    }
+
+    func testStopDuringARequestAlsoStopsACaptureThatCameUpLater() async {
+        let source = FakeSource()
+        let keeper = FrameKeeper(source: source, now: { 0 }, sleep: { _ in })
+        source.duringFrame = { await keeper.stop() }
+        do {
+            _ = try await keeper.frame(for: nil)
+            XCTFail("expected an error")
+        } catch {
+            XCTAssertEqual(error as? ScreenReadingError, .noFrame)
+        }
+        source.duringFrame = nil
+        XCTAssertEqual(source.stopCount, 2)
+        let running = await keeper.isRunning
+        XCTAssertFalse(running)
+    }
+
+    func testCaptureIsNotIdleDuringARequest() async throws {
+        let clock = FakeClock()
+        let source = FakeSource()
+        let keeper = FrameKeeper(source: source, now: { clock.now }, sleep: { _ in
+            try? await Task.sleep(nanoseconds: 3_600_000_000_000)
+        })
+        let stoppedEarly = Flag()
+        source.duringFrame = {
+            clock.advance(500)
+            if await keeper.stopIfIdle() { stoppedEarly.set() }
+        }
+        _ = try await keeper.frame(for: nil)
+        source.duringFrame = nil
+        XCTAssertFalse(stoppedEarly.isSet)
+        XCTAssertEqual(source.stopCount, 0)
+        await keeper.stop()
+    }
+
+    func testPermissionChecksAgreeWithTheSystem() {
+        // Only the status checks: the request functions would prompt.
+        XCTAssertEqual(ScreenPermissions.hasAccessibility, AXIsProcessTrusted())
+        XCTAssertEqual(ScreenPermissions.hasScreenRecording, CGPreflightScreenCaptureAccess())
+    }
+}
+
+final class Flag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = false
+
+    var isSet: Bool { lock.withLock { value } }
+    func set() { lock.withLock { value = true } }
+}
+
+/// Waits until the condition holds, for at most ten seconds.
+func eventually(_ condition: () -> Bool) async {
+    for _ in 0..<2000 where !condition() {
+        try? await Task.sleep(nanoseconds: 5_000_000)
+    }
+    XCTAssertTrue(condition())
 }

@@ -67,7 +67,7 @@ final class GeometryTests: XCTestCase {
     }
 
     func testEncodesTheCroppedPartAsJPEG() throws {
-        // Left half black, right half white.
+        // Left half black; right half white above and mid-grey below. The crop is the right half.
         let image = try XCTUnwrap(makeImage(width: 200, height: 100))
         let plan = CropPlan(
             source: PixelRect(x: 100, y: 0, width: 100, height: 100),
@@ -83,7 +83,12 @@ final class GeometryTests: XCTestCase {
         XCTAssertEqual(decoded.width, 50)
         XCTAssertEqual(decoded.height, 50)
         let bytes = try XCTUnwrap(decoded.dataProvider?.data as Data?)
-        XCTAssertGreaterThan(bytes[decoded.bytesPerRow * 25 + 25 * decoded.bitsPerPixel / 8 + 1], 200)
+        // Close to the left edge, which would be black without the crop.
+        func brightness(row: Int) -> UInt8 {
+            bytes[decoded.bytesPerRow * row + 5 * decoded.bitsPerPixel / 8 + 1]
+        }
+        XCTAssertGreaterThan(brightness(row: 10), 230)
+        XCTAssertTrue((90...165).contains(brightness(row: 40)))
     }
 
     func testCropOutsideTheImageFails() throws {
@@ -100,7 +105,37 @@ final class GeometryTests: XCTestCase {
     }
 }
 
-/// A made-up picture: left half black, right half white.
+extension GeometryTests {
+    private var onScreen: [ListedWindow] {
+        [
+            ListedWindow(level: 101, frame: ScreenRect(x: 90, y: 380, width: 50, height: 100)),
+            ListedWindow(level: 0, frame: ScreenRect(x: 0, y: 0, width: 10, height: 10)),
+            ListedWindow(level: 0, frame: ScreenRect(x: 100, y: 100, width: 300, height: 300)),
+            ListedWindow(level: 0, frame: ScreenRect(x: 500, y: 100, width: 300, height: 300)),
+        ]
+    }
+
+    func testReportedWindowIsUsedOnlyWhenOnScreen() {
+        let second = ScreenRect(x: 501, y: 100, width: 300, height: 300)
+        XCTAssertEqual(Geometry.frontWindow(reported: second, onScreen: onScreen, menuLevel: 200), second)
+        // Minimised or on another Space: the frontmost window that is really there.
+        let gone = ScreenRect(x: 900, y: 0, width: 300, height: 300)
+        for reported in [gone, nil] {
+            XCTAssertEqual(
+                Geometry.frontWindow(reported: reported, onScreen: onScreen, menuLevel: 200),
+                ScreenRect(x: 100, y: 100, width: 300, height: 300))
+        }
+        XCTAssertNil(Geometry.frontWindow(reported: gone, onScreen: [], menuLevel: 200))
+    }
+
+    func testOpenMenusWidenTheWindow() {
+        XCTAssertEqual(
+            Geometry.frontWindow(reported: nil, onScreen: onScreen, menuLevel: 101),
+            ScreenRect(x: 90, y: 100, width: 310, height: 380))
+    }
+}
+
+/// A made-up picture: left half black, right half white above and mid-grey below.
 func makeImage(width: Int, height: Int) -> CGImage? {
     guard let context = CGContext(
         data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
@@ -110,5 +145,8 @@ func makeImage(width: Int, height: Int) -> CGImage? {
     context.fill(CGRect(x: 0, y: 0, width: width, height: height))
     context.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
     context.fill(CGRect(x: width / 2, y: 0, width: width - width / 2, height: height))
+    // Drawing starts at the bottom left.
+    context.setFillColor(red: 0.5, green: 0.5, blue: 0.5, alpha: 1)
+    context.fill(CGRect(x: width / 2, y: 0, width: width - width / 2, height: height / 2))
     return context.makeImage()
 }

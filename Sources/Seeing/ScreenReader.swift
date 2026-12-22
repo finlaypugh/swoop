@@ -5,6 +5,7 @@ import SwoopShared
 public actor ScreenReader: ScreenReading {
     private let system: ScreenSystem
     private let keeper: FrameKeeper
+    private var stopCount = 0
 
     public init() {
         self.init(system: LiveScreenSystem(), source: StreamFrameSource())
@@ -19,31 +20,59 @@ public actor ScreenReader: ScreenReading {
         )
     }
 
+    /// The front window as a list. Swoop's own windows are never read.
+    ///
+    /// `isAccessibilityAvailable` is also false when most of the window could not be read, so that an image is asked
+    /// for. A long list that was cut off is not marked. `focused` is nil when the focus could not be read.
     public func snapshot() async -> ScreenSnapshot {
-        let front = await system.frontApp()
+        let deadline = ProcessInfo.processInfo.systemUptime + TreeLimits().maxSeconds
         let allowed = system.isAccessibilityAllowed
-        var snapshot = ScreenSnapshot(
-            app: front.map { AppInfo(bundleID: $0.bundleID, name: $0.name) },
-            isAccessibilityAvailable: allowed,
-            isSecureInputActive: system.isSecureInputActive
-        )
-        // Swoop's own windows are never read.
-        if allowed, let front, front.processID != system.ownProcessID {
-            let contents = system.readWindow(processID: front.processID)
-            snapshot.windowTitle = contents.title
-            snapshot.elements = contents.elements
-            snapshot.focused = contents.focused
+        var isSecureInputActive = system.isSecureInputActive
+        var front = await system.frontApp()
+        // Twice at most: another app may come to the front during the read, and the list must not be mixed up with it.
+        for _ in 0..<2 {
+            guard allowed, let app = front, app.processID != system.ownProcessID else {
+                return Self.empty(front, isAvailable: allowed, isSecureInputActive: isSecureInputActive)
+            }
+            let system = self.system
+            let contents = await Self.offActor { isCancelled in
+                system.readWindow(processID: app.processID, deadline: deadline, isCancelled: isCancelled)
+            }
+            front = await system.frontApp()
+            isSecureInputActive = isSecureInputActive || system.isSecureInputActive
+            if front?.processID == app.processID {
+                var snapshot = Self.empty(
+                    app, isAvailable: !contents.isReadFailed, isSecureInputActive: isSecureInputActive)
+                snapshot.windowTitle = contents.title
+                snapshot.elements = contents.elements
+                snapshot.focused = contents.focused
+                return snapshot
+            }
         }
-        return snapshot
+        return Self.empty(front, isAvailable: false, isSecureInputActive: isSecureInputActive)
     }
 
+    /// A JPEG of what is on screen now, without Swoop's own windows.
+    ///
+    /// It is cropped to the front window when that is clearly smaller than its display. Otherwise, and when there is no
+    /// front window, it shows the whole display. Either way, windows of other apps in that area are in the picture. The
+    /// app's explanation of the screen recording permission must say so.
+    ///
+    /// Throws `ScreenReadingError`, or `CancellationError` when the task is cancelled.
     public func image() async throws -> ScreenImage {
         guard system.isScreenRecordingAllowed else { throw ScreenReadingError.screenRecordingNotAllowed }
+        let stops = stopCount
+        let ticket = await keeper.ticket
+        // From here on, a stop makes the ticket worthless.
+        guard stops == stopCount else { throw ScreenReadingError.noFrame }
+
         var window: ScreenRect?
         if let front = await system.frontApp(), front.processID != system.ownProcessID {
-            window = system.windowFrame(processID: front.processID)
+            let system = self.system
+            window = await Self.offActor { _ in system.windowFrame(processID: front.processID) }
         }
-        let frame = try await keeper.frame(for: window)
+        try Task.checkCancellation()
+        let frame = try await keeper.frame(for: window, ticket: ticket)
         guard let plan = Geometry.plan(
             window: window,
             display: frame.displayFrame,
@@ -53,7 +82,42 @@ public actor ScreenReader: ScreenReading {
         return try ImageEncoder.encode(frame.image, plan: plan)
     }
 
+    /// Ends the capture, and any request for an image in progress. Call it at the end of every task.
     public func stop() async {
+        stopCount += 1
         await keeper.stop()
     }
+
+    private static func empty(_ app: FrontApp?, isAvailable: Bool, isSecureInputActive: Bool) -> ScreenSnapshot {
+        ScreenSnapshot(
+            app: app.map { AppInfo(bundleID: $0.bundleID, name: $0.name) },
+            isAccessibilityAvailable: isAvailable,
+            isSecureInputActive: isSecureInputActive
+        )
+    }
+
+    /// Runs blocking calls on another thread, so that a hung app cannot hold up `stop`.
+    private static func offActor<Value: Sendable>(
+        _ work: @escaping @Sendable (_ isCancelled: @escaping @Sendable () -> Bool) -> Value
+    ) async -> Value {
+        let flag = CancelFlag()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    continuation.resume(returning: work { flag.isSet })
+                }
+            }
+        } onCancel: {
+            flag.set()
+        }
+    }
+}
+
+/// Tells a blocked thread that its task was cancelled.
+private final class CancelFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = false
+
+    var isSet: Bool { lock.withLock { value } }
+    func set() { lock.withLock { value = true } }
 }

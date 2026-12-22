@@ -22,53 +22,72 @@ struct LiveScreenSystem: ScreenSystem {
         }
     }
 
-    func readWindow(processID: Int32) -> WindowContents {
+    func readWindow(
+        processID: Int32, deadline: Double, isCancelled: @escaping @Sendable () -> Bool
+    ) -> WindowContents {
         let app = AXNode(AXUIElementCreateApplication(processID))
-        let window = focusedWindow(of: app)
-        let menus = app.children(role: "AXApplication", limit: 50).filter { $0.info().role == "AXMenu" }
-        let flattener = ElementFlattener(now: { ProcessInfo.processInfo.systemUptime })
-        let tree = flattener.flatten(
-            window: window,
-            extraRoots: menus,
-            focusedNode: app.node(kAXFocusedUIElementAttribute)
-        )
-        let title = window?.info().title
+        let flattener = ElementFlattener(
+            now: { ProcessInfo.processInfo.systemUptime }, deadline: deadline, isCancelled: isCancelled)
+        let focused = app.node(kAXFocusedUIElementAttribute)
+        let window = focusedWindow(of: app, processID: processID)
+        let menus = flattener.openMenus(of: app, menuBar: app.node(kAXMenuBarAttribute).found)
+        let tree = flattener.flatten(window: window.found, extraRoots: menus, focusedNode: focused.found)
+        let title = window.found?.info().title ?? ""
         return WindowContents(
-            title: (title?.isEmpty ?? true) ? nil : title,
+            title: title.isEmpty ? nil : title,
             elements: tree.elements,
-            focused: tree.focused
+            focused: tree.focused,
+            isReadFailed: window.isFailed || tree.isLargelyFailed || isCancelled()
         )
     }
 
     func windowFrame(processID: Int32) -> ScreenRect? {
-        var main: ScreenRect?
+        var reported: ScreenRect?
         if isAccessibilityAllowed {
-            main = focusedWindow(of: AXNode(AXUIElementCreateApplication(processID)))?.info().frame
+            let app = AXNode(AXUIElementCreateApplication(processID))
+            reported = focusedWindow(of: app, processID: processID).found?.info().frame
         }
+        return Geometry.frontWindow(
+            reported: reported,
+            onScreen: WindowList.onScreen(processID: processID),
+            menuLevel: Int(CGWindowLevelForKey(.popUpMenuWindow))
+        )
+    }
+
+    /// Falls back to another window only when the app says that none has focus, and only to one that is on screen.
+    private func focusedWindow(of app: AXNode, processID: Int32) -> Reading<AXNode> {
+        let focused = app.node(kAXFocusedWindowAttribute)
+        guard case .absent = focused else { return focused }
+        let main = app.node(kAXMainWindowAttribute)
+        if main.isFailed { return .failed }
+        guard let other = main.found ?? app.nodes(kAXWindowsAttribute, from: 0, limit: 1).nodes.first,
+              let frame = other.info().frame,
+              Geometry.isListed(frame, in: WindowList.onScreen(processID: processID))
+        else { return .absent }
+        return .value(other)
+    }
+}
+
+/// A window the system says is on screen.
+struct ListedWindow: Equatable, Sendable {
+    var level: Int
+    var frame: ScreenRect
+}
+
+enum WindowList {
+    /// The windows of one process on the current Space, front to back.
+    static func onScreen(processID: Int32) -> [ListedWindow] {
         let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
         let list = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] ?? []
-        let menuLevel = Int(CGWindowLevelForKey(.popUpMenuWindow))
-        var menus: [ScreenRect] = []
-        // The list runs front to back.
-        for entry in list {
+        return list.compactMap { entry in
             guard (entry[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == processID,
                   let level = (entry[kCGWindowLayer as String] as? NSNumber)?.intValue,
                   let bounds = entry[kCGWindowBounds as String] as? NSDictionary,
                   let rect = CGRect(dictionaryRepresentation: bounds as CFDictionary)
-            else { continue }
-            let frame = ScreenRect(x: rect.minX, y: rect.minY, width: rect.width, height: rect.height)
-            if level == menuLevel {
-                menus.append(frame)
-            } else if level == 0, main == nil, rect.width >= 50, rect.height >= 50 {
-                main = frame
-            }
+            else { return nil }
+            return ListedWindow(
+                level: level,
+                frame: ScreenRect(x: rect.minX, y: rect.minY, width: rect.width, height: rect.height))
         }
-        return main.map { menus.reduce($0, Geometry.union) }
-    }
-
-    private func focusedWindow(of app: AXNode) -> AXNode? {
-        app.node(kAXFocusedWindowAttribute)
-            ?? app.node(kAXMainWindowAttribute)
-            ?? app.nodes(kAXWindowsAttribute, limit: 1).first
     }
 }

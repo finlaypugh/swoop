@@ -14,8 +14,8 @@ public enum ScreenPermissions {
     /// Shows the system's Accessibility prompt if needed. Returns whether access is already allowed.
     @discardableResult
     public static func requestAccessibility() -> Bool {
-        let key = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
-        return AXIsProcessTrustedWithOptions([key: true] as CFDictionary)
+        // The value of kAXTrustedCheckOptionPrompt, which is a global variable and so not safe to use concurrently.
+        AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
     }
 
     /// Shows the system's screen recording prompt if needed. Returns whether access is already allowed.

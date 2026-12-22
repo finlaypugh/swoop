@@ -11,7 +11,9 @@ struct CapturedFrame: @unchecked Sendable {
 protocol FrameSource: AnyObject, Sendable {
     /// Returns a current frame of the display showing `window`, starting capture if needed.
     func frame(for window: ScreenRect?) async throws -> CapturedFrame
-    func stop() async
+    /// Stops the capture and gives up any request in progress. A capture that the user ended stays off until this is
+    /// called with `endOfTask`.
+    func stop(endOfTask: Bool) async
 }
 
 /// Decides when an unused capture should be shut down.
@@ -41,6 +43,8 @@ actor FrameKeeper {
     private let sleep: @Sendable (Double) async -> Void
     private var idle: IdleTimeout
     private var inFlight = 0
+    /// Changes with every `stop`. A request that holds an older one must not start or keep a capture.
+    private(set) var ticket = 0
     private(set) var isRunning = false
     private(set) var watchdog: Task<Void, Never>?
 
@@ -56,23 +60,36 @@ actor FrameKeeper {
         idle = IdleTimeout(limit: idleLimit, now: now())
     }
 
-    func frame(for window: ScreenRect?) async throws -> CapturedFrame {
+    /// `ticket` is the one the caller read before it began; without one, the request begins now.
+    func frame(for window: ScreenRect?, ticket requested: Int? = nil) async throws -> CapturedFrame {
+        let mine = requested ?? ticket
+        guard mine == ticket else { throw ScreenReadingError.noFrame }
         inFlight += 1
         isRunning = true
-        defer {
-            inFlight -= 1
-            idle.touch(at: now())
-            startWatchdog()
-        }
         idle.touch(at: now())
-        return try await source.frame(for: window)
+        let result: Result<CapturedFrame, Error>
+        do {
+            result = .success(try await source.frame(for: window))
+        } catch {
+            result = .failure(error)
+        }
+        inFlight -= 1
+        idle.touch(at: now())
+        guard mine == ticket else {
+            // The stop may have reached the source before this request did. A newer request keeps its own watch.
+            if !isRunning { await source.stop(endOfTask: true) }
+            throw ScreenReadingError.noFrame
+        }
+        startWatchdog()
+        return try result.get()
     }
 
     func stop() async {
+        ticket += 1
         watchdog?.cancel()
         watchdog = nil
         isRunning = false
-        await source.stop()
+        await source.stop(endOfTask: true)
     }
 
     /// Stops the capture if it has been idle long enough. Returns true once nothing is left to watch.
@@ -82,7 +99,7 @@ actor FrameKeeper {
         isRunning = false
         watchdog?.cancel()
         watchdog = nil
-        await source.stop()
+        await source.stop(endOfTask: false)
         return true
     }
 

@@ -39,6 +39,24 @@ enum Geometry {
         return ScreenRect(x: left, y: top, width: right - left, height: bottom - top)
     }
 
+    /// True when a window with this frame, give or take a few points, is in the list.
+    static func isListed(_ frame: ScreenRect, in windows: [ListedWindow]) -> Bool {
+        windows.contains { window in
+            abs(window.frame.x - frame.x) <= 4 && abs(window.frame.y - frame.y) <= 4
+                && abs(window.frame.width - frame.width) <= 4 && abs(window.frame.height - frame.height) <= 4
+        }
+    }
+
+    /// The front window of an app joined with its open menus. `reported` is what the app says its window is. It only
+    /// counts when that window is on screen; otherwise the first ordinary window in `onScreen` (front to back) is used.
+    static func frontWindow(reported: ScreenRect?, onScreen: [ListedWindow], menuLevel: Int) -> ScreenRect? {
+        let ordinary = onScreen.first {
+            $0.level == 0 && $0.frame.width >= minimumWindowSide && $0.frame.height >= minimumWindowSide
+        }
+        let main = reported.flatMap { isListed($0, in: onScreen) ? $0 : nil } ?? ordinary?.frame
+        return main.map { onScreen.filter { $0.level == menuLevel }.map(\.frame).reduce($0, union) }
+    }
+
     /// Index of the display showing most of the window, or nil when none of it is on any display.
     static func displayIndex(for window: ScreenRect?, displays: [ScreenRect]) -> Int? {
         guard let window else { return nil }

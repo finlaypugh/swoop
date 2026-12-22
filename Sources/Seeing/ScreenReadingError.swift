@@ -6,6 +6,8 @@ public enum ScreenReadingError: Error, Equatable, Sendable {
     case noDisplay
     /// The capture produced no frame in time, or was stopped.
     case noFrame
+    /// The user ended the capture from the system's own menu. It stays off until `ScreenReader.stop()` ends the task.
+    case stoppedByUser
     /// The frame could not be turned into a JPEG.
     case encodingFailed
 }

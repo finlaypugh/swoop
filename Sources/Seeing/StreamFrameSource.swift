@@ -1,147 +1,185 @@
 import CoreGraphics
 import CoreImage
-import CoreMedia
 import Foundation
-import ScreenCaptureKit
 import SwoopShared
 
-/// A ScreenCaptureKit stream of one display at up to 5 frames a second. Only the newest frame is held, in memory.
+/// Which display a capture shows, and whether it leaves out Swoop's own windows.
+struct CaptureTarget: Equatable, Sendable {
+    var displayID: UInt32
+    var displayFrame: ScreenRect
+    /// False only when the system does not list Swoop, which should mean that it has no windows.
+    var excludesSwoop: Bool
+
+    /// True when a capture of this target will do for `wanted`.
+    func covers(_ wanted: CaptureTarget) -> Bool {
+        displayID == wanted.displayID && displayFrame == wanted.displayFrame && (excludesSwoop || !wanted.excludesSwoop)
+    }
+}
+
+/// The capture calls `StreamFrameSource` depends on, so the rest can be tested without permission or a display.
+/// Errors are `ScreenReadingError`.
+protocol ScreenCapturing: Sendable {
+    /// Chooses the display showing `window`, and leaves Swoop out.
+    func prepare(for window: ScreenRect?) async throws -> any PreparedCapture
+    /// True when any window of Swoop is on screen.
+    func isSwoopOnScreen() -> Bool
+}
+
+protocol PreparedCapture: Sendable {
+    var target: CaptureTarget { get }
+    func start(into box: FrameBox) async throws -> any CaptureSession
+}
+
+protocol CaptureSession: Sendable {
+    func stop() async
+}
+
+/// How long to wait, in seconds.
+struct CaptureLimits: Sendable {
+    /// For the system to answer, and again for a stream to start.
+    var startUp = 5.0
+    /// For the first frame, once a new stream has started.
+    var firstFrame = 2.0
+    /// For a running stream to confirm that its frame is current. After that it is replaced.
+    var confirmation = 1.0
+}
+
+/// A stream of one display. Only the newest frame is held, in memory.
+///
+/// A picture is only returned when it is known to be current and to be free of Swoop's own windows.
 actor StreamFrameSource: FrameSource {
     private struct Running {
-        var stream: SCStream
+        var session: any CaptureSession
         var box: FrameBox
-        var displayID: CGDirectDisplayID
-        var displayFrame: ScreenRect
-        var excludesSwoop: Bool
+        var target: CaptureTarget
+        /// Every frame is newer than this.
+        var startedAt: Double
     }
 
-    private var running: Running?
-    private var generation = 0
+    private let capturer: any ScreenCapturing
+    private let limits: CaptureLimits
     private let context = CIContext()
+    private var running: Running?
+    private var stopCount = 0
+    private var isEndedByUser = false
+    /// Finishes when the last request does. Requests take turns, so none can disturb the stream of another.
+    private var lastRequest: Task<Void, Never>?
+
+    init(capturer: any ScreenCapturing = LiveCapturer(), limits: CaptureLimits = CaptureLimits()) {
+        self.capturer = capturer
+        self.limits = limits
+    }
 
     func frame(for window: ScreenRect?) async throws -> CapturedFrame {
-        let requested = ProcessInfo.processInfo.systemUptime
-        let current = try await start(for: window)
-        // An unchanged screen is reported as "idle", which also confirms the held frame is current.
-        let deadline = requested + 2
-        while ProcessInfo.processInfo.systemUptime < deadline {
-            if current.box.confirmedAt >= requested, current.box.buffer != nil { break }
-            if current.box.isStopped { break }
-            try await Task.sleep(nanoseconds: 20_000_000)
+        let requested = Self.now()
+        let stops = stopCount
+        let previous = lastRequest
+        let task = Task { () async throws -> CapturedFrame in
+            await previous?.value
+            return try await self.take(window, requested: requested, stops: stops)
         }
-        guard !current.box.isStopped, let buffer = current.box.buffer else {
-            await stop()
-            throw ScreenReadingError.noFrame
+        // Holds no picture, unlike `task`.
+        lastRequest = Task { _ = await task.result }
+        return try await withTaskCancellationHandler {
+            try await task.value
+        } onCancel: {
+            task.cancel()
         }
-        let picture = CIImage(cvPixelBuffer: buffer)
-        guard let image = context.createCGImage(picture, from: picture.extent) else {
-            throw ScreenReadingError.encodingFailed
-        }
-        return CapturedFrame(image: image, displayFrame: current.displayFrame)
     }
 
-    func stop() async {
-        generation += 1
-        guard let old = running else { return }
-        running = nil
-        // Fails only when the stream has already stopped.
-        try? await old.stream.stopCapture()
+    func stop(endOfTask: Bool) async {
+        stopCount += 1
+        let old = running
+        if old?.box.stopReason == .stoppedByUser { isEndedByUser = true }
+        if endOfTask { isEndedByUser = false }
+        if let old { await retire(old) }
     }
 
-    /// Reuses the running stream when it shows the right display and leaves Swoop out; otherwise starts one.
-    private func start(for window: ScreenRect?) async throws -> Running {
-        let startingGeneration = generation
-        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
-        let frames = content.displays.map { Self.screenRect($0.frame) }
-        let main = content.displays.firstIndex { $0.displayID == CGMainDisplayID() }
-        guard let index = Geometry.displayIndex(for: window, displays: frames) ?? main, index < frames.count
-        else { throw ScreenReadingError.noDisplay }
-        let display = content.displays[index]
-        let ownID = ProcessInfo.processInfo.processIdentifier
-        let own = content.applications.filter { $0.processID == ownID }
+    private static func now() -> Double { ProcessInfo.processInfo.systemUptime }
 
-        if let running, !running.box.isStopped, running.displayID == display.displayID,
-           running.displayFrame == frames[index], running.excludesSwoop || own.isEmpty {
-            return running
+    private func take(_ window: ScreenRect?, requested: Double, stops: Int) async throws -> CapturedFrame {
+        // The second round is for a Swoop window that opened while the system did not list Swoop yet.
+        for _ in 0..<2 {
+            try checkWanted(stops)
+            let capturer = self.capturer
+            let prepared = try await withTimeLimit(seconds: limits.startUp) { try await capturer.prepare(for: window) }
+            try checkWanted(stops)
+
+            var current: Running
+            if let running, running.box.stopReason == nil, running.target.covers(prepared.target) {
+                current = running
+            } else {
+                current = try await start(prepared, stops: stops)
+            }
+            let wasSwoopOnScreen = capturer.isSwoopOnScreen()
+            var isFresh = try await waitForFrame(from: current, requested: requested)
+            if !isFresh, current.startedAt < requested {
+                try checkWanted(stops)
+                current = try await start(prepared, stops: stops)
+                isFresh = try await waitForFrame(from: current, requested: requested)
+            }
+            try checkWanted(stops)
+            guard isFresh, let buffer = current.box.freshBuffer(since: requested, startedAt: current.startedAt) else {
+                let reason = current.box.stopReason ?? .noFrame
+                await retire(current)
+                throw reason
+            }
+            if !current.target.excludesSwoop, wasSwoopOnScreen || capturer.isSwoopOnScreen() {
+                await retire(current)
+                continue
+            }
+            let picture = CIImage(cvPixelBuffer: buffer)
+            guard let image = context.createCGImage(picture, from: picture.extent) else {
+                throw ScreenReadingError.encodingFailed
+            }
+            return CapturedFrame(image: image, displayFrame: current.target.displayFrame)
         }
-        await stop()
+        throw ScreenReadingError.noFrame
+    }
 
-        let filter = SCContentFilter(display: display, excludingApplications: own, exceptingWindows: [])
-        let scale = Double(filter.pointPixelScale)
-        let configuration = SCStreamConfiguration()
-        configuration.width = Int((frames[index].width * scale).rounded())
-        configuration.height = Int((frames[index].height * scale).rounded())
-        configuration.minimumFrameInterval = CMTime(value: 1, timescale: 5)
-        configuration.pixelFormat = kCVPixelFormatType_32BGRA
-        configuration.showsCursor = false
-        configuration.queueDepth = 5
+    /// Throws when the request was cancelled or stopped, or when the user ended the capture.
+    private func checkWanted(_ stops: Int) throws {
+        try Task.checkCancellation()
+        guard stops == stopCount else { throw ScreenReadingError.noFrame }
+        if running?.box.stopReason == .stoppedByUser { isEndedByUser = true }
+        if isEndedByUser { throw ScreenReadingError.stoppedByUser }
+    }
 
+    private func start(_ prepared: any PreparedCapture, stops: Int) async throws -> Running {
+        if let running { await retire(running) }
+        try checkWanted(stops)
         let box = FrameBox()
-        let stream = SCStream(filter: filter, configuration: configuration, delegate: box)
-        try stream.addStreamOutput(box, type: .screen, sampleHandlerQueue: DispatchQueue(label: "swoop.capture"))
-        try await stream.startCapture()
-        // `stop` bumps the generation once above; any further change means someone else stopped or restarted.
-        guard generation <= startingGeneration + 1, running == nil else {
-            try? await stream.stopCapture()
-            throw ScreenReadingError.noFrame
+        let startedAt = Self.now()
+        let session = try await withTimeLimit(seconds: limits.startUp, late: { await $0.stop() }) {
+            try await prepared.start(into: box)
         }
-        let started = Running(
-            stream: stream,
-            box: box,
-            displayID: display.displayID,
-            displayFrame: frames[index],
-            excludesSwoop: !own.isEmpty
-        )
+        let started = Running(session: session, box: box, target: prepared.target, startedAt: startedAt)
+        do {
+            try checkWanted(stops)
+        } catch {
+            await retire(started)
+            throw error
+        }
         running = started
         return started
     }
 
-    private static func screenRect(_ rect: CGRect) -> ScreenRect {
-        ScreenRect(x: rect.minX, y: rect.minY, width: rect.width, height: rect.height)
-    }
-}
-
-/// Receives stream callbacks and holds the newest frame.
-private final class FrameBox: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
-    private let lock = NSLock()
-    private var latest: CVPixelBuffer?
-    private var confirmed = 0.0
-    private var stopped = false
-
-    var buffer: CVPixelBuffer? { lock.withLock { latest } }
-    var confirmedAt: Double { lock.withLock { confirmed } }
-    var isStopped: Bool { lock.withLock { stopped } }
-
-    func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
-        guard type == .screen,
-              let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false)
-                as? [[SCStreamFrameInfo: Any]],
-              let raw = attachments.first?[.status] as? Int,
-              let status = SCFrameStatus(rawValue: raw)
-        else { return }
-        let now = ProcessInfo.processInfo.systemUptime
-        let pixels = CMSampleBufferGetImageBuffer(sampleBuffer)
-        lock.withLock {
-            switch status {
-            case .complete:
-                if let pixels {
-                    latest = pixels
-                    confirmed = now
-                }
-            case .idle:
-                confirmed = now
-            case .blank, .suspended:
-                latest = nil
-            default:
-                break
-            }
-        }
+    /// Stops one stream. Leaves any other alone.
+    private func retire(_ old: Running) async {
+        if running?.box === old.box { running = nil }
+        old.box.markStopped(.noFrame)
+        let session = old.session
+        try? await withTimeLimit(seconds: limits.startUp) { await session.stop() }
     }
 
-    func stream(_ stream: SCStream, didStopWithError error: Error) {
-        lock.withLock {
-            stopped = true
-            latest = nil
+    /// Returns true once the stream holds a current frame, false when it takes too long or has stopped.
+    private func waitForFrame(from current: Running, requested: Double) async throws -> Bool {
+        let deadline = Self.now() + (current.startedAt < requested ? limits.confirmation : limits.firstFrame)
+        while true {
+            if current.box.stopReason != nil { return false }
+            if current.box.freshBuffer(since: requested, startedAt: current.startedAt) != nil { return true }
+            guard Self.now() < deadline else { return false }
+            try await Task.sleep(nanoseconds: 20_000_000)
         }
     }
 }

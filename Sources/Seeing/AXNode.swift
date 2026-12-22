@@ -13,24 +13,30 @@ struct AXNode: ElementNode {
         AXUIElementSetMessagingTimeout(element, Self.messagingTimeout)
     }
 
-    private static let attributes: [String] = [
+    /// What `decode` expects, in this order.
+    static let attributes: [String] = [
         kAXRoleAttribute, kAXSubroleAttribute, kAXTitleAttribute, kAXDescriptionAttribute,
         kAXRoleDescriptionAttribute, "AXPlaceholderValue", kAXHelpAttribute, kAXIdentifierAttribute,
-        "AXDOMClassList", kAXPositionAttribute, kAXSizeAttribute, kAXEnabledAttribute,
+        "AXDOMClassList", kAXPositionAttribute, kAXSizeAttribute, kAXEnabledAttribute, kAXSelectedAttribute,
     ]
 
     func info() -> NodeInfo {
         var copied: CFArray?
         let status = AXUIElementCopyMultipleAttributeValues(
             element, Self.attributes as CFArray, AXCopyMultipleAttributeOptions(rawValue: 0), &copied)
-        guard status == .success, let values = copied as? [AnyObject], values.count == Self.attributes.count
-        else { return NodeInfo(isSubroleUnknown: true) }
+        guard status == .success, let values = copied as? [AnyObject] else { return NodeInfo(isSubroleUnknown: true) }
+        return Self.decode(values)
+    }
 
+    /// Turns the answer for `attributes` into a `NodeInfo`. An attribute that could not be read holds an error.
+    static func decode(_ values: [AnyObject]) -> NodeInfo {
+        guard values.count == attributes.count else { return NodeInfo(isSubroleUnknown: true) }
         var info = NodeInfo()
         info.role = values[0] as? String ?? ""
         info.subrole = values[1] as? String ?? ""
-        if let error = Self.error(in: values[1]) {
-            info.isSubroleUnknown = error != .noValue && error != .attributeUnsupported
+        // Without either of them a password field cannot be ruled out.
+        info.isSubroleUnknown = values[0...1].contains { value in
+            error(in: value).map { !meansAbsent($0) } ?? false
         }
         info.title = values[2] as? String ?? ""
         info.detail = values[3] as? String ?? ""
@@ -40,30 +46,58 @@ struct AXNode: ElementNode {
         info.hints = [values[7] as? String ?? ""] + (values[8] as? [String] ?? [])
         var origin = CGPoint.zero
         var size = CGSize.zero
-        if Self.read(values[9], .cgPoint, into: &origin), Self.read(values[10], .cgSize, into: &size) {
+        if read(values[9], .cgPoint, into: &origin), read(values[10], .cgSize, into: &size) {
             // Accessibility positions are already global points from the top-left.
             info.frame = ScreenRect(x: origin.x, y: origin.y, width: size.width, height: size.height)
         }
         info.isEnabled = values[11] as? Bool ?? true
+        info.isSelected = values[12] as? Bool ?? false
         return info
     }
 
-    func value() -> String? {
-        let raw = copy(kAXValueAttribute)
-        if let text = raw as? String { return text }
-        if let number = raw as? NSNumber { return number.stringValue }
-        return nil
-    }
-
-    func children(role: String, limit: Int) -> [AXNode] {
-        if role == "AXTable" || role == "AXOutline" {
-            let rows = nodes(kAXVisibleRowsAttribute, limit: limit)
-            if !rows.isEmpty { return rows }
+    func value() -> Reading<String> {
+        switch copy(kAXValueAttribute) {
+        case .value(let raw):
+            if let text = raw as? String { return .value(text) }
+            if let number = raw as? NSNumber { return .value(number.stringValue) }
+            return .absent
+        case .absent:
+            return .absent
+        case .failed:
+            return .failed
         }
-        return nodes(kAXChildrenAttribute, limit: limit)
     }
 
-    func parent() -> AXNode? {
+    func children(role: String, limit: Int) -> ChildList<AXNode> {
+        if role == "AXTable" || role == "AXOutline" {
+            var rows = nodes(kAXVisibleRowsAttribute, from: 0, limit: limit)
+            if !rows.nodes.isEmpty {
+                if let header = node("AXHeader").found { rows.nodes.insert(header, at: 0) }
+                return rows
+            }
+        }
+        let first = nodes(kAXChildrenAttribute, from: 0, limit: limit)
+        guard first.nodes.count >= limit else { return first }
+
+        // A long list: prefer what is on screen, or else read both ends, since a chat is scrolled to the bottom.
+        let visible = nodes("AXVisibleChildren", from: 0, limit: limit)
+        if !visible.nodes.isEmpty { return visible }
+        var count: CFIndex = 0
+        guard AXUIElementGetAttributeValueCount(element, kAXChildrenAttribute as CFString, &count) == .success
+        else { return ChildList(nodes: first.nodes, isIncomplete: true) }
+        guard count > limit else { return first }
+        let ends = Self.ends(count: count, limit: limit)
+        let last = nodes(kAXChildrenAttribute, from: ends.lastStart, limit: ends.lastCount)
+        return ChildList(nodes: Array(first.nodes.prefix(ends.firstCount)) + last.nodes, isIncomplete: true)
+    }
+
+    /// Splits `limit` children between the start and the end of a list of `count`, which is longer than `limit`.
+    static func ends(count: Int, limit: Int) -> (firstCount: Int, lastStart: Int, lastCount: Int) {
+        let lastCount = limit - limit / 2
+        return (limit / 2, count - lastCount, lastCount)
+    }
+
+    func parent() -> Reading<AXNode> {
         node(kAXParentAttribute)
     }
 
@@ -71,22 +105,42 @@ struct AXNode: ElementNode {
         CFEqual(element, other.element)
     }
 
-    func node(_ attribute: String) -> AXNode? {
-        guard let raw = copy(attribute), CFGetTypeID(raw) == AXUIElementGetTypeID() else { return nil }
-        return AXNode(raw as! AXUIElement)
+    func node(_ attribute: String) -> Reading<AXNode> {
+        switch copy(attribute) {
+        case .value(let raw):
+            guard CFGetTypeID(raw) == AXUIElementGetTypeID() else { return .absent }
+            return .value(AXNode(raw as! AXUIElement))
+        case .absent:
+            return .absent
+        case .failed:
+            return .failed
+        }
     }
 
-    func nodes(_ attribute: String, limit: Int) -> [AXNode] {
+    func nodes(_ attribute: String, from start: Int, limit: Int) -> ChildList<AXNode> {
         var copied: CFArray?
-        let status = AXUIElementCopyAttributeValues(element, attribute as CFString, 0, limit, &copied)
-        guard status == .success, let elements = copied as? [AXUIElement] else { return [] }
-        return elements.map { AXNode($0) }
+        let status = AXUIElementCopyAttributeValues(element, attribute as CFString, start, limit, &copied)
+        guard status == .success, let elements = copied as? [AXUIElement] else {
+            // An element without children may answer with one of several errors, so only a lost answer counts as a failure.
+            let isLost = status == .cannotComplete || status == .apiDisabled || status == .invalidUIElement
+            return ChildList(isIncomplete: isLost)
+        }
+        return ChildList(nodes: elements.map { AXNode($0) })
     }
 
-    private func copy(_ attribute: String) -> CFTypeRef? {
+    private func copy(_ attribute: String) -> Reading<CFTypeRef> {
         var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, attribute as CFString, &value) == .success else { return nil }
-        return value
+        let status = AXUIElementCopyAttributeValue(element, attribute as CFString, &value)
+        if status == .success {
+            guard let value else { return .absent }
+            return .value(value)
+        }
+        return Self.meansAbsent(status) ? .absent : .failed
+    }
+
+    /// True for the errors that say "there is none" rather than "no answer".
+    private static func meansAbsent(_ error: AXError) -> Bool {
+        error == .noValue || error == .attributeUnsupported
     }
 
     private static func error(in value: AnyObject) -> AXError? {
