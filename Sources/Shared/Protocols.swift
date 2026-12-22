@@ -11,6 +11,11 @@ public protocol ScreenReading: AnyObject, Sendable {
 }
 
 /// Performs clicks, typing, keys, scrolls and app actions.
+///
+/// This is the last step before the Mac is touched, and it does not judge actions. The caller (the task loop) may only
+/// pass an action that got the verdict `.allow`, or `.ask` followed by the user's approval of that same action.
+/// Practice mode is enforced here, by the implementation: while it is on, `perform` records the action and sends
+/// nothing to the Mac, whoever calls it.
 public protocol InputPerforming: AnyObject, Sendable {
     /// Performs one action. Must honour Task cancellation, including between typed characters.
     func perform(_ action: ResolvedAction) async throws
@@ -22,11 +27,15 @@ public enum UserInterrupt: Equatable, Sendable {
     case stop
     /// Mouse or keyboard input from the user: pause the task.
     case userInput
+    /// Watching stopped working after it had started, for example because macOS turned the event tap off or took the
+    /// permission away. Double Escape can no longer be seen, so stop the task and start no other until `start` succeeds.
+    case monitoringLost
 }
 
 /// Watches for interrupts from the user.
 public protocol InterruptMonitoring: AnyObject, Sendable {
-    /// Starts watching; `handler` is called for each interrupt.
+    /// Starts watching; `handler` is called for each interrupt. Throws when watching cannot start.
+    /// A failure after that must be reported as `.monitoringLost`, never silently.
     func start(handler: @escaping @Sendable (UserInterrupt) -> Void) throws
     /// Stops watching.
     func stop()

@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+# Runs the posting step of claude-approve.yml against a stand-in for gh, and proves that it approves only on a clear
+# verdict for a commit that is still the newest, with both checks passed and no open thread.
+set -euo pipefail
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+mkdir "$tmp/bin"
+sed -n '/# post-verdict begin/,/# post-verdict end/p' "$here/../workflows/claude-approve.yml" > "$tmp/post.sh"
+grep -q "pulls/\$PR/reviews" "$tmp/post.sh" || { echo "::error title=Approval test::posting step not found"; exit 1; }
+
+cat > "$tmp/bin/gh" <<'GH'
+#!/usr/bin/env bash
+[ -z "${GH_BROKEN:-}" ] || exit 1
+case "$*" in
+  *"--method POST repos/o/r/pulls/7/reviews"*) cat > "$POSTED" ;;
+  *graphql*) echo "$THREADS" ;;
+  *check-runs*) echo "$CHECKS" ;;
+  *pulls/7*) echo "$CURRENT" ;;
+  *) echo "unexpected call: gh $*" >&2; exit 1 ;;
+esac
+GH
+chmod +x "$tmp/bin/gh"
+
+check() { printf '{"name":"%s","conclusion":%s,"app":{"slug":"%s"}}' "$1" "$2" "${3:-github-actions}"; }
+runs() { local IFS=,; echo "{\"check_runs\":[$*]}"; }
+threads() { echo "{\"data\":{\"repository\":{\"pullRequest\":{\"reviewThreads\":{\"totalCount\":$1,\"nodes\":[$2]}}}}}"; }
+scan=$(check "Secret scan" '"success"')
+build=$(check "Build, test, package" '"success"')
+good_checks=$(runs "$scan" "$build")
+no_threads=$(threads 0 "")
+
+expect() { # $1 = APPROVE, REQUEST_CHANGES or NOTHING; $2 = case; $3 = verdict; then optional checks, threads, newest commit
+  local got=NOTHING
+  rm -f "$tmp/posted"
+  VERDICT="$3" CHECKS="${4:-$good_checks}" THREADS="${5:-$no_threads}" CURRENT="${6:-abc}" POSTED="$tmp/posted" \
+    REPO=o/r PR=7 HEAD_SHA=abc QUERY=q PATH="$tmp/bin:$PATH" bash "$tmp/post.sh" > "$tmp/output" 2>&1 || true
+  if [ -s "$tmp/posted" ]; then
+    got=$(jq -r .event "$tmp/posted")
+    [ "$(jq -r .commit_id "$tmp/posted")" = abc ] && [ -n "$(jq -r .body "$tmp/posted")" ] || got="a broken review"
+  fi
+  [ "$got" = "$1" ] || { cat "$tmp/output"; echo "::error title=Approval test::$2: expected $1, got $got"; exit 1; }
+}
+
+ok=$'APPROVE\nAll fine.\n'
+expect APPROVE "clear approval" "$ok"
+expect APPROVE "approval without a text" "APPROVE"
+expect REQUEST_CHANGES "clear refusal" $'REQUEST_CHANGES\nA bug.'
+grep -q "A bug" "$tmp/posted" || { echo "::error title=Approval test::the text of the review was lost"; exit 1; }
+for unclear in "" $'\nAPPROVE' "approve" "APPROVE " " APPROVE" $'APPROVE\r\nfine' "APPROVED" "I APPROVE" \
+  $'REQUEST_CHANGES\nAPPROVE' '$(echo APPROVE)' "\`echo APPROVE\`"; do
+  expect REQUEST_CHANGES "unclear verdict '$unclear'" "$unclear"
+done
+expect REQUEST_CHANGES "failed check" "$ok" "$(runs "$scan" "$(check "Build, test, package" '"failure"')")"
+expect REQUEST_CHANGES "unfinished check" "$ok" "$(runs "$scan" "$(check "Build, test, package" null)")"
+expect REQUEST_CHANGES "missing check" "$ok" "$(runs "$scan")"
+expect REQUEST_CHANGES "no checks" "$ok" "$(runs)"
+expect REQUEST_CHANGES "one of two runs failed" "$ok" "$(runs "$scan" "$build" "$(check "Secret scan" '"failure"')")"
+expect REQUEST_CHANGES "check from another app" "$ok" "$(runs "$scan" "$(check "Build, test, package" '"success"' other)")"
+expect APPROVE "resolved thread" "$ok" "$good_checks" "$(threads 1 '{"isResolved":true}')"
+expect REQUEST_CHANGES "open thread" "$ok" "$good_checks" "$(threads 1 '{"isResolved":false}')"
+expect REQUEST_CHANGES "threads that were not listed" "$ok" "$good_checks" "$(threads 101 '{"isResolved":true}')"
+expect NOTHING "new commit during the review" "$ok" "$good_checks" "$no_threads" def
+export GH_BROKEN=1
+expect NOTHING "GitHub cannot be reached" "$ok"
+unset GH_BROKEN
+
+# The job that runs Claude must stay without a shell, without write access and without the pull request checked out.
+sed -n '/^  review:/,/^  post:/p' "$here/../workflows/claude-approve.yml" > "$tmp/review.yml"
+weak() { echo "::error title=Approval test::the review job $1"; exit 1; }
+grep -qF -- '--permission-mode dontAsk' "$tmp/review.yml" || weak "must refuse every tool that is not allowed"
+grep -qF -- '--tools "Read,Grep,Glob,Write"' "$tmp/review.yml" || weak "must not get more tools"
+if grep -qE '^ +[a-z-]+: write' "$tmp/review.yml"; then weak "must not have write access"; fi
+[ "$(grep -E '^ +ref: ' "$tmp/review.yml" | tr -d ' ')" = 'ref:${{github.event.repository.default_branch}}' ] ||
+  weak "must check out the default branch only"
+echo "Approval test passed"
