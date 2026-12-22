@@ -14,6 +14,11 @@ final class TestWindow<Content: View> {
 
     private let window: KeyWindow
     private let host: NSHostingView<Content>
+    private var log: [String] = []
+
+    private func note(_ step: String) {
+        log.append("\(step)=\(window.firstResponder.map { String(describing: type(of: $0)).prefix(40) } ?? "none")")
+    }
 
     init(_ view: Content, size: CGSize = CGSize(width: 500, height: 500)) {
         KeyboardNavigation.turnOnForThisProcess()
@@ -29,13 +34,28 @@ final class TestWindow<Content: View> {
         window.makeKeyAndOrderFront(nil)
         host.layoutSubtreeIfNeeded()
         settle()
+        note("shown")
+        // Sends the "became key" notifications that the system only sends to the active app's window.
+        window.becomeKey()
+        settle()
+        note("becomeKey")
+        if window.firstResponder === window {
+            window.makeFirstResponder(host)
+            settle()
+            note("host accepts \(host.acceptsFirstResponder)")
+        }
+        if window.firstResponder === window {
+            window.selectNextKeyView(nil)
+            settle()
+            note("next key view")
+        }
     }
 
     /// Extra detail for a failure message.
     var state: String {
         let responder = window.firstResponder.map { String(describing: type(of: $0)) } ?? "none"
         let access = NSApplication.shared.isFullKeyboardAccessEnabled
-        return "first responder: \(responder), keyboard access: \(access), tree: \(Self.describe(host, depth: 0))"
+        return "\(log) first responder: \(responder), keyboard access: \(access), tree: \(Self.describe(host, depth: 0))"
     }
 
     private static func describe(_ element: Any, depth: Int) -> String {
@@ -89,6 +109,25 @@ final class TestWindow<Content: View> {
         }
         run(for: 0.02)
         window.sendEvent(up)
+    }
+
+    /// Clicks at a point measured from the bottom right corner of the content.
+    func click(fromRight x: CGFloat, fromBottom y: CGFloat) {
+        for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+            guard let event = NSEvent.mouseEvent(
+                with: type,
+                location: CGPoint(x: host.bounds.width - x, y: y),
+                modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: window.windowNumber,
+                context: nil,
+                eventNumber: 0,
+                clickCount: 1,
+                pressure: type == .leftMouseDown ? 1 : 0
+            ) else { preconditionFailure("could not make a click event") }
+            window.sendEvent(event)
+            run(for: 0.02)
+        }
     }
 
     private func run(for seconds: TimeInterval) {

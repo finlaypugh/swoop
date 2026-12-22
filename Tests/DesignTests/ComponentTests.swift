@@ -107,7 +107,7 @@ final class ComponentTests: XCTestCase {
             defer { window.close() }
             let bitmap = try XCTUnwrap(window.bitmap())
             let scale = CGFloat(bitmap.pixelsWide) / size.width
-            let button = try XCTUnwrap(bounds(in: bitmap, where: isDangerFill), "\(name): \(commonColours(bitmap)) \(window.state.prefix(3000))")
+            let button = try XCTUnwrap(bounds(in: bitmap, where: isDangerFill), name)
             XCTAssertEqual(button.maxX / scale, size.width - Spacing.large, accuracy: 2, name)
             XCTAssertEqual(button.maxY / scale, size.height - Spacing.large, accuracy: 2, name)
             // Room is left for Cancel.
@@ -115,21 +115,11 @@ final class ComponentTests: XCTestCase {
         }
     }
 
-    private func commonColours(_ bitmap: NSBitmapImageRep) -> String {
-        var counts: [String: Int] = [:]
-        for y in 0..<bitmap.pixelsHigh {
-            for x in 0..<bitmap.pixelsWide {
-                counts[bitmap.colorAt(x: x, y: y).map(String.init(describing:)) ?? "nil", default: 0] += 1
-            }
-        }
-        return counts.sorted { $0.value > $1.value }.prefix(6).map { "\($0.key) x\($0.value)" }.joined(separator: "; ")
-    }
-
+    /// Compares the raw values: the bitmap holds sRGB numbers but labels them with another colour space.
     private func isDangerFill(_ colour: NSColor) -> Bool {
-        guard colour.alphaComponent > 0.9, let actual = RGB(colour) else { return false }
         let expected = Palette.dangerFill
-        return abs(actual.red - expected.red) < 0.05
-            && abs(actual.green - expected.green) < 0.05
-            && abs(actual.blue - expected.blue) < 0.05
+        return abs(Double(colour.redComponent) - expected.red) < 0.05
+            && abs(Double(colour.greenComponent) - expected.green) < 0.05
+            && abs(Double(colour.blueComponent) - expected.blue) < 0.05
     }
 }

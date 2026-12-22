@@ -130,6 +130,25 @@ final class ConfirmationTests: XCTestCase {
         XCTAssertEqual(cancelled, 0)
     }
 
+    func testClickingConfirmTwiceConfirmsOnce() {
+        let view = card()
+        let window = TestWindow(view, size: NSHostingView(rootView: view).fittingSize)
+        defer { window.close() }
+        window.waitUntilConfirmWorks()
+        clickConfirm(in: window)
+        XCTAssertTrue(window.wait { self.confirmed == 1 }, window.state)
+        clickConfirm(in: window)
+        window.press(.escape)
+        window.settle()
+        XCTAssertEqual(confirmed, 1)
+        XCTAssertEqual(cancelled, 0)
+    }
+
+    /// The main action sits in the bottom right corner of the card.
+    private func clickConfirm<Content: View>(in window: TestWindow<Content>) {
+        window.click(fromRight: Spacing.large + 20, fromBottom: Spacing.large + 12)
+    }
+
     func testSpaceCancelsBecauseCancelStartsFocused() {
         let window = TestWindow(card())
         defer { window.close() }
