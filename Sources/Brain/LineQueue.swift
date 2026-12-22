@@ -1,12 +1,18 @@
 import Foundation
 
-/// Hands reply lines to one reader. Unlike a plain stream buffer, cancelling drops lines not yet read,
-/// so no command is run after a stop.
+/// Hands reply lines to one reader. Unlike a plain stream buffer, a failure or a cancel drops the lines not yet read,
+/// so nothing more is run after a stop or a broken reply. A line the reader has already taken cannot be recalled.
+///
+/// The reader is only ever woken after the lock is released, and callers must not hold a lock of their own when they
+/// call `push`, `finish`, `fail` or `cancel`: waking a task can wait for a cancellation that is in progress.
 final class LineQueue: @unchecked Sendable {
     private let lock = NSLock()
     private var lines: [String] = []
     private var ending: Result<String?, Error>?
     private var waiter: CheckedContinuation<String?, Error>?
+
+    /// True once the queue has finished, failed or been cancelled.
+    var hasEnded: Bool { lock.withLock { ending != nil } }
 
     /// Adds a line. Ignored after the end.
     func push(_ line: String) {
@@ -23,32 +29,39 @@ final class LineQueue: @unchecked Sendable {
     }
 
     /// Ends the queue once the lines already in it have been read.
-    func finish(_ error: Error? = nil) {
-        end(error, dropLines: false)
-    }
-
-    /// Ends the queue now and drops unread lines, even if it had already finished.
-    func cancel() {
-        end(CancellationError(), dropLines: true)
-    }
-
-    private func end(_ error: Error?, dropLines: Bool) {
-        let result: Result<String?, Error>
-        if let error {
-            result = .failure(error)
-        } else {
-            result = .success(nil)
-        }
+    func finish() {
         let waiting: CheckedContinuation<String?, Error>? = lock.withLock {
-            if dropLines && !lines.isEmpty {
-                lines.removeAll()
-                ending = result
-            }
-            if ending == nil { ending = result }
+            guard ending == nil else { return nil }
+            ending = .success(nil)
             defer { waiter = nil }
             return waiter
         }
-        waiting?.resume(with: result)
+        waiting?.resume(returning: nil)
+    }
+
+    /// Ends the queue with an error and drops unread lines.
+    func fail(_ error: Error) {
+        stop(error, evenIfEnded: false)
+    }
+
+    /// Ends the queue now and drops unread lines, even if the reply was complete.
+    /// True if the reader had not been given everything.
+    @discardableResult
+    func cancel() -> Bool {
+        stop(CancellationError(), evenIfEnded: true)
+    }
+
+    @discardableResult
+    private func stop(_ error: Error, evenIfEnded: Bool) -> Bool {
+        let (changed, waiting): (Bool, CheckedContinuation<String?, Error>?) = lock.withLock {
+            guard ending == nil || (evenIfEnded && !lines.isEmpty) else { return (false, nil) }
+            lines.removeAll()
+            ending = .failure(error)
+            defer { waiter = nil }
+            return (true, waiter)
+        }
+        waiting?.resume(throwing: error)
+        return changed
     }
 
     /// The next line, or nil at the end.
@@ -66,7 +79,8 @@ final class LineQueue: @unchecked Sendable {
         }
     }
 
-    /// A stream over the queue. `onAbandon` runs if the reading task is cancelled or the stream is dropped.
+    /// A stream over the queue. `onAbandon` runs, possibly more than once, if the reading task is cancelled or the
+    /// stream is dropped. It must not block.
     func stream(onAbandon: @escaping @Sendable () -> Void) -> AsyncThrowingStream<String, Error> {
         let guardian = AbandonGuard(action: onAbandon)
         return AsyncThrowingStream(unfolding: {

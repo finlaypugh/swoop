@@ -1,18 +1,44 @@
 import Foundation
 import SwoopShared
 
-/// A short summary of a task, given to a new model when Swoop switches tier.
+/// A kind of step Swoop took. A fixed list, so that no screen text can get into a summary.
+public enum TaskStep: String, CaseIterable, Sendable {
+    case clicked = "clicked"
+    case typed = "typed text"
+    case pressedKey = "pressed a key"
+    case scrolled = "scrolled"
+    case openedApp = "opened an app"
+    case quitApp = "quit an app"
+    case waited = "waited"
+    case looked = "looked at the screen"
+    case failed = "a step failed"
+
+    /// The step for an action that was performed.
+    public init(_ action: Action) {
+        switch action {
+        case .click: self = .clicked
+        case .type: self = .typed
+        case .key: self = .pressedKey
+        case .scroll: self = .scrolled
+        case .openApp: self = .openedApp
+        case .quitApp: self = .quitApp
+        case .wait: self = .waited
+        }
+    }
+}
+
+/// A short summary of a task, given to a new process when Swoop switches tier or has to start again.
 public enum TaskSummary {
+    /// Longest user request kept, in Unicode scalars.
+    static let maxRequest = 4_000
     /// Longest summary, in Unicode scalars.
-    static let maxLength = 1200
+    static let maxLength = 5_000
 
     /// Builds the summary from the user's request and the most recent steps.
-    /// Describe steps by kind ("clicked a button"), without text copied from the screen: a summary is not marked as screen text.
-    public static func make(request: String, steps: [String] = []) -> String {
-        var parts = ["The user asked: \(ScreenText.clean(request, limit: 500))."]
+    public static func make(request: String, steps: [TaskStep] = []) -> String {
+        var parts = ["The user asked: \(ScreenText.clean(request, limit: maxRequest))."]
         if !steps.isEmpty {
-            let recent = steps.suffix(8).map { ScreenText.clean($0, limit: 80) }
-            parts.append("Done so far: \(recent.joined(separator: "; ")).")
+            parts.append("Done so far: \(steps.suffix(12).map(\.rawValue).joined(separator: "; ")).")
         }
         return parts.joined(separator: " ")
     }
@@ -20,14 +46,14 @@ public enum TaskSummary {
 
 /// Builds the messages sent to `claude`.
 enum PromptBuilder {
-    /// Most elements listed in one message.
-    static let maxElements = 500
+    /// Most text spent on the element list in one message, in Unicode scalars. A process keeps every earlier message.
+    static let maxListLength = 30_000
 
     /// One stream-json user message, ending in a newline.
     static func message(for request: ModelRequest, includeSummary: Bool) throws -> Data {
         var content: [[String: Any]] = []
-        let image = request.image.flatMap { $0.jpeg.isEmpty ? nil : $0 }
-        if let image {
+        if let image = request.image {
+            guard !image.jpeg.isEmpty, image.pixelWidth > 0, image.pixelHeight > 0 else { throw BrainError.badImage }
             let source: [String: Any] = [
                 "type": "base64",
                 "media_type": "image/jpeg",
@@ -35,7 +61,7 @@ enum PromptBuilder {
             ]
             content.append(["type": "image", "source": source])
         }
-        let text = self.text(for: request, image: image, includeSummary: includeSummary)
+        let text = self.text(for: request, includeSummary: includeSummary)
         content.append(["type": "text", "text": text])
         let object: [String: Any] = ["type": "user", "message": ["role": "user", "content": content] as [String: Any]]
         var data = try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
@@ -43,13 +69,13 @@ enum PromptBuilder {
         return data
     }
 
-    static func text(for request: ModelRequest, image: ScreenImage?, includeSummary: Bool) -> String {
+    static func text(for request: ModelRequest, includeSummary: Bool) -> String {
         var parts: [String] = []
         if includeSummary, let summary = request.taskSummary, !summary.isEmpty {
             parts.append("Task so far: \(ScreenText.clean(summary, limit: TaskSummary.maxLength))")
         }
         parts.append(ScreenText.withoutDelimiters(request.text))
-        if let image {
+        if let image = request.image {
             parts.append("The attached image is \(image.pixelWidth) by \(image.pixelHeight) pixels.")
         }
         if let snapshot = request.snapshot {
@@ -70,8 +96,16 @@ enum PromptBuilder {
         }
         if snapshot.isSecureInputActive { lines.append("Secure input is on, so typing is not possible.") }
         if let focused = snapshot.focused { lines.append("Focused: \(describe(focused))") }
-        lines += snapshot.elements.prefix(maxElements).map { "- \(describe($0))" }
-        let hidden = snapshot.elements.count - maxElements
+        var listed = 0
+        var length = 0
+        for element in snapshot.elements {
+            let line = "- \(describe(element))"
+            length += line.unicodeScalars.count + 1
+            if length > maxListLength { break }
+            lines.append(line)
+            listed += 1
+        }
+        let hidden = snapshot.elements.count - listed
         if hidden > 0 { lines.append("(\(hidden) more elements not listed)") }
         lines.append(ScreenText.closingDelimiter)
         return lines.joined(separator: "\n")
@@ -79,8 +113,9 @@ enum PromptBuilder {
 
     private static func describe(_ element: UIElement) -> String {
         let role = ScreenText.clean(element.role, limit: 40)
-        // Treat a secure role as secure even if the flag was missed.
-        let isSecure = element.isSecure || role.lowercased().contains("secure")
+        // Treat a secure role as secure even if the flag was missed. Reads the whole role, not the shortened one.
+        let wholeRole = ScreenText.clean(element.role, limit: max(element.role.unicodeScalars.count, 1))
+        let isSecure = element.isSecure || wholeRole.lowercased().contains("secure")
         var line = "[\(element.id)] \(role.hasPrefix("AX") ? String(role.dropFirst(2)) : role)"
         let label = ScreenText.clean(element.label)
         if !label.isEmpty { line += " \"\(label)\"" }

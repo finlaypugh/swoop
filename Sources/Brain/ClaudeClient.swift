@@ -3,15 +3,30 @@ import SwoopShared
 
 /// Talks to the user's own `claude` program. Keeps one process per task, plus a warm spare for the next.
 ///
-/// Always set `ModelRequest.taskSummary` after the first request of a task: it is sent only when the request goes to a
-/// new process (a tier switch, or after an error), which knows nothing of the task so far.
+/// Call `newTask()` before each new task, and set `ModelRequest.taskSummary` on every request after the first. The
+/// summary is sent only when a request goes to a process that has not seen the task: after a tier switch, an error or a
+/// cancel. Without one, such a request fails with `BrainError.missingSummary`.
+///
+/// Processes are started, written to and stopped on a private serial queue, so no call here waits for them except
+/// `shutdown()`. Locks are never held while a reader is woken.
 public final class ClaudeClient: ModelClient, @unchecked Sendable {
-    /// One process and what has been read from it.
+    /// Runs work after a delay in seconds.
+    typealias Delay = @Sendable (Double, @escaping @Sendable () -> Void) -> Void
+
+    /// Longest silence before a reply is given up, in seconds.
+    static let silenceLimit = 60.0
+    /// How many times to check for silence within the limit.
+    static let silenceChecks = 4
+
+    /// One process and what has been read from it. Guarded by `state`.
     private final class Slot: @unchecked Sendable {
         let tier: ModelTier
         var parser: StreamParser
         var process: BrainProcess?
         var isDead = false
+        var hasExited = false
+        var exitCode: Int32?
+        var hasOutput = false
 
         init(tier: ModelTier) {
             self.tier = tier
@@ -19,73 +34,83 @@ public final class ClaudeClient: ModelClient, @unchecked Sendable {
         }
     }
 
-    private struct Turn {
-        let id: UUID
-        let slot: Slot
-        let queue: LineQueue
+    /// One request and its reply. The variables are guarded by `state`.
+    private final class Turn: @unchecked Sendable {
+        let request: ModelRequest
+        let isFableApproved: Bool
+        let queue = LineQueue()
+        var slot: Slot?
+        var isDone = false
+        /// True while the request may be sent again if its process turns out to be dead.
+        var canRetry = false
+        var quietChecks = 0
+
+        init(request: ModelRequest, isFableApproved: Bool) {
+            self.request = request
+            self.isFableApproved = isFableApproved
+        }
     }
 
     private let launcher: ProcessLaunching
-    /// Held for a whole public operation. Taken before `state`; never taken by process callbacks.
-    private let operation = NSLock()
-    /// Guards everything below, and the contents of slots.
+    private let delay: Delay
+    /// Everything that starts, writes to or stops a process runs here, in order.
+    private let worker = DispatchQueue(label: "swoop.brain.client")
+    /// Guards everything below. Never held while calling a process, a launcher or a `LineQueue` method that wakes a reader.
     private let state = NSLock()
     private var current: Slot?
     private var spare: Slot?
+    /// The latest turn, which may be over but hold unread lines.
     private var turn: Turn?
-    /// The latest reply, which may hold unread lines after its turn has ended.
-    private var lastQueue: LineQueue?
+    /// True once a line of the current task has been handed on, so a new process would lack context.
+    private var isTaskUnderWay = false
     private var unavailable: Set<ModelTier> = []
     private var spareTier: ModelTier = .haiku
-    private var isFableAllowed = false
     private var isShutDown = false
+    /// Processes asked to stop that have not reported their exit yet.
+    private var stopping: [ObjectIdentifier: BrainProcess] = [:]
 
     /// - Parameter claudePath: where the user says `claude` is, or nil to look in the usual places.
     public convenience init(claudePath: String? = nil) {
         self.init(launcher: ClaudeLauncher(userPath: claudePath))
     }
 
-    init(launcher: ProcessLaunching) {
+    init(
+        launcher: ProcessLaunching,
+        delay: @escaping Delay = { DispatchQueue.global().asyncAfter(deadline: .now() + $0, execute: $1) }
+    ) {
         self.launcher = launcher
+        self.delay = delay
     }
 
     deinit {
-        retire(current)
-        retire(spare)
+        turn?.queue.cancel()
+        for slot in [current, spare] {
+            slot?.process?.terminate()
+            slot?.process = nil
+        }
     }
 
     // MARK: ModelClient
 
     /// Sends a request. A reply still in progress is cancelled first. Errors are `BrainError` or `CancellationError`.
+    /// Fable needs `send(_:fableApproval:)`.
     public func send(_ request: ModelRequest) -> AsyncThrowingStream<String, Error> {
-        let queue = LineQueue()
-        let id = UUID()
-        operation.withLock {
-            stopTurn()
-            state.withLock { lastQueue = queue }
-            do {
-                try start(request, id: id, queue: queue)
-            } catch {
-                queue.finish(error)
-            }
-            warmSpare()
-        }
-        return queue.stream { [weak self] in self?.abandon(id, queue: queue) }
+        send(request, fableApproval: nil)
     }
 
-    /// Stops the reply in progress, and drops any lines not yet read even if the reply was already complete.
+    /// Stops the reply in progress and drops any lines not yet read, at once. If anything was dropped, the process goes
+    /// too, since it would believe those commands had run.
     public func cancel() async {
-        operation.withLock {
-            if stopTurn() { warmSpare() }
-        }
+        stopReply()
     }
 
     /// Forgets the current task. The next request goes to a clean process.
     public func newTask() async {
-        operation.withLock {
-            stopTurn()
-            retire(state.withLock { current })
-            warmSpare()
+        stopReply()
+        worker.async {
+            self.state.withLock { self.isTaskUnderWay = false }
+            self.retire(self.state.withLock { self.current })
+            self.warmSpare()
         }
     }
 
@@ -96,68 +121,134 @@ public final class ClaudeClient: ModelClient, @unchecked Sendable {
 
     // MARK: Extras for the app
 
-    /// Starts the warm spare. Call at launch, and with the pinned tier when the user pins one.
-    /// Fable is never kept warm.
-    public func prepare(tier: ModelTier = .haiku) {
-        guard tier != .fable else { return }
-        operation.withLock {
-            let unwanted: Slot? = state.withLock {
-                spareTier = tier
-                return spare?.tier == tier ? nil : spare
-            }
-            retire(unwanted)
-            warmSpare()
+    /// Sends a request, with the user's approval of Fable from `ModelRouter.fableApproval` if there is one.
+    /// A Fable request without it is refused.
+    public func send(_ request: ModelRequest, fableApproval: FableApproval?) -> AsyncThrowingStream<String, Error> {
+        let turn = Turn(request: request, isFableApproved: fableApproval != nil)
+        let previous: Turn? = state.withLock {
+            defer { self.turn = turn }
+            return self.turn
+        }
+        let wasCut = previous?.queue.cancel() ?? false
+        worker.async {
+            if wasCut { self.retireProcess(of: previous) }
+            self.begin(turn)
+            self.warmSpare()
+        }
+        checkSilence(of: turn)
+        let queue = turn.queue
+        return queue.stream { [weak self] in
+            if queue.cancel() { self?.cleanUp(after: turn) }
         }
     }
 
-    /// Allows Fable. Call only after the user has agreed to it.
-    public func allowFable() {
-        state.withLock { isFableAllowed = true }
+    /// Starts the warm spare. Call at launch, and with the pinned tier when the user pins one. Models hidden earlier are
+    /// tried again. Fable is never kept warm.
+    public func prepare(tier: ModelTier = .haiku) {
+        worker.async {
+            let unwanted: Slot? = self.state.withLock {
+                self.unavailable = []
+                guard tier != .fable else { return nil }
+                self.spareTier = tier
+                return self.spare?.tier == tier ? nil : self.spare
+            }
+            self.retire(unwanted)
+            self.warmSpare()
+        }
     }
 
-    /// Stops every process. Call when the app quits.
+    /// Stops every process and waits up to a second for them to end. Call when the app quits.
     public func shutdown() {
-        operation.withLock {
-            stopTurn()
-            state.withLock { isShutDown = true }
+        state.withLock { isShutDown = true }
+        stopReply()
+        let processes: [BrainProcess] = worker.sync {
             retire(state.withLock { current })
             retire(state.withLock { spare })
+            return state.withLock { Array(stopping.values) }
+        }
+        let deadline = Date(timeIntervalSinceNow: 1)
+        for process in processes { process.waitForExit(seconds: max(0, deadline.timeIntervalSinceNow)) }
+    }
+
+    /// Waits until everything asked for so far has been done. For tests.
+    func settle() {
+        worker.sync {}
+    }
+
+    // MARK: Stopping
+
+    private func stopReply() {
+        guard let turn = state.withLock({ self.turn }), turn.queue.cancel() else { return }
+        cleanUp(after: turn)
+    }
+
+    private func cleanUp(after turn: Turn) {
+        worker.async {
+            self.retireProcess(of: turn)
+            self.warmSpare()
         }
     }
 
-    // MARK: Private. Callers hold `operation`.
+    // MARK: On `worker`
 
-    private func start(_ request: ModelRequest, id: UUID, queue: LineQueue) throws {
-        let tier = request.tier
-        try state.withLock {
+    private func retireProcess(of turn: Turn?) {
+        retire(state.withLock {
+            turn?.isDone = true
+            return turn?.slot
+        })
+    }
+
+    private func begin(_ turn: Turn) {
+        guard !turn.queue.hasEnded else { return }
+        do {
+            try start(turn)
+        } catch {
+            state.withLock { turn.isDone = true }
+            turn.queue.fail(error)
+        }
+    }
+
+    private func start(_ turn: Turn) throws {
+        let tier = turn.request.tier
+        let existing: Slot? = try state.withLock {
             if isShutDown { throw BrainError.launchFailed }
-            if tier == .fable && !isFableAllowed { throw BrainError.fableNotConfirmed }
+            if tier == .fable && !turn.isFableApproved { throw BrainError.fableNotConfirmed }
             if unavailable.contains(tier) { throw BrainError.modelUnavailable(tier) }
+            return current
         }
-        let existing = state.withLock { current }
-        let isContinuing = existing?.tier == tier
-        let message = try PromptBuilder.message(for: request, includeSummary: !isContinuing)
+        if let existing, existing.tier == tier {
+            let message = try PromptBuilder.message(for: turn.request, includeSummary: false)
+            if attach(turn, to: existing, message: message, canRetry: true) { return }
+        }
 
-        let slot: Slot
-        if let existing, isContinuing {
-            slot = existing
-        } else {
-            retire(existing)
-            let warm: Slot? = state.withLock {
-                guard let ready = spare, ready.tier == tier else { return nil }
-                spare = nil
-                return ready
-            }
-            slot = try warm ?? launch(tier)
+        // From here on the process is new to the task.
+        let hasSummary = !(turn.request.taskSummary ?? "").isEmpty
+        if state.withLock({ isTaskUnderWay }) && !hasSummary { throw BrainError.missingSummary }
+        let message = try PromptBuilder.message(for: turn.request, includeSummary: true)
+        retire(existing)
+        let warm: Slot? = state.withLock {
+            guard let ready = spare, ready.tier == tier else { return nil }
+            spare = nil
+            return ready
         }
+        if let warm, attach(turn, to: warm, message: message, canRetry: true) { return }
+        let slot = try launch(tier)
+        guard attach(turn, to: slot, message: message, canRetry: false) else {
+            throw BrainError.endedAtOnce(code: state.withLock { slot.exitCode })
+        }
+    }
+
+    /// Gives the turn to a process and sends the message. False if the process has gone.
+    private func attach(_ turn: Turn, to slot: Slot, message: Data, canRetry: Bool) -> Bool {
         let process: BrainProcess? = state.withLock {
             guard !slot.isDead else { return nil }
             current = slot
-            turn = Turn(id: id, slot: slot, queue: queue)
+            turn.slot = slot
+            turn.canRetry = canRetry
             return slot.process
         }
-        guard let process else { throw BrainError.processExited }
-        process.write(message)
+        process?.write(message)
+        return process != nil
     }
 
     private func launch(_ tier: ModelTier) throws -> Slot {
@@ -165,7 +256,7 @@ public final class ClaudeClient: ModelClient, @unchecked Sendable {
         let process = try launcher.launch(
             tier: tier,
             onOutput: { [weak self] data in self?.receive(data, from: slot) },
-            onExit: { [weak self] in self?.exited(slot) }
+            onExit: { [weak self] code in self?.exited(slot, code: code) }
         )
         let isDead: Bool = state.withLock {
             if !slot.isDead { slot.process = process }
@@ -179,88 +270,118 @@ public final class ClaudeClient: ModelClient, @unchecked Sendable {
         let tier: ModelTier? = state.withLock {
             isShutDown || spare != nil || unavailable.contains(spareTier) ? nil : spareTier
         }
-        // If this fails, the next request tries again and reports the error.
+        // If this fails, the next request starts a process itself and reports the error.
         guard let tier, let slot = try? launch(tier) else { return }
         state.withLock {
             if !slot.isDead { spare = slot }
         }
     }
 
-    /// Drops unread lines, and ends the turn in progress along with its process. True if a turn was in progress.
-    @discardableResult
-    private func stopTurn() -> Bool {
-        let (stopped, unread): (Turn?, LineQueue?) = state.withLock {
-            defer {
-                turn = nil
-                lastQueue = nil
-            }
-            return (turn, lastQueue)
-        }
-        unread?.cancel()
-        guard let stopped else { return false }
-        retire(stopped.slot)
-        return true
-    }
+    // MARK: On any thread
 
     private func retire(_ slot: Slot?) {
         guard let slot else { return }
-        let process = state.withLock { discard(slot) }
-        process?.terminate()
+        state.withLock { discard(slot) }?.terminate()
     }
 
-    /// Marks a slot dead and forgets it. Callers hold `state`.
+    /// Marks a slot dead and forgets it. Returns the process to stop. Callers hold `state`.
     private func discard(_ slot: Slot) -> BrainProcess? {
         slot.isDead = true
         if current === slot { current = nil }
         if spare === slot { spare = nil }
-        defer { slot.process = nil } // Also breaks the reference cycle through the callbacks.
-        return slot.process
+        guard let process = slot.process else { return nil }
+        slot.process = nil // Also breaks the reference cycle through the callbacks.
+        if !slot.hasExited { stopping[ObjectIdentifier(slot)] = process }
+        return process
     }
-
-    /// The reader went away: drop what is left and stop the reply if it is still running.
-    private func abandon(_ id: UUID, queue: LineQueue) {
-        queue.cancel()
-        operation.withLock {
-            guard state.withLock({ turn?.id == id }) else { return }
-            stopTurn()
-            warmSpare()
-        }
-    }
-
-    // MARK: Process callbacks. These take only `state`.
 
     private func receive(_ data: Data, from slot: Slot) {
-        let failed: BrainProcess? = state.withLock {
+        var lines: [String] = []
+        var isFinished = false
+        var failure: BrainError?
+        var toStop: [BrainProcess] = []
+        let reader: Turn? = state.withLock {
             guard !slot.isDead else { return nil }
+            slot.hasOutput = true
+            let active: Turn? = turn.flatMap { $0.slot === slot && !$0.isDone ? $0 : nil }
+            active?.quietChecks = 0
+            active?.canRetry = false
             for event in slot.parser.feed(data) {
-                let queue = turn?.slot === slot ? turn?.queue : nil
                 switch event {
                 case .line(let line):
-                    queue?.push(line)
+                    if !isFinished { lines.append(line) }
                 case .finished:
-                    queue?.finish()
-                    if queue != nil { turn = nil }
+                    isFinished = true
+                    active?.isDone = true
                 case .failed(let error):
-                    if case .modelUnavailable(let tier) = error { unavailable.insert(tier) }
-                    queue?.finish(error)
-                    if queue != nil { turn = nil }
-                    return discard(slot)
+                    failure = error
+                    active?.isDone = true
+                    if let process = discard(slot) { toStop.append(process) }
+                    if case .modelUnavailable(let tier) = error {
+                        unavailable.insert(tier)
+                        if let idle = spare, idle.tier == tier, let process = discard(idle) { toStop.append(process) }
+                    }
                 }
             }
-            return nil
+            if active != nil && !lines.isEmpty { isTaskUnderWay = true }
+            return active
         }
-        failed?.terminate()
+        if let queue = reader?.queue {
+            if let failure, !isFinished {
+                queue.fail(failure)
+            } else {
+                for line in lines { queue.push(line) }
+                if isFinished { queue.finish() }
+            }
+        }
+        for process in toStop { process.terminate() }
     }
 
-    private func exited(_ slot: Slot) {
-        let process: BrainProcess? = state.withLock {
+    private func exited(_ slot: Slot, code: Int32?) {
+        var failure = BrainError.processExited(code: code)
+        var retry: Turn?
+        var process: BrainProcess?
+        let reader: Turn? = state.withLock {
+            slot.hasExited = true
+            slot.exitCode = code
+            stopping[ObjectIdentifier(slot)] = nil
             guard !slot.isDead else { return nil }
-            if let running = turn, running.slot === slot {
-                running.queue.finish(BrainError.processExited)
-                turn = nil
+            process = discard(slot)
+            if !slot.hasOutput { failure = .endedAtOnce(code: code) }
+            guard let active = turn, active.slot === slot, !active.isDone else { return nil }
+            if active.canRetry {
+                active.canRetry = false
+                active.slot = nil
+                retry = active
+                return nil
             }
-            return discard(slot)
+            active.isDone = true
+            return active
         }
         process?.terminate()
+        reader?.queue.fail(failure)
+        if let retry {
+            worker.async {
+                self.begin(retry)
+                self.warmSpare()
+            }
+        }
+    }
+
+    /// Gives up on a reply when nothing has arrived for `silenceLimit` seconds.
+    private func checkSilence(of turn: Turn) {
+        delay(Self.silenceLimit / Double(Self.silenceChecks)) { [weak self, weak turn] in
+            guard let self, let turn, !turn.queue.hasEnded else { return }
+            let isQuiet: Bool = self.state.withLock {
+                turn.quietChecks += 1
+                return !turn.isDone && turn.quietChecks >= Self.silenceChecks
+            }
+            if isQuiet {
+                turn.queue.fail(BrainError.timedOut)
+                self.cleanUp(after: turn)
+            } else {
+                self.checkSilence(of: turn)
+            }
+        }
     }
 }

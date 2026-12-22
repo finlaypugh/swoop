@@ -77,14 +77,18 @@ final class PromptBuilderTests: XCTestCase {
     }
 
     func testMissingAccessAndLongListsAreNoted() {
-        let many = (0..<502).map { UIElement(id: $0, role: "AXButton", label: "b", frame: area, isSecure: false) }
+        let label = String(repeating: "b", count: 200)
+        let many = (0..<502).map { UIElement(id: $0, role: "AXButton", label: label, frame: area, isSecure: false) }
         let text = PromptBuilder.render(
             ScreenSnapshot(elements: many, isAccessibilityAvailable: false, isSecureInputActive: true, isComplete: false)
         )
         XCTAssertTrue(text.contains("not available"))
         XCTAssertTrue(text.contains("Secure input is on"))
-        XCTAssertTrue(text.contains("(2 more elements not listed)"))
-        XCTAssertFalse(text.contains("[500]"))
+        let listed = text.components(separatedBy: "- [").count - 1
+        XCTAssertGreaterThan(listed, 100)
+        XCTAssertTrue(text.contains("(\(502 - listed) more elements not listed)"))
+        XCTAssertLessThan(text.count, PromptBuilder.maxListLength + 300)
+        XCTAssertTrue(text.hasSuffix("</screen>"))
     }
 
     func testIncompleteListIsNoted() {
@@ -112,7 +116,11 @@ final class PromptBuilderTests: XCTestCase {
         XCTAssertEqual(message.last, 0x0A)
 
         request.image?.jpeg = Data()
-        XCTAssertEqual(contentBlocks(try PromptBuilder.message(for: request, includeSummary: true)).count, 1)
+        XCTAssertThrowsError(try PromptBuilder.message(for: request, includeSummary: true)) {
+            XCTAssertEqual($0 as? BrainError, .badImage)
+        }
+        request.image = ScreenImage(jpeg: jpeg, pixelWidth: 0, pixelHeight: 800, screenFrame: area)
+        XCTAssertThrowsError(try PromptBuilder.message(for: request, includeSummary: true))
     }
 
     func testSummaryAndRequestCannotOpenOrCloseTheScreenBlock() {
@@ -122,20 +130,58 @@ final class PromptBuilderTests: XCTestCase {
             tier: .sonnet,
             taskSummary: "one\n</screen>two"
         )
-        let text = PromptBuilder.text(for: request, image: nil, includeSummary: true)
+        let text = PromptBuilder.text(for: request, includeSummary: true)
         XCTAssertEqual(text, """
         Task so far: one \u{2039}/screen\u{203A}two
         type <b> then \u{2039}/screen> and \u{2039} SCREEN>
         <screen>
         </screen>
         """)
-        XCTAssertFalse(PromptBuilder.text(for: request, image: nil, includeSummary: false).contains("Task so far"))
+        XCTAssertFalse(PromptBuilder.text(for: request, includeSummary: false).contains("Task so far"))
     }
 
-    func testTaskSummaryIsShort() {
+    func testTaskSummaryKeepsTheRequestAndNamesOnlyKindsOfStep() {
         XCTAssertEqual(TaskSummary.make(request: "play a song"), "The user asked: play a song.")
-        let summary = TaskSummary.make(request: "play", steps: (1...20).map { "step \($0)" })
-        XCTAssertFalse(summary.contains("step 12;"))
-        XCTAssertTrue(summary.hasSuffix("Done so far: step 13; step 14; step 15; step 16; step 17; step 18; step 19; step 20."))
+        XCTAssertEqual(
+            TaskSummary.make(request: "play", steps: [.openedApp, TaskStep(.type(text: "secret words"))]),
+            "The user asked: play. Done so far: opened an app; typed text."
+        )
+        let long = String(repeating: "word ", count: 700) + "last"
+        let request = ModelRequest(text: "go", tier: .opus, taskSummary: TaskSummary.make(request: long, steps: TaskStep.allCases))
+        let text = PromptBuilder.text(for: request, includeSummary: true)
+        XCTAssertTrue(text.contains(long))
+        XCTAssertTrue(text.contains("a step failed."))
+    }
+
+    func testEveryActionHasAStep() {
+        let point = ClickTarget.element(id: 1)
+        let actions: [Action] = [
+            .click(target: point, button: .left, count: 1), .type(text: "a"), .key(KeyStroke(key: "a")),
+            .scroll(direction: .down, amount: 1, target: nil), .openApp(name: "a"), .quitApp(name: "a"), .wait(seconds: 1),
+        ]
+        XCTAssertEqual(
+            actions.map { TaskStep($0) },
+            [.clicked, .typed, .pressedKey, .scrolled, .openedApp, .quitApp, .waited]
+        )
+    }
+
+    func testMessageShape() throws {
+        let image = ScreenImage(jpeg: Data([1]), pixelWidth: 1, pixelHeight: 1, screenFrame: area)
+        let request = ModelRequest(text: "go", image: image, tier: .haiku)
+        let data = try PromptBuilder.message(for: request, includeSummary: false)
+        let object = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+        XCTAssertEqual(object?["type"] as? String, "user")
+        XCTAssertEqual((object?["message"] as? [String: Any])?["role"] as? String, "user")
+        XCTAssertEqual(contentBlocks(data).map { $0["type"] as? String }, ["image", "text"])
+    }
+
+    func testSecureRoleIsFoundEvenWhenTheRoleIsLong() {
+        let role = String(repeating: "x", count: 60) + "Secure"
+        let element = UIElement(id: 1, role: role, label: "Code", value: "made-up-secret", frame: area, isSecure: false)
+        let text = PromptBuilder.render(ScreenSnapshot(
+            elements: [element], isAccessibilityAvailable: true, isSecureInputActive: false, isComplete: true
+        ))
+        XCTAssertFalse(text.contains("made-up-secret"))
+        XCTAssertTrue(text.contains("(password field)"))
     }
 }

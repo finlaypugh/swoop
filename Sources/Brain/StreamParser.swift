@@ -45,24 +45,46 @@ enum StreamEvent: Equatable {
 }
 
 /// Turns the stream-json output of one `claude` process into reply lines. Pure: no input or output of its own.
+///
+/// Nothing is handed on until the program's start message has shown that it has no tools, no MCP servers and no API key.
 struct StreamParser {
-    /// Longest reply line, in bytes.
-    static let maxReplyLine = 32 * 1024
+    /// Longest reply line, in bytes. Core refuses longer ones too.
+    static let maxReplyLine = 65_000
     /// Longest line of stream-json, in bytes.
     static let maxStreamLine = 4 * 1024 * 1024
+    /// Longest whole reply, in bytes.
+    static let maxReply = 1024 * 1024
+
+    /// What has been read of one reply.
+    private struct Reply {
+        var text: LineBuffer
+        /// All text streamed so far.
+        var streamed: [UInt8] = []
+        /// A last line without a line break. It may be cut off, so it waits until the reply is known to have ended well.
+        var held: [UInt8] = []
+        var linesSent = 0
+        var endedWell = false
+        var reportedError = ""
+    }
 
     let tier: ModelTier
+    private let maxReplyLine: Int
     private var stream: LineBuffer
-    private var text: LineBuffer
-    private var sawText = false
-    private var linesSent = 0
-    private var reportedError = ""
+    private var reply: Reply
+    private var isStartChecked = false
+    private var isLimitReached = false
+    private var resetsAt: Date?
     private var isDead = false
 
-    init(tier: ModelTier, maxReplyLine: Int = StreamParser.maxReplyLine, maxStreamLine: Int = StreamParser.maxStreamLine) {
+    init(
+        tier: ModelTier,
+        maxReplyLine: Int = StreamParser.maxReplyLine,
+        maxStreamLine: Int = StreamParser.maxStreamLine
+    ) {
         self.tier = tier
+        self.maxReplyLine = maxReplyLine
         stream = LineBuffer(limit: maxStreamLine)
-        text = LineBuffer(limit: maxReplyLine)
+        reply = Reply(text: LineBuffer(limit: maxReplyLine))
     }
 
     /// Reads a chunk of output.
@@ -90,18 +112,21 @@ struct StreamParser {
             return [.failed(.brokenStream)]
         }
         // Output that belongs to a tool call can only exist if a tool ran.
-        if object["parent_tool_use_id"] is String { return [.failed(.toolUse)] }
+        if let parent = object["parent_tool_use_id"], !(parent is NSNull) { return [.failed(.toolUse)] }
         switch object["type"] as? String {
         case "stream_event":
+            guard isStartChecked else { return [.failed(.unsafeStart)] }
             return readPartial(object["event"] as? [String: Any] ?? [:])
         case "assistant", "user":
-            if let error = object["error"] as? String { reportedError = error }
-            return hasTool(object["message"]) ? [.failed(.toolUse)] : []
+            if let error = object["error"] as? String { reply.reportedError = error }
+            return checkMessage(object["message"])
         case "control_request":
             return [.failed(.toolUse)]
         case "system":
-            let tools = object["tools"] as? [Any] ?? []
-            return tools.isEmpty ? [] : [.failed(.toolUse)]
+            return readSystem(object)
+        case "rate_limit_event":
+            readLimit(object["rate_limit_info"] as? [String: Any] ?? [:])
+            return []
         case "error":
             return [.failed(.failed(status: nil))]
         case "result":
@@ -111,17 +136,54 @@ struct StreamParser {
         }
     }
 
+    private mutating func readSystem(_ object: [String: Any]) -> [StreamEvent] {
+        guard object["subtype"] as? String == "init" else { return [] }
+        guard let tools = object["tools"] as? [Any], let servers = object["mcp_servers"] as? [Any] else {
+            return [.failed(.unsafeStart)]
+        }
+        guard tools.isEmpty, servers.isEmpty else { return [.failed(.toolUse)] }
+        // "none" and "oauth" mean the user's own sign-in. Anything else is a key that is billed.
+        if let source = object["apiKeySource"], !(source is NSNull) {
+            guard let name = source as? String, name == "none" || name == "oauth" else {
+                return [.failed(.apiKeyInUse)]
+            }
+        }
+        isStartChecked = true
+        return []
+    }
+
+    private mutating func readLimit(_ info: [String: Any]) {
+        isLimitReached = info["status"] as? String == "rejected"
+        let seconds = info["resetsAt"] as? Double ?? 0
+        resetsAt = seconds > 0 ? Date(timeIntervalSince1970: seconds) : nil
+    }
+
+    /// A message may hold plain text or a list of blocks. A list with anything unreadable in it could hide a tool call.
+    private func checkMessage(_ message: Any?) -> [StreamEvent] {
+        let content = (message as? [String: Any])?["content"]
+        if content is String { return [] }
+        guard let blocks = content as? [Any] else { return [.failed(.brokenStream)] }
+        for block in blocks {
+            guard let type = (block as? [String: Any])?["type"] as? String else { return [.failed(.brokenStream)] }
+            if type.contains("tool") { return [.failed(.toolUse)] }
+        }
+        return []
+    }
+
     private mutating func readPartial(_ event: [String: Any]) -> [StreamEvent] {
         switch event["type"] as? String {
         case "message_start":
             // A second start means the program is retrying. Commands may already have run, so do not run them twice.
-            if linesSent > 0 { return [.failed(.replyRestarted)] }
-            _ = text.flush()
+            if reply.linesSent > 0 { return [.failed(.replyRestarted)] }
+            startReply()
             return []
         case "content_block_start":
-            let block = event["content_block"] as? [String: Any] ?? [:]
-            if isTool(block) { return [.failed(.toolUse)] }
-            return block["type"] as? String == "text" ? addText(block["text"]) : []
+            guard let block = event["content_block"] as? [String: Any], let type = block["type"] as? String else {
+                return [.failed(.brokenStream)]
+            }
+            if type.contains("tool") { return [.failed(.toolUse)] }
+            // Another block means the one before it was complete.
+            return releaseHeld() + (type == "text" ? addText(block["text"]) : [])
         case "content_block_delta":
             let delta = event["delta"] as? [String: Any] ?? [:]
             switch delta["type"] as? String {
@@ -130,15 +192,11 @@ struct StreamParser {
             default: return []
             }
         case "content_block_stop":
-            return flushText()
+            holdLastLine()
+            return []
         case "message_delta":
             let delta = event["delta"] as? [String: Any] ?? [:]
-            switch delta["stop_reason"] as? String {
-            case "tool_use": return [.failed(.toolUse)]
-            case "max_tokens", "model_context_window_exceeded": return [.failed(.replyCutShort)]
-            case "refusal": return [.failed(.refused)]
-            default: return []
-            }
+            return readStop(delta["stop_reason"])
         case "error":
             return [.failed(.failed(status: nil))]
         default:
@@ -146,55 +204,88 @@ struct StreamParser {
         }
     }
 
+    /// Only a clearly normal end releases the last line.
+    private mutating func readStop(_ value: Any?) -> [StreamEvent] {
+        guard let value, !(value is NSNull) else { return [] }
+        switch value as? String {
+        case "end_turn", "stop_sequence":
+            reply.endedWell = true
+            holdLastLine()
+            return releaseHeld()
+        case "tool_use": return [.failed(.toolUse)]
+        case "refusal": return [.failed(.refused)]
+        case "model_context_window_exceeded": return [.failed(.contextFull)]
+        default: return [.failed(.replyCutShort)]
+        }
+    }
+
     private mutating func readResult(_ object: [String: Any]) -> [StreamEvent] {
         let result = object["result"] as? String ?? ""
         // Anything but a clear success counts as a failure.
         guard object["is_error"] as? Bool == false, object["subtype"] as? String == "success" else {
-            let status = object["api_error_status"] as? Int
-            return [.failed(Self.classify(code: reportedError, message: result, status: status, tier: tier))]
+            return [.failed(classify(message: result, status: object["api_error_status"] as? Int))]
         }
+        guard isStartChecked else { return [.failed(.unsafeStart)] }
+
         var events: [StreamEvent] = []
-        if !sawText { events += addText(result) }
+        if reply.streamed.isEmpty {
+            events += addText(result)
+            if case .failed? = events.last { return events }
+        } else if !matchesStreamed(result) {
+            // The program replaced the reply with another one after part of it had been streamed.
+            return [.failed(.replyRestarted)]
+        }
+        events += readStop(object["stop_reason"])
         if case .failed? = events.last { return events }
-        events += flushText()
+        guard reply.endedWell else { return [.failed(.replyCutShort)] }
+        guard reply.linesSent > 0 else { return [.failed(.emptyReply)] }
         events.append(.finished)
-        sawText = false
-        linesSent = 0
-        reportedError = ""
+        startReply()
         return events
+    }
+
+    /// The result repeats the last block of text, which is where the streamed text must end.
+    private func matchesStreamed(_ result: String) -> Bool {
+        let streamed = String(decoding: reply.streamed, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        return streamed.hasSuffix(result.trimmingCharacters(in: .whitespacesAndNewlines)) || result.isEmpty
+    }
+
+    private mutating func startReply() {
+        reply = Reply(text: LineBuffer(limit: maxReplyLine))
     }
 
     private mutating func addText(_ value: Any?) -> [StreamEvent] {
         guard let string = value as? String, !string.isEmpty else { return [] }
-        sawText = true
-        let (lines, overflow) = text.append(string.utf8)
-        var events = lines.flatMap { emit($0) }
+        reply.streamed += Array(string.utf8)
+        guard reply.streamed.count <= Self.maxReply else { return [.failed(.oversizeLine)] }
+        let (lines, overflow) = reply.text.append(string.utf8)
+        var events: [StreamEvent] = []
+        for line in lines { events += emit(line) }
         if overflow { events.append(.failed(.oversizeLine)) }
         return events
     }
 
-    private mutating func flushText() -> [StreamEvent] {
-        emit(text.flush())
+    private mutating func holdLastLine() {
+        let rest = reply.text.flush()
+        if !rest.isEmpty { reply.held = rest }
+    }
+
+    private mutating func releaseHeld() -> [StreamEvent] {
+        let line = reply.held
+        reply.held = []
+        return emit(line)
     }
 
     private mutating func emit(_ bytes: [UInt8]) -> [StreamEvent] {
         let line = String(decoding: bytes, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !line.isEmpty else { return [] }
-        linesSent += 1
+        reply.linesSent += 1
         return [.line(line)]
     }
 
-    private func hasTool(_ message: Any?) -> Bool {
-        let content = (message as? [String: Any])?["content"] as? [[String: Any]] ?? []
-        return content.contains(where: isTool)
-    }
-
-    private func isTool(_ block: [String: Any]) -> Bool {
-        (block["type"] as? String ?? "").contains("tool")
-    }
-
     /// Works out what kind of error the program reported.
-    static func classify(code: String, message: String, status: Int?, tier: ModelTier) -> BrainError {
+    private func classify(message: String, status: Int?) -> BrainError {
+        let code = reply.reportedError
         let text = message.lowercased()
         func has(_ phrases: String...) -> Bool { phrases.contains { text.contains($0) } }
 
@@ -202,15 +293,15 @@ struct StreamParser {
             || has("not logged in", "run /login", "invalid api key", "oauth token") {
             return .notSignedIn
         }
-        if code == "model_not_found" || status == 404
-            || (has("model", tier.rawValue)
-                && has("may not exist", "not have access", "not available", "not_found", "not found")) {
+        // Hiding a model lasts, so it takes a clear code, or this model's name along with words about access.
+        if code == "model_not_found"
+            || (has(tier.rawValue) && has("may not exist", "not have access", "not available with", "not available on")) {
             return .modelUnavailable(tier)
         }
-        if code == "rate_limit" || code == "billing_error" || status == 429
-            || has("usage limit", "hit your limit", "limit reached", "rate limit", "credits") {
-            return .usageLimit
-        }
+        if has("prompt is too long", "context window", "context limit") { return .contextFull }
+        if code == "billing_error" || status == 402 || has("credit balance", "usage credits") { return .billingProblem }
+        if isLimitReached || has("usage limit", "hit your limit", "limit reached") { return .usageLimit(resetsAt: resetsAt) }
+        if code == "rate_limit" || status == 429 || has("rate limit") { return .rateLimited }
         return .failed(status: status)
     }
 }

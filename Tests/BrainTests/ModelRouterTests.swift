@@ -11,6 +11,8 @@ final class ModelRouterTests: XCTestCase {
             ("open Notes then type hello", .sonnet),
             ("open Notes and click new and type hello", .sonnet),
             (Array(repeating: "word", count: 31).joined(separator: " "), .sonnet),
+            ("open the research folder", .haiku),
+            ("open Mail and research trains", .opus),
             ("figure out why this will not print", .opus),
             ("compare these two tables", .opus),
         ]
@@ -59,7 +61,7 @@ final class ModelRouterTests: XCTestCase {
         XCTAssertEqual(router.startTask("Use opus to click play"), TaskRoute(decision: .use(.opus), text: "click play"))
         XCTAssertEqual(router.choice, .auto)
         XCTAssertEqual(router.startTask("click play").decision, .use(.haiku))
-        XCTAssertEqual(router.startTask("use sonnet"), TaskRoute(decision: .use(.sonnet), text: ""))
+        XCTAssertEqual(router.startTask("use sonnet"), TaskRoute(decision: .choiceChanged(.fixed(.sonnet)), text: ""))
         XCTAssertEqual(router.choice, .fixed(.sonnet))
         XCTAssertEqual(router.startTask("click play").decision, .use(.sonnet))
         XCTAssertEqual(router.startTask("use auto").text, "")
@@ -77,6 +79,10 @@ final class ModelRouterTests: XCTestCase {
             ("open Safari, use opus", .opus, "open Safari"),
             ("open Safari and use fable please", .fable, "open Safari"),
             ("open Safari with the opus model.", .opus, "open Safari"),
+            ("use opus for this document: fix typos", .opus, "for this document: fix typos"),
+            ("use opus 4.5 to clean up", .opus, "clean up"),
+            ("write a poem, use the haiku model", .haiku, "write a poem"),
+            ("write a letter, use sonnet", .sonnet, "write a letter"),
         ]
         for (text, tier, remaining) in cases {
             let found = ModelPhrase.parse(text)
@@ -90,6 +96,7 @@ final class ModelRouterTests: XCTestCase {
         for text in [
             "open the opus file", "search for a sonnet", "write a fable about a fox", "find a poem with sonnet in it",
             "use auto layout", "use opus's settings", "don't use opus", "how do I use haiku", "",
+            "write a poem, use haiku", "use sonnet 18 in my essay", "use opus audio in the export",
         ] {
             XCTAssertNil(ModelPhrase.parse(text), text)
         }
@@ -136,5 +143,52 @@ final class ModelRouterTests: XCTestCase {
         router = ModelRouter(choice: .fixed(.fable))
         _ = router.markUnavailable(.fable)
         XCTAssertEqual(router.startTask("click play").decision, .use(.opus))
+    }
+
+    func testFailuresAreCountedPerTierAndClearedBySuccess() {
+        var router = ModelRouter()
+        _ = router.startTask("click play")
+        _ = router.recordFailure()
+        router.recordSuccess()
+        XCTAssertEqual(router.recordFailure(), .use(.haiku))
+        XCTAssertEqual(router.escalate(), .use(.sonnet))
+        XCTAssertEqual(router.recordFailure(), .use(.sonnet), "one failure on Sonnet is not two")
+        XCTAssertEqual(router.recordFailure(), .use(.opus))
+    }
+
+    func testPinnedTierDoesNotChangeWhatAutoWouldUse() {
+        var router = ModelRouter(choice: .fixed(.haiku))
+        _ = router.startTask("figure out this")
+        _ = router.escalate()
+        router.setChoice(.auto)
+        XCTAssertEqual(router.decide(), .use(.opus))
+    }
+
+    func testApprovalCountsOnlyWhileAskedAndCanBeWithdrawn() {
+        var router = ModelRouter()
+        _ = router.startTask("click play")
+        XCTAssertEqual(router.answerFable(approved: true), .use(.haiku))
+        XCTAssertNil(router.fableApproval)
+        XCTAssertEqual(router.startTask("use fable to click play").decision, .confirmFable)
+        _ = router.startTask("click play")
+        _ = router.answerFable(approved: true)
+        XCTAssertNil(router.fableApproval, "the question was no longer open")
+        XCTAssertEqual(router.startTask("use fable to click play").decision, .confirmFable)
+        _ = router.answerFable(approved: true)
+        XCTAssertNotNil(router.fableApproval)
+        router.withdrawFable()
+        XCTAssertNil(router.fableApproval)
+        XCTAssertEqual(router.startTask("use fable to click play").decision, .confirmFable)
+    }
+
+    func testReplacedPinnedTierIsReported() {
+        var router = ModelRouter(choice: .fixed(.opus))
+        _ = router.startTask("click play")
+        XCTAssertNil(router.replacedTier)
+        XCTAssertEqual(router.markUnavailable(.opus), .use(.sonnet))
+        XCTAssertEqual(router.replacedTier, .opus)
+        router.setChoice(.fixed(.opus))
+        XCTAssertEqual(router.decide(), .use(.opus), "picking it again tries it again")
+        XCTAssertNil(router.replacedTier)
     }
 }

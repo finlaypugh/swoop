@@ -4,15 +4,19 @@ import XCTest
 
 /// Runs small shell scripts in place of `claude`. Nothing here contacts a model.
 final class ClaudeLauncherTests: XCTestCase {
-    private var folder = URL(fileURLWithPath: "/")
+    /// Set only once the folder exists, so tear-down can never delete anything else.
+    private var made: URL?
+    private var folder: URL { made ?? URL(fileURLWithPath: "/no/such/folder") }
 
     override func setUpWithError() throws {
-        folder = FileManager.default.temporaryDirectory.appendingPathComponent("swoop-tests-\(UUID().uuidString)")
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("swoop-tests-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        made = url
     }
 
     override func tearDownWithError() throws {
-        try FileManager.default.removeItem(at: folder)
+        if let made { try FileManager.default.removeItem(at: made) }
+        made = nil
     }
 
     private func program(_ path: String, _ body: String = "exit 0") throws -> URL {
@@ -40,7 +44,9 @@ final class ClaudeLauncherTests: XCTestCase {
         XCTAssertEqual(value(after: "--model"), "sonnet")
         XCTAssertEqual(value(after: "--effort"), "medium")
         XCTAssertEqual(value(after: "--system-prompt"), CommandProtocol.systemPrompt)
-        for flag in ["-p", "--strict-mcp-config", "--disable-slash-commands", "--no-session-persistence", "--no-chrome"] {
+        XCTAssertEqual(value(after: "--input-format"), "stream-json")
+        XCTAssertEqual(value(after: "--output-format"), "stream-json")
+        for flag in ["-p", "--verbose", "--include-partial-messages", "--strict-mcp-config", "--disable-slash-commands", "--no-session-persistence", "--no-chrome"] {
             XCTAssertTrue(arguments.contains(flag), flag)
         }
         XCTAssertFalse(arguments.contains { $0.contains("dangerously") })
@@ -48,79 +54,167 @@ final class ClaudeLauncherTests: XCTestCase {
 
     func testKeysAndTokensAreNotPassedOn() {
         let environment = ClaudeCommand.environment(from: [
-            "HOME": "/Users/example", "PATH": "/somewhere", "ANTHROPIC_API_KEY": "made-up", "ANTHROPIC_AUTH_TOKEN": "made-up",
+            "HOME": "/Users/example", "PATH": "relative:/usr/bin:/somewhere", "ANTHROPIC_API_KEY": "made-up", "ANTHROPIC_AUTH_TOKEN": "made-up",
             "ANTHROPIC_BASE_URL": "made-up", "CLAUDE_CODE_OAUTH_TOKEN": "made-up", "CLAUDE_CODE_USE_BEDROCK": "1",
             "AWS_SECRET_ACCESS_KEY": "made-up", "OTHER": "made-up",
         ], executable: URL(fileURLWithPath: "/opt/example/claude"))
         XCTAssertEqual(
             Set(environment.keys),
-            ["HOME", "PATH", "CLAUDE_CODE_SAFE_MODE", "CLAUDE_CODE_DISABLE_AUTO_MEMORY"]
+            [
+                "HOME", "PATH", "CLAUDE_CODE_SAFE_MODE", "CLAUDE_CODE_DISABLE_AUTO_MEMORY",
+                "CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK",
+            ]
         )
         XCTAssertEqual(environment["PATH"]?.hasPrefix("/opt/example:"), true)
+        XCTAssertEqual(environment["PATH"]?.hasSuffix("/sbin:/somewhere"), true, "the inherited path comes last")
         XCTAssertTrue(ClaudeCommand.inherited().keys.allSatisfy { $0 == "PATH" || ClaudeCommand.keptVariables.contains($0) })
     }
 
-    func testFindsTheProgram() throws {
-        func locate(_ userPath: String? = nil, searchPath: String? = nil) -> String? {
-            ClaudeCommand.locate(userPath: userPath, home: folder, searchPath: searchPath, system: [])?.path
-        }
-        XCTAssertNil(locate())
-        let listed = try program("listed/claude")
-        XCTAssertEqual(locate(searchPath: "relative:\(listed.deletingLastPathComponent().path)"), listed.path)
-        _ = try program(".nvm/versions/node/v9.0.0/bin/claude")
-        let newest = try program(".nvm/versions/node/v20.0.0/bin/claude")
-        XCTAssertEqual(locate(), newest.path)
-        let personal = try program(".local/bin/claude")
-        XCTAssertEqual(locate(""), personal.path)
-        XCTAssertEqual(locate("~/listed/claude"), listed.path)
-        XCTAssertNil(locate("/no/such/claude"), "a wrong path is not replaced by another copy")
-        XCTAssertNil(locate(folder.path), "a folder is not a program")
+    private func locate(_ userPath: String? = nil, searchPath: String? = nil) throws -> String {
+        try ClaudeCommand.locate(userPath: userPath, home: folder, searchPath: searchPath, system: []).path
     }
 
-    func testFolderIsEmpty() throws {
+    func testFindsTheProgram() throws {
+        XCTAssertThrowsError(try locate()) { XCTAssertEqual($0 as? BrainError, .claudeNotFound) }
+        let listed = try program("listed/claude")
+        XCTAssertEqual(try locate(searchPath: "relative:\(listed.deletingLastPathComponent().path)"), listed.path)
+        let fnm = try program(".local/share/fnm/node-versions/v20.0.0/installation/bin/claude")
+        XCTAssertEqual(try locate(), fnm.path)
+        _ = try program(".nvm/versions/node/v9.0.0/bin/claude")
+        let newest = try program(".nvm/versions/node/v20.0.0/bin/claude")
+        XCTAssertEqual(try locate(), newest.path)
+        let shim = try program(".asdf/shims/claude")
+        XCTAssertEqual(try locate(), shim.path)
+        let personal = try program(".local/bin/claude")
+        XCTAssertEqual(try locate(""), personal.path)
+        XCTAssertEqual(try locate("~/listed/claude"), listed.path)
+    }
+
+    func testBadUserPathSaysWhyAndIsNotReplaced() throws {
+        _ = try program(".local/bin/claude")
+        let plain = folder.appendingPathComponent("plain")
+        try Data().write(to: plain)
+        let cases: [(String, PathProblem)] = [
+            ("claude", .notAbsolute), ("/no/such/claude", .missing), (folder.path, .isFolder), (plain.path, .notExecutable),
+        ]
+        for (path, problem) in cases {
+            XCTAssertThrowsError(try locate(path)) { XCTAssertEqual($0 as? BrainError, .badClaudePath(problem)) }
+        }
+    }
+
+    func testFolderIsReusedAndEmptied() throws {
         let launcher = ClaudeLauncher(home: folder, environment: [:], temporaryFolder: folder)
         let first = try launcher.emptyFolder()
-        XCTAssertEqual(try launcher.emptyFolder(), first)
         try Data().write(to: first.appendingPathComponent("CLAUDE.md"))
-        let second = try launcher.emptyFolder()
-        XCTAssertNotEqual(second, first)
-        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: second.path), [])
+        XCTAssertEqual(try launcher.emptyFolder(), first)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: first.path), [])
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder.path).count, 1)
+    }
+
+    func testLinkInPlaceOfTheFolderIsRefusedAndItsTargetKept() throws {
+        let target = folder.appendingPathComponent("target")
+        try FileManager.default.createDirectory(at: target, withIntermediateDirectories: false)
+        try Data().write(to: target.appendingPathComponent("keep"))
+        try FileManager.default.createSymbolicLink(
+            at: folder.appendingPathComponent("swoop-empty"), withDestinationURL: target
+        )
+        let launcher = ClaudeLauncher(home: folder, environment: [:], temporaryFolder: folder)
+        XCTAssertThrowsError(try launcher.emptyFolder()) { XCTAssertEqual($0 as? BrainError, .folderUnavailable) }
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: target.path), ["keep"])
     }
 
     func testRealProcessAnswersTwice() async throws {
-        // The second line reports whether the key got through, and how many files are in the working folder.
-        let probe = "${ANTHROPIC_API_KEY-unset} $(ls -A | wc -l | tr -d ' ')"
-        let output = (Fixture.start + Fixture.delta("a\nPROBE") + Fixture.blockStop + Fixture.result())
+        // The second line reports the process, whether the key got through, and how many files are in its folder.
+        let probe = "$$ ${ANTHROPIC_API_KEY-unset} $(ls -A | wc -l | tr -d ' ')"
+        let text = "a\nPROBE"
+        let output = (Fixture.start + Fixture.blockStart + Fixture.delta(text) + Fixture.blockStop + Fixture.result(text))
             .replacingOccurrences(of: "\\", with: "\\\\")
             .replacingOccurrences(of: "PROBE", with: probe)
         let script = "while IFS= read -r line; do\ncat <<EOF\n" + output + "EOF\ndone"
         let client = self.client(try program("fake/claude", script), environment: ["ANTHROPIC_API_KEY": "made-up"])
+        var answers: Set<String> = []
         for _ in 1...2 {
             let reply = await collect(client.send(ModelRequest(text: "go", tier: .haiku)))
-            XCTAssertEqual(reply.lines, ["a", "unset 0"])
             XCTAssertNil(reply.error)
+            XCTAssertEqual(reply.lines.first, "a")
+            XCTAssertEqual(reply.lines.last?.hasSuffix(" unset 0"), true)
+            answers.insert(reply.lines.last ?? "")
         }
+        XCTAssertEqual(answers.count, 1, "both answers come from the same process")
         client.shutdown()
     }
 
-    func testRealProcessThatExitsIsReported() async throws {
-        let client = self.client(try program("fake/claude"))
+    func testRealProcessThatExitsIsReportedWithItsCode() async throws {
+        let client = self.client(try program("fake/claude", "exit 7"))
         let reply = await collect(client.send(ModelRequest(text: "go", tier: .haiku)))
         XCTAssertEqual(reply.lines, [])
-        XCTAssertEqual(reply.error as? BrainError, .processExited)
+        XCTAssertEqual(reply.error as? BrainError, .endedAtOnce(code: 7))
+    }
+
+    /// Starts a script directly and gives back its exit code through an expectation.
+    private func start(_ script: String, onOutput: @escaping @Sendable (Data) -> Void = { _ in }) throws
+        -> (process: LocalProcess, exited: XCTestExpectation) {
+        let exited = expectation(description: "exit reported once")
+        let process = try LocalProcess(
+            program: try program("direct/claude", script), arguments: [], environment: ["PATH": "/usr/bin:/bin"],
+            folder: folder, onOutput: onOutput, onExit: { _ in exited.fulfill() }
+        )
+        return (process, exited)
+    }
+
+    func testStoppingARealProcess() async throws {
+        let (process, exited) = try start("cat > /dev/null")
+        process.terminate()
+        process.waitForExit(seconds: 10)
+        await fulfillment(of: [exited], timeout: 20)
+    }
+
+    func testProcessThatIgnoresTheRequestIsForcedToEnd() async throws {
+        let ready = expectation(description: "ready")
+        let (process, exited) = try start("trap '' TERM\necho ready\nwhile :; do :; done") { _ in ready.fulfill() }
+        await fulfillment(of: [ready], timeout: 20)
+        process.terminate()
+        process.waitForExit(seconds: 0.1)
+        await fulfillment(of: [exited], timeout: 20)
+    }
+
+    func testWritingToAProcessThatHasGoneDoesNotEndTheApp() async throws {
+        let (process, exited) = try start("exit 0")
+        await fulfillment(of: [exited], timeout: 20)
+        process.write(Data("hello\n".utf8))
+        process.write(Data("hello\n".utf8))
+        process.terminate()
+        process.write(Data("ignored\n".utf8))
+    }
+
+    func testClosedInputIsReportedWhileTheProcessLives() async throws {
+        let ready = expectation(description: "ready")
+        let (process, exited) = try start("exec 0<&-\necho ready\nexec sleep 60") { _ in ready.fulfill() }
+        await fulfillment(of: [ready], timeout: 20)
+        process.write(Data("hello\n".utf8))
+        await fulfillment(of: [exited], timeout: 20)
+        process.terminate()
+        process.waitForExit(seconds: 10)
     }
 
     func testMissingAndUnusableProgramsAreReported() async throws {
-        let missing = await collect(client(folder.appendingPathComponent("none")).send(ModelRequest(text: "go", tier: .haiku)))
-        XCTAssertEqual(missing.error as? BrainError, .claudeNotFound)
+        let request = ModelRequest(text: "go", tier: .haiku)
+        let missing = await collect(client(folder.appendingPathComponent("none")).send(request))
+        XCTAssertEqual(missing.error as? BrainError, .badClaudePath(.missing))
+
+        let broken = try program("fake/claude")
+        try Data("#!/no/such/shell\n".utf8).write(to: broken)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: broken.path)
+        let unusable = await collect(client(broken).send(request))
+        XCTAssertEqual(unusable.error as? BrainError, .launchFailed)
 
         let launcher = ClaudeLauncher(
-            userPath: try program("fake/claude").path,
+            userPath: try program("good/claude").path,
             home: folder,
             environment: [:],
             temporaryFolder: folder.appendingPathComponent("not-there")
         )
-        let reply = await collect(ClaudeClient(launcher: launcher).send(ModelRequest(text: "go", tier: .haiku)))
-        XCTAssertEqual(reply.error as? BrainError, .launchFailed)
+        let reply = await collect(ClaudeClient(launcher: launcher).send(request))
+        XCTAssertEqual(reply.error as? BrainError, .folderUnavailable)
     }
 }

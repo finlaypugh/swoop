@@ -1,3 +1,4 @@
+import Foundation
 import SwoopShared
 import XCTest
 @testable import SwoopBrain
@@ -13,7 +14,8 @@ final class StreamParserTests: XCTestCase {
         XCTAssertEqual(parser.feed(Data((Fixture.start + Fixture.blockStart + Fixture.delta("{\"cmd\":")).utf8)), [])
         XCTAssertEqual(parser.feed(Data(Fixture.delta("\"look\"}\n{\"c").utf8)), [.line("{\"cmd\":\"look\"}")])
         XCTAssertEqual(parser.feed(Data(Fixture.delta("md\":\"done\"}").utf8)), [])
-        XCTAssertEqual(parser.feed(Data(Fixture.blockStop.utf8)), [.line("{\"cmd\":\"done\"}")])
+        XCTAssertEqual(parser.feed(Data(Fixture.blockStop.utf8)), [], "it may be cut off")
+        XCTAssertEqual(parser.feed(Data(Fixture.stop("end_turn").utf8)), [.line("{\"cmd\":\"done\"}")])
         XCTAssertEqual(parser.feed(Data(Fixture.result().utf8)), [.finished])
     }
 
@@ -35,7 +37,8 @@ final class StreamParserTests: XCTestCase {
 
     func testUnknownEventsAreIgnored() {
         let noise = Fixture.json(["type": "something_new", "value": 1])
-            + Fixture.json(["type": "system", "subtype": "init", "tools": [String]()])
+            + Fixture.setUp()
+            + Fixture.json(["type": "system", "subtype": "status"])
             + Fixture.json(["type": "rate_limit_event"])
             + Fixture.event(["type": "ping"])
             + Fixture.event(["type": "content_block_delta", "delta": ["type": "thinking_delta", "thinking": "hm\n"]])
@@ -61,11 +64,13 @@ final class StreamParserTests: XCTestCase {
             Fixture.json(["type": "assistant", "message": ["content": [["type": "tool_use", "name": "Bash"]]]]),
             Fixture.json(["type": "user", "message": ["content": [["type": "tool_result"]]]]),
             Fixture.json(["type": "control_request", "request": ["subtype": "can_use_tool"]]),
-            Fixture.json(["type": "system", "subtype": "init", "tools": ["Bash"]]),
+            Fixture.setUp(tools: ["Bash"]),
+            Fixture.setUp(servers: ["made-up"]),
+            Fixture.json(["type": "stream_event", "parent_tool_use_id": 5, "event": ["type": "ping"]]),
             Fixture.json(["type": "stream_event", "parent_tool_use_id": "made-up-3", "event": ["type": "ping"]]),
         ]
         for text in cases {
-            XCTAssertEqual(parse(text + Fixture.reply("a")), [.failed(.toolUse)], text)
+            XCTAssertEqual(parse(Fixture.setUp() + text + Fixture.reply("a")), [.failed(.toolUse)], text)
         }
     }
 
@@ -75,30 +80,99 @@ final class StreamParserTests: XCTestCase {
         parser = StreamParser(tier: .haiku, maxStreamLine: 10)
         XCTAssertEqual(parser.feed(Data("{}\n{\"type\":\"long\"}".utf8)), [.failed(.oversizeLine)])
         parser = StreamParser(tier: .haiku, maxReplyLine: 4)
-        XCTAssertEqual(parser.feed(Data(Fixture.result("abcde").utf8)), [.failed(.oversizeLine)])
+        XCTAssertEqual(parser.feed(Data((Fixture.setUp() + Fixture.result("abcde")).utf8)), [.failed(.oversizeLine)])
     }
 
     func testRestartAfterLinesWereHandedOnFails() {
         XCTAssertEqual(
-            parse(Fixture.start + Fixture.delta("a\n") + Fixture.start),
+            parse(Fixture.start + Fixture.delta("a\n") + Fixture.messageStart),
             [.line("a"), .failed(.replyRestarted)]
         )
     }
 
     func testRestartBeforeAnyLineStartsOver() {
         XCTAssertEqual(parse(Fixture.start + Fixture.delta("par") + Fixture.reply("a")), [.line("a"), .finished])
+        XCTAssertEqual(
+            parse(Fixture.start + Fixture.delta("par") + Fixture.messageStart + Fixture.result("a")),
+            [.line("a"), .finished],
+            "a retry that only sends a result"
+        )
     }
 
     func testReplyThatEndsBadlyFails() {
-        XCTAssertEqual(parse(Fixture.stop("max_tokens")), [.failed(.replyCutShort)])
-        XCTAssertEqual(parse(Fixture.stop("refusal")), [.failed(.refused)])
-        XCTAssertEqual(parse(Fixture.event(["type": "error"])), [.failed(.failed(status: nil))])
+        // The real order: the block ends before the reason is known.
+        let cut = Fixture.start + Fixture.blockStart + Fixture.delta("a\nb") + Fixture.blockStop
+        let reasons: [(String, BrainError)] = [
+            ("max_tokens", .replyCutShort), ("something_new", .replyCutShort), ("refusal", .refused),
+            ("model_context_window_exceeded", .contextFull),
+        ]
+        for (reason, error) in reasons {
+            XCTAssertEqual(parse(cut + Fixture.stop(reason)), [.line("a"), .failed(error)], reason)
+            XCTAssertEqual(parse(cut + Fixture.result("a\nb", stop: reason)), [.line("a"), .failed(error)], reason)
+        }
+        let silent = Fixture.json(["type": "result", "subtype": "success", "is_error": false, "result": "a\nb"])
+        XCTAssertEqual(parse(cut + silent), [.line("a"), .failed(.replyCutShort)])
+        XCTAssertEqual(parse(Fixture.setUp() + Fixture.event(["type": "error"])), [.failed(.failed(status: nil))])
         XCTAssertEqual(parse(Fixture.json(["type": "error"])), [.failed(.failed(status: nil))])
     }
 
     func testResultTextIsUsedOnlyWhenNothingWasStreamed() {
-        XCTAssertEqual(parse(Fixture.result("a\nb")), [.line("a"), .line("b"), .finished])
-        XCTAssertEqual(parse(Fixture.result()), [.finished])
+        XCTAssertEqual(parse(Fixture.setUp() + Fixture.result("a\nb")), [.line("a"), .line("b"), .finished])
+    }
+
+    func testResultThatDiffersFromTheStreamFails() {
+        let begun = Fixture.start + Fixture.blockStart + Fixture.delta("a\nb") + Fixture.blockStop
+        XCTAssertEqual(parse(begun + Fixture.result("a\nb\nc")), [.line("a"), .failed(.replyRestarted)])
+    }
+
+    func testTwoBlocksAreTwoLines() {
+        let first = Fixture.start + Fixture.blockStart + Fixture.delta("a") + Fixture.blockStop
+        let second = Fixture.blockStart + Fixture.delta("b") + Fixture.blockStop
+        XCTAssertEqual(
+            parse(first + second + Fixture.stop("end_turn") + Fixture.result("b")),
+            [.line("a"), .line("b"), .finished]
+        )
+    }
+
+    func testEmptyReplyFails() {
+        XCTAssertEqual(parse(Fixture.setUp() + Fixture.result()), [.failed(.emptyReply)])
+        XCTAssertEqual(parse(Fixture.reply(" \n")), [.failed(.emptyReply)])
+    }
+
+    func testNothingIsHandedOnBeforeASafeStart() {
+        XCTAssertEqual(parse(Fixture.messageStart), [.failed(.unsafeStart)])
+        XCTAssertEqual(parse(Fixture.result("a")), [.failed(.unsafeStart)])
+        let bad: [[String: Any]] = [
+            ["type": "system", "subtype": "init"],
+            ["type": "system", "subtype": "init", "tools": [String]()],
+            ["type": "system", "subtype": "init", "tools": "none", "mcp_servers": [String]()],
+        ]
+        for object in bad {
+            XCTAssertEqual(parse(Fixture.json(object) + Fixture.reply("a")), [.failed(.unsafeStart)])
+        }
+        let missingKey = Fixture.json(["type": "system", "subtype": "init", "tools": [String](), "mcp_servers": [String]()])
+        XCTAssertEqual(parse(missingKey + Fixture.reply("a")), [.line("a"), .finished])
+    }
+
+    func testAPIKeyStopsTheReplyAndASignInDoesNot() {
+        XCTAssertEqual(parse(Fixture.setUp(key: "ANTHROPIC_API_KEY") + Fixture.reply("a")), [.failed(.apiKeyInUse)])
+        XCTAssertEqual(parse(Fixture.setUp(key: "oauth") + Fixture.reply("a")), [.line("a"), .finished])
+    }
+
+    func testUnreadableBlocksCannotHideAToolCall() {
+        let contents: [Any] = [["odd", ["type": "tool_use"]] as [Any], [["name": "Bash"]], 5]
+        for content in contents {
+            let message = Fixture.json(["type": "assistant", "message": ["content": content]])
+            XCTAssertEqual(parse(Fixture.start + message), [.failed(.brokenStream)])
+        }
+        XCTAssertEqual(parse(Fixture.start + Fixture.event(["type": "content_block_start"])), [.failed(.brokenStream)])
+    }
+
+    func testLongestAllowedTypeCommandFits() {
+        // Escaped as a surrogate pair, each emoji takes twelve bytes.
+        let text = String(repeating: "\\ud83d\\ude00", count: TaskLimits.maxTypedCharacters)
+        let line = "{\"cmd\":\"type\",\"text\":\"\(text)\"}"
+        XCTAssertEqual(parse(Fixture.reply(line)), [.line(line), .finished])
     }
 
     func testParserIsReadyForTheNextReply() {
@@ -113,11 +187,14 @@ final class StreamParserTests: XCTestCase {
             ("There's an issue with the selected model (opus). It may not exist or you may not have access to it.", nil,
              .modelUnavailable(.opus)),
             ("Opus is not available with this plan", nil, .modelUnavailable(.opus)),
-            ("nope", 404, .modelUnavailable(.opus)),
+            ("nope", 404, .failed(status: 404)),
+            ("This model is not available right now", 503, .failed(status: 503)),
             ("Not logged in \u{B7} Please run /login", nil, .notSignedIn),
             ("nope", 401, .notSignedIn),
-            ("You've hit your limit", nil, .usageLimit),
-            ("nope", 429, .usageLimit),
+            ("You've hit your limit", nil, .usageLimit(resetsAt: nil)),
+            ("nope", 429, .rateLimited),
+            ("Your credit balance is too low", nil, .billingProblem),
+            ("Prompt is too long", nil, .contextFull),
             ("overloaded", 529, .failed(status: 529)),
             ("something else", nil, .failed(status: nil)),
         ]
@@ -127,6 +204,9 @@ final class StreamParserTests: XCTestCase {
         // The reason may come in the message before the result.
         let coded = Fixture.json(["type": "assistant", "error": "model_not_found", "message": ["content": [String]()]])
         XCTAssertEqual(parse(coded + Fixture.errorResult("no"), tier: .fable), [.failed(.modelUnavailable(.fable))])
+        let limit = Fixture.json(["type": "rate_limit_event", "rate_limit_info": ["status": "rejected", "resetsAt": 1000] as [String: Any]])
+        let reset = Date(timeIntervalSince1970: 1000)
+        XCTAssertEqual(parse(limit + Fixture.errorResult("no")), [.failed(.usageLimit(resetsAt: reset))])
     }
 
     func testUnclearResultCountsAsFailure() {
@@ -139,11 +219,21 @@ final class StreamParserTests: XCTestCase {
 
     func testErrorTextNeverShowsRawOutput() {
         let errors: [BrainError] = [
-            .claudeNotFound, .launchFailed, .processExited, .brokenStream, .toolUse, .oversizeLine, .replyRestarted,
-            .replyCutShort, .refused, .modelUnavailable(.opus), .notSignedIn, .usageLimit, .fableNotConfirmed,
-            .failed(status: nil), .failed(status: 500),
+            .claudeNotFound, .badClaudePath(.notAbsolute), .badClaudePath(.missing), .badClaudePath(.isFolder),
+            .badClaudePath(.notExecutable), .folderUnavailable, .launchFailed, .endedAtOnce(code: 2), .processExited(code: nil),
+            .processExited(code: 2), .timedOut, .brokenStream, .unsafeStart, .apiKeyInUse, .toolUse, .oversizeLine,
+            .replyRestarted, .replyCutShort, .emptyReply, .refused, .contextFull, .missingSummary, .badImage,
+            .modelUnavailable(.opus), .notSignedIn, .usageLimit(resetsAt: nil), .usageLimit(resetsAt: Date()),
+            .rateLimited, .billingProblem, .fableNotConfirmed, .failed(status: nil), .failed(status: 500),
         ]
         XCTAssertEqual(Set(errors.map(\.localizedDescription)).count, errors.count)
+        for text in ["marker-1", "opus may not exist marker-1", "usage limit marker-1", "run /login marker-1"] {
+            guard case .failed(let error)? = parse(Fixture.errorResult(text), tier: .opus).last else {
+                XCTFail("no error for \(text)")
+                continue
+            }
+            XCTAssertFalse("\(error) \(error.localizedDescription)".contains("marker"), text)
+        }
         XCTAssertEqual(BrainError.failed(status: 500).localizedDescription, "Claude reported an error (500).")
     }
 }
