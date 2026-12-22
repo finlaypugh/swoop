@@ -2,7 +2,8 @@ import Foundation
 
 /// Reads the screen as text and as an image.
 public protocol ScreenReading: AnyObject, Sendable {
-    /// The current element list and front app.
+    /// The current element list and front app. A read that failed, timed out or was cut off must give a snapshot with
+    /// `isComplete` set to false, never one that looks like an empty screen.
     func snapshot() async -> ScreenSnapshot
     /// A JPEG of the front window or screen.
     func image() async throws -> ScreenImage
@@ -42,16 +43,20 @@ public protocol InterruptMonitoring: AnyObject, Sendable {
 }
 
 /// One request to the model.
+///
+/// Screen text travels only in `snapshot` and `image`. The model client must pass every string in `snapshot` (app name,
+/// window title, roles, labels, values) through `ScreenText.clean` and put them between the `ScreenText` delimiters.
+/// Whoever builds the request must keep screen text out of `text` and `taskSummary`, which are not marked as untrusted.
 public struct ModelRequest: Equatable, Sendable {
-    /// The text to send, such as the user's request or a screen update.
+    /// The text to send: the user's request, or Swoop's own words about what happened. Never text from the screen.
     public var text: String
-    /// The element list, if sent.
+    /// The element list, if sent. Holds raw screen text.
     public var snapshot: ScreenSnapshot?
     /// The image, if sent.
     public var image: ScreenImage?
     /// Tier to answer with.
     public var tier: ModelTier
-    /// Short summary of the task, passed when switching tiers.
+    /// Short summary of the task, passed when switching tiers. Never holds text from the screen.
     public var taskSummary: String?
 
     public init(
