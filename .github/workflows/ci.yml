@@ -9,6 +9,8 @@ permissions:
 concurrency:
   group: ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+# The two jobs look at different code on purpose. The scan reads the pull request's own commits, because those are what
+# becomes public. The build uses GitHub's trial merge with the base branch, because that is what main would become.
 jobs:
   secret-scan:
     name: Secret scan
@@ -28,7 +30,9 @@ jobs:
         run: bash .github/scripts/approve-test.sh
       - run: bash .github/scripts/scan.sh
       - name: gitleaks
-        run: docker run --rm -v "$PWD:/repo" ghcr.io/gitleaks/gitleaks:v8.21.2@sha256:0e99e8821643ea5b235718642b93bb32486af9c8162c8b8731f7cbdc951a7f46 git /repo --redact --no-banner
+        run: bash .github/scripts/gitleaks.sh
+      - name: gitleaks finds a planted key
+        run: bash .github/scripts/gitleaks-test.sh
   build-test:
     name: Build, test, package
     runs-on: macos-15

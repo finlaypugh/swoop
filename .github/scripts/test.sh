@@ -27,6 +27,24 @@ for run in 1 2 3 4 5; do
   if matches "(Test Case|Test|Suite) .* skipped([ .:(]|$)|with [0-9]+ tests? skipped" "$log"; then
     annotate "Tests were skipped on run $run" "$log"; exit 1
   fi
+  # Every test function in the sources must have run: this finds tests switched off in any other way, such as by a
+  # block comment, a condition or "private".
+  if ! python3 - "$log" > "$logs/missing" <<'PY'
+import collections, pathlib, re, sys
+log = open(sys.argv[1], encoding="utf-8", errors="replace").read()
+ran = collections.Counter(re.findall(r"^Test Case '-\[(\w+)\.\w+ (\w+)\]' passed", log, re.M))
+ran_any = collections.Counter(re.findall(r"Test (\w+)\(\) passed", log))
+written = collections.Counter()
+for path in pathlib.Path("Tests").rglob("*.swift"):
+    for name in re.findall(r"\bfunc\s+(test\w*)\s*\(\s*\)", path.read_text(encoding="utf-8")):
+        written[path.parts[1], name] += 1
+missing = [f"{m}.{n}" for (m, n), count in sorted(written.items()) if ran[m, n] + ran_any[n] < count]
+print("\n".join(f"error: {name} is in the sources but did not run" for name in missing))
+sys.exit(1 if missing else 0)
+PY
+  then
+    annotate "Tests in the sources did not run on run $run" "$logs/missing"; exit 1
+  fi
   if ! matches "Executed [1-9][0-9]* tests?" "$log"; then
     annotate "No tests ran on run $run" "$log"; exit 1
   fi
