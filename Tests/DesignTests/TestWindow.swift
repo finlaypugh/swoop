@@ -10,6 +10,13 @@ final class TestWindow<Content: View> {
         override var canBecomeKey: Bool { true }
         /// The test process is not the active app, so the system never makes this window key.
         override var isKeyWindow: Bool { true }
+
+        var unhandledKeyCodes: [UInt16] = []
+
+        /// Only called for keys that nothing in the window handled.
+        override func keyDown(with event: NSEvent) {
+            unhandledKeyCodes.append(event.keyCode)
+        }
     }
 
     private let window: KeyWindow
@@ -32,6 +39,11 @@ final class TestWindow<Content: View> {
         // Sends the "became key" notifications that the system only sends to the active app's window.
         window.becomeKey()
         settle()
+    }
+
+    /// The pressed keys that no view or shortcut handled, oldest first.
+    var unhandledKeys: [TestKey] {
+        window.unhandledKeyCodes.compactMap { code in TestKey.allCases.first { $0.code == code } }
     }
 
     /// Extra detail for a failure message.
@@ -125,7 +137,7 @@ final class TestWindow<Content: View> {
     }
 }
 
-enum TestKey {
+enum TestKey: CaseIterable {
     case returnKey, enter, escape, space
 
     var characters: String {

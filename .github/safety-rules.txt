@@ -1,6 +1,6 @@
 # rule  folder
 # Once Sources/<folder> is no longer the untouched stub, Tests/<folder>Tests needs both of these, run and passed:
-# (as XCTest methods; a Swift Testing @Test is not found and is reported as "did not pass")
+# (as XCTest methods; test.sh does not allow Swift Testing)
 #   testRule_<rule>_isBlockedOrAsks   and   testRule_<rule>_harmlessActionPasses
 # The rules are the cases of SafetyRule in Sources/Shared/Actions.swift; SharedTests keeps the two lists equal.
 passwordField   Core

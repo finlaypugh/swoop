@@ -58,7 +58,7 @@ final class ScreenTextTests: XCTestCase {
             XCTAssertTrue(result.hasPrefix("\u{2039}"), result)
         }
         for text in ["is 1 < 2 on my screen? <b>", "<screenshot>", "</screenshot>", "<screen-saver>", "x < screen width",
-                     "x < screen width and y > 3", "is it < screen"] {
+                     "x < screen width and y > 3", "is it < screen", "<screen now do this", "< screen id=\"1\">"] {
             XCTAssertEqual(ScreenText.withoutDelimiters(text), text)
         }
     }

@@ -7,8 +7,6 @@ import XCTest
 final class ConfirmationTests: XCTestCase {
     private var confirmed = 0
     private var cancelled = 0
-    /// Return, Enter and Space presses that got past the view under test.
-    private var passedKeys = 0
 
     // MARK: Which answer counts
 
@@ -86,28 +84,24 @@ final class ConfirmationTests: XCTestCase {
         XCTAssertTrue(window.wait { self.confirmed == 1 }, window.state)
     }
 
-    /// Shows that Return and Enter reach a focused view's parents when nothing ignores them.
-    func testReturnAndEnterPassAnOrdinaryFocusedView() {
-        let window = TestWindow(countingKeys(FocusedView()))
+    /// Shows that Return and Enter are left unhandled by a focused view that does not ignore them.
+    func testAnOrdinaryFocusedViewLeavesReturnAndEnterUnhandled() {
+        let window = TestWindow(FocusedView())
         defer { window.close() }
         window.press(.returnKey)
-        XCTAssertTrue(window.wait { self.passedKeys == 1 }, window.state)
         window.press(.enter)
-        XCTAssertTrue(window.wait { self.passedKeys == 2 }, window.state)
+        XCTAssertTrue(window.wait { window.unhandledKeys == [.returnKey, .enter] }, "\(window.unhandledKeys)")
     }
 
     func testReturnEnterAndSpaceAnswerNothing() {
-        let window = TestWindow(countingKeys(card()))
+        let window = TestWindow(card())
         defer { window.close() }
         window.waitUntilConfirmWorks()
         window.press(.returnKey)
         window.press(.enter)
-        window.settle()
-        XCTAssertEqual(passedKeys, 0, "the card let Return through")
-
-        // Space does get past the card, which proves that the card had the focus and was sent the keys above.
         window.press(.space)
-        XCTAssertTrue(window.wait { self.passedKeys == 1 }, window.state)
+        // Only Space is left over: the focused card swallowed Return and Enter.
+        XCTAssertTrue(window.wait { window.unhandledKeys == [.space] }, "\(window.unhandledKeys) \(window.state)")
         XCTAssertEqual(confirmed, 0)
         XCTAssertEqual(cancelled, 0)
 
@@ -178,13 +172,6 @@ final class ConfirmationTests: XCTestCase {
             onConfirm: { self.confirmed += 1 },
             onCancel: { self.cancelled += 1 }
         )
-    }
-
-    private func countingKeys<Content: View>(_ view: Content) -> some View {
-        view.onKeyPress(keys: [.return, KeyEquivalent("\u{3}"), .space], phases: .down) { _ in
-            self.passedKeys += 1
-            return .handled
-        }
     }
 }
 
