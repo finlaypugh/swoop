@@ -16,6 +16,14 @@ struct RGB: Equatable, Sendable {
         self.blue = blue
     }
 
+    /// Nil when the colour cannot be converted to sRGB. Transparency is dropped.
+    init?(_ color: NSColor) {
+        guard let converted = color.usingColorSpace(.sRGB) else { return nil }
+        red = Double(converted.redComponent)
+        green = Double(converted.greenComponent)
+        blue = Double(converted.blueComponent)
+    }
+
     init(hex: UInt32) {
         red = Double((hex >> 16) & 0xFF) / 255
         green = Double((hex >> 8) & 0xFF) / 255
@@ -81,7 +89,8 @@ extension NSAppearance {
     }
 }
 
-/// Raw values behind `SwoopColor`. The tests check every text pair here.
+/// Raw values behind `SwoopColor`. The tests check the text colours on panels and on buttons, including
+/// hovered and pressed ones.
 enum Palette {
     /// WCAG AA for normal text.
     static let minimumContrast = 4.5
@@ -95,6 +104,11 @@ enum Palette {
     static let warning = AdaptiveRGB(light: RGB(hex: 0x7A3E00), dark: RGB(hex: 0xFFC266))
     static let danger = AdaptiveRGB(light: RGB(hex: 0x9C1010), dark: RGB(hex: 0xFFB3AB))
 
+    /// Laid over a secondary button on hover and press: darker in light mode, lighter in dark mode.
+    static let secondaryShade = AdaptiveRGB(light: .black, dark: .white)
+    static let hoverOpacity = 0.08
+    static let pressedOpacity = 0.2
+
     /// Used if the system accent cannot be converted to sRGB.
     static let fallbackAccent = RGB(hex: 0x007AFF)
     /// Fill behind white text on a destructive button, in both appearances.
@@ -103,13 +117,7 @@ enum Palette {
     static func accentFill(for appearance: NSAppearance) -> RGB {
         var accent = fallbackAccent
         appearance.performAsCurrentDrawingAppearance {
-            if let system = NSColor.controlAccentColor.usingColorSpace(.sRGB) {
-                accent = RGB(
-                    red: Double(system.redComponent),
-                    green: Double(system.greenComponent),
-                    blue: Double(system.blueComponent)
-                )
-            }
+            if let system = RGB(.controlAccentColor) { accent = system }
         }
         return accent.darkenedForWhiteText()
     }
@@ -119,7 +127,8 @@ enum Palette {
 public enum SwoopColor {
     public static let text = Color.primary
     public static let secondaryText = Palette.secondaryText.color
-    /// The user's accent colour, for icons and highlights. Not for text.
+    /// The user's accent colour. Its contrast is not checked (yellow is faint on a light panel), so use it
+    /// only for decoration, never for text or for an icon that carries meaning by itself.
     public static let accent = Color.accentColor
     /// The user's accent colour, darkened where needed so white text on it is readable.
     public static let accentFill = Color(nsColor: NSColor(name: nil) { appearance in
@@ -132,4 +141,23 @@ public enum SwoopColor {
     public static let dangerFill = Color(nsColor: Palette.dangerFill.nsColor)
     public static let surface = Palette.surface.color
     public static let border = Color(nsColor: .separatorColor)
+
+    /// The border to draw, which is much stronger when Increase Contrast is on.
+    static func border(_ contrast: ColorSchemeContrast) -> Color {
+        contrast == .increased ? text : border
+    }
+}
+
+/// Outlines a shape, following the Increase Contrast setting.
+struct AdaptiveBorder<Outline: InsettableShape>: View {
+    @Environment(\.colorSchemeContrast) private var contrast
+    let shape: Outline
+    /// Draw nothing unless Increase Contrast is on, for shapes whose fill is already clear.
+    var onlyWhenIncreased = false
+
+    var body: some View {
+        shape
+            .strokeBorder(onlyWhenIncreased && contrast != .increased ? Color.clear : SwoopColor.border(contrast))
+            .allowsHitTesting(false)
+    }
 }

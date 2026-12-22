@@ -1,7 +1,9 @@
 #if DEBUG
 import SwiftUI
 
-private struct Gallery: View {
+private let exampleWidth: CGFloat = 344
+
+private struct ComponentGallery: View {
     var body: some View {
         VStack(spacing: Spacing.extraLarge) {
             FloatingPanel(accessibilityLabel: "Example panel") {
@@ -23,16 +25,8 @@ private struct Gallery: View {
                         Button("Unavailable") {}.buttonStyle(.swoopPrimary).disabled(true)
                     }
                 }
-                .frame(width: 344)
+                .frame(width: exampleWidth)
             }
-            ConfirmationCard(
-                title: "Delete 3 files?",
-                detail: "Swoop will move 3 example files to the Trash.",
-                confirmTitle: "Delete",
-                isDestructive: true,
-                onConfirm: {},
-                onCancel: {}
-            )
             ClickMarker(target: "Example button")
         }
         .padding(Spacing.extraLarge)
@@ -40,10 +34,38 @@ private struct Gallery: View {
     }
 }
 
-struct Gallery_Previews: PreviewProvider {
+/// On its own, because no other default button may share a window with a confirmation.
+private struct ConfirmationExample: View {
+    let detail: String
+
+    var body: some View {
+        ConfirmationCard(
+            title: "Delete 3 files?",
+            detail: detail,
+            confirmTitle: "Delete",
+            isDestructive: true,
+            onConfirm: {},
+            onCancel: {}
+        )
+        .padding(Spacing.extraLarge)
+        .background(Color(nsColor: .windowBackgroundColor))
+    }
+}
+
+struct ComponentGallery_Previews: PreviewProvider {
     static var previews: some View {
-        Gallery().preferredColorScheme(.light).previewDisplayName("Light")
-        Gallery().preferredColorScheme(.dark).previewDisplayName("Dark")
+        ComponentGallery().preferredColorScheme(.light).previewDisplayName("Light")
+        ComponentGallery().preferredColorScheme(.dark).previewDisplayName("Dark")
+    }
+}
+
+struct Confirmation_Previews: PreviewProvider {
+    static let short = "Swoop will move 3 example files to the Trash."
+
+    static var previews: some View {
+        ConfirmationExample(detail: short).preferredColorScheme(.light).previewDisplayName("Light")
+        ConfirmationExample(detail: short).preferredColorScheme(.dark).previewDisplayName("Dark")
+        ConfirmationExample(detail: String(repeating: short + "\n", count: 12)).previewDisplayName("Long")
     }
 }
 #endif
