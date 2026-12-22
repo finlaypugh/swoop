@@ -74,9 +74,24 @@ unset GH_BROKEN
 # The job that runs Claude must stay without a shell, without write access and without the pull request checked out.
 sed -n '/^  review:/,/^  post:/p' "$here/../workflows/claude-approve.yml" > "$tmp/review.yml"
 weak() { echo "::error title=Approval test::the review job $1"; exit 1; }
-grep -qF -- '--permission-mode dontAsk' "$tmp/review.yml" || weak "must refuse every tool that is not allowed"
-grep -qF -- '--tools "Read,Grep,Glob,Write"' "$tmp/review.yml" || weak "must not get more tools"
-if grep -qE '^ +[a-z-]+: write' "$tmp/review.yml"; then weak "must not have write access"; fi
-[ "$(grep -E '^ +ref: ' "$tmp/review.yml" | tr -d ' ')" = 'ref:${{github.event.repository.default_branch}}' ] ||
-  weak "must check out the default branch only"
+same() { # $1 = what, $2 = expected lines, $3 = lines found; indentation does not matter
+  [ "$(sed 's/^ *//' <<< "$3")" = "$2" ] || weak "has other $1 than the ones checked here"
+}
+same permissions 'permissions:
+contents: read
+pull-requests: read
+checks: read' "$(sed -n '/^ *permissions:/,/^ *outputs:/{/outputs:/!p;}' "$tmp/review.yml")"
+same "arguments for Claude" 'claude_args: >-
+--model opus
+--setting-sources user
+--strict-mcp-config
+--permission-mode dontAsk
+--tools "Read,Grep,Glob,Write"
+--allowedTools "Read(/${{ runner.temp }}/review/**),Edit(/${{ runner.temp }}/review/verdict.md)"
+--disallowedTools "Read(//proc/**),Read(.git/**)"' "$(sed -n '/^ *claude_args:/,/^ *prompt:/{/prompt:/!p;}' "$tmp/review.yml")"
+same checkouts 'uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+with:
+ref: ${{ github.event.repository.default_branch }}
+fetch-depth: 0
+persist-credentials: false' "$(grep -A4 'actions/checkout' "$tmp/review.yml" | sed 's/^ *- //')"
 echo "Approval test passed"

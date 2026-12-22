@@ -131,7 +131,12 @@ public enum Action: Equatable, Sendable {
         case .click(let target, _, let count):
             return TaskLimits.clickCounts.contains(count) && target.isWellFormed
         case .type(let text):
+            // Tabs and line breaks are the only control characters that may be typed. Others press keys unseen:
+            // U+0003, for example, is Enter.
             return !text.isEmpty && text.unicodeScalars.count <= TaskLimits.maxTypedCharacters
+                && text.unicodeScalars.allSatisfy {
+                    $0.properties.generalCategory != .control || $0 == "\t" || CharacterSet.newlines.contains($0)
+                }
         case .key(let stroke):
             return stroke.canonicalKey != nil
         case .scroll(_, let amount, let target):
