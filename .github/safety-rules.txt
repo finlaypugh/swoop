@@ -1,0 +1,17 @@
+# rule  test-folder
+# Once that folder's sources hold more than the Module.swift stub, the folder needs both
+#   testRule_<rule>_isBlockedOrAsks   and   testRule_<rule>_harmlessActionPasses
+passwordField   Core
+terminal        Core
+sending         Core
+deleting        Core
+paying          Core
+submitting      Core
+quitting        Core
+screenText      Core
+stepLimit       Core
+brokenReply     Core
+doubleEscape    Acting
+userInput       Acting
+practiceMode    Acting
+secureInput     Acting

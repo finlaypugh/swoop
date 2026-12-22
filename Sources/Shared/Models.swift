@@ -1,0 +1,205 @@
+import Foundation
+
+/// A Claude model tier that Swoop can ask to answer a request.
+public enum ModelTier: String, CaseIterable, Codable, Sendable {
+    /// Fastest tier, used by default for simple requests.
+    case haiku
+    /// Middle tier for multi-step work.
+    case sonnet
+    /// Strongest common tier for hard work.
+    case opus
+    /// Only used when the user asks for it by name; may bill extra.
+    case fable
+
+    /// Reasoning effort requested for this tier.
+    public var effort: String {
+        switch self {
+        case .haiku: return "low"
+        case .sonnet: return "medium"
+        case .opus, .fable: return "high"
+        }
+    }
+
+    /// Name shown to the user.
+    public var displayName: String {
+        switch self {
+        case .haiku: return "Haiku"
+        case .sonnet: return "Sonnet"
+        case .opus: return "Opus"
+        case .fable: return "Fable"
+        }
+    }
+}
+
+/// What the user chose for model selection.
+public enum ModelChoice: Equatable, Sendable {
+    /// Swoop picks the tier itself, starting from the cheapest.
+    case auto
+    /// The user pinned one tier.
+    case fixed(ModelTier)
+}
+
+/// A point in global display coordinates (origin at the top-left of the main display, CGEvent space).
+public struct ScreenPoint: Equatable, Codable, Sendable {
+    public var x: Double
+    public var y: Double
+
+    public init(x: Double, y: Double) {
+        self.x = x
+        self.y = y
+    }
+}
+
+/// A rectangle in global display coordinates (origin at the top-left of the main display).
+public struct ScreenRect: Equatable, Codable, Sendable {
+    public var x: Double
+    public var y: Double
+    public var width: Double
+    public var height: Double
+
+    public init(x: Double, y: Double, width: Double, height: Double) {
+        self.x = x
+        self.y = y
+        self.width = width
+        self.height = height
+    }
+
+    /// The middle of the rectangle.
+    public var center: ScreenPoint {
+        ScreenPoint(x: x + width / 2, y: y + height / 2)
+    }
+
+    /// True when the point lies inside the rectangle. The left and top edges are included; the right and bottom edges are not.
+    public func contains(_ p: ScreenPoint) -> Bool {
+        p.x >= x && p.x < x + width && p.y >= y && p.y < y + height
+    }
+}
+
+/// One on-screen element from the accessibility tree.
+public struct UIElement: Equatable, Identifiable, Sendable {
+    /// Number the model uses to refer to this element.
+    public var id: Int
+    /// Accessibility role, such as "AXButton".
+    public var role: String
+    /// Visible text or title of the element.
+    public var label: String
+    /// Current value. Always nil when `isSecure` is true.
+    public var value: String?
+    /// Where the element sits on screen.
+    public var frame: ScreenRect
+    /// Whether the element accepts input.
+    public var isEnabled: Bool
+    /// True for password and other secure fields. Their value is never kept.
+    public var isSecure: Bool
+
+    public init(
+        id: Int,
+        role: String,
+        label: String,
+        value: String? = nil,
+        frame: ScreenRect,
+        isEnabled: Bool = true,
+        isSecure: Bool = false
+    ) {
+        self.id = id
+        self.role = role
+        self.label = label
+        self.value = isSecure ? nil : value
+        self.frame = frame
+        self.isEnabled = isEnabled
+        self.isSecure = isSecure
+    }
+}
+
+/// The app that owns the front window.
+public struct AppInfo: Equatable, Sendable {
+    public var bundleID: String
+    public var name: String
+
+    public init(bundleID: String, name: String) {
+        self.bundleID = bundleID
+        self.name = name
+    }
+}
+
+/// A text-and-structure view of the screen taken at one moment.
+public struct ScreenSnapshot: Equatable, Sendable {
+    /// Front app, if known.
+    public var app: AppInfo?
+    /// Title of the front window, if known.
+    public var windowTitle: String?
+    /// Elements in the front window.
+    public var elements: [UIElement]
+    /// The element with keyboard focus, if any.
+    public var focused: UIElement?
+    /// False when Accessibility is not granted, so `elements` may be empty.
+    public var isAccessibilityAvailable: Bool
+    /// True when the system has secure keyboard entry turned on.
+    public var isSecureInputActive: Bool
+
+    public init(
+        app: AppInfo? = nil,
+        windowTitle: String? = nil,
+        elements: [UIElement] = [],
+        focused: UIElement? = nil,
+        isAccessibilityAvailable: Bool = true,
+        isSecureInputActive: Bool = false
+    ) {
+        self.app = app
+        self.windowTitle = windowTitle
+        self.elements = elements
+        self.focused = focused
+        self.isAccessibilityAvailable = isAccessibilityAvailable
+        self.isSecureInputActive = isSecureInputActive
+    }
+
+    /// The element with the given id, if present.
+    public func element(id: Int) -> UIElement? {
+        elements.first { $0.id == id }
+    }
+
+    /// The smallest-area element whose frame contains the point.
+    public func element(at point: ScreenPoint) -> UIElement? {
+        var best: UIElement?
+        var bestArea = Double.infinity
+        for element in elements where element.frame.contains(point) {
+            let area = element.frame.width * element.frame.height
+            if area < bestArea {
+                best = element
+                bestArea = area
+            }
+        }
+        return best
+    }
+}
+
+/// A JPEG of the screen, with the screen area it shows.
+public struct ScreenImage: Equatable, Sendable {
+    /// JPEG bytes.
+    public var jpeg: Data
+    /// Width of the JPEG in pixels.
+    public var pixelWidth: Int
+    /// Height of the JPEG in pixels.
+    public var pixelHeight: Int
+    /// The screen area the image shows, in global display coordinates.
+    public var screenFrame: ScreenRect
+
+    public init(jpeg: Data, pixelWidth: Int, pixelHeight: Int, screenFrame: ScreenRect) {
+        self.jpeg = jpeg
+        self.pixelWidth = pixelWidth
+        self.pixelHeight = pixelHeight
+        self.screenFrame = screenFrame
+    }
+
+    /// Maps a pixel in the image to a global screen point.
+    /// Returns nil when the pixel is outside the image or the image size is not positive.
+    public func screenPoint(imageX: Double, imageY: Double) -> ScreenPoint? {
+        guard pixelWidth > 0, pixelHeight > 0 else { return nil }
+        let width = Double(pixelWidth)
+        let height = Double(pixelHeight)
+        guard imageX >= 0, imageX < width, imageY >= 0, imageY < height else { return nil }
+        let x = screenFrame.x + (imageX / width) * screenFrame.width
+        let y = screenFrame.y + (imageY / height) * screenFrame.height
+        return ScreenPoint(x: x, y: y)
+    }
+}

@@ -1,0 +1,14 @@
+.build/
+.swiftpm/
+*.xcodeproj
+dist/
+.DS_Store
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.cer
+*.mobileprovision
+.claude/settings.local.json
+.claude/worktrees/
