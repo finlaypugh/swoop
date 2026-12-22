@@ -7,7 +7,7 @@ import SwoopShared
 final class EventTapSource: InputSource, @unchecked Sendable {
     /// Seconds between checks that the tap still works.
     private static let checkInterval = 0.25
-    private static let types: [CGEventType] = [
+    static let types: [CGEventType] = [
         .keyDown, .flagsChanged, .leftMouseDown, .rightMouseDown, .otherMouseDown,
         .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged, .scrollWheel,
     ]
@@ -23,10 +23,7 @@ final class EventTapSource: InputSource, @unchecked Sendable {
         onEvent: @escaping @Sendable (InterruptEvent) -> Void, onCheck: @escaping @Sendable () -> Void
     ) throws {
         guard CGPreflightListenEventAccess() else { throw InterruptMonitorError.keysHidden }
-        lock.withLock {
-            self.onEvent = onEvent
-            self.onCheck = onCheck
-        }
+        listen(onEvent: onEvent, onCheck: onCheck)
         let ready = DispatchSemaphore(value: 0)
         let thread = Thread { self.run(ready) }
         thread.name = "Swoop interrupts"
@@ -36,8 +33,19 @@ final class EventTapSource: InputSource, @unchecked Sendable {
         if !isAlive { throw InterruptMonitorError.unavailable }
     }
 
-    var isAlive: Bool {
+    func listen(
+        onEvent: @escaping @Sendable (InterruptEvent) -> Void, onCheck: @escaping @Sendable () -> Void
+    ) {
         lock.withLock {
+            self.onEvent = onEvent
+            self.onCheck = onCheck
+        }
+    }
+
+    var isAlive: Bool {
+        // Without this permission the tap stays on but may get no keys.
+        guard CGPreflightListenEventAccess() else { return false }
+        return lock.withLock {
             guard let tap, !isStopped else { return false }
             return CFMachPortIsValid(tap) && CGEvent.tapIsEnabled(tap: tap)
         }
@@ -83,7 +91,7 @@ final class EventTapSource: InputSource, @unchecked Sendable {
         CFMachPortInvalidate(created)
     }
 
-    private func handle(_ event: CGEvent, type: CGEventType) {
+    func handle(_ event: CGEvent, type: CGEventType) {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
             // Something may have been missed. Not switched on again here: the app must know.
             let tap = lock.withLock { self.tap }
@@ -122,6 +130,12 @@ final class EventTapSource: InputSource, @unchecked Sendable {
         case .scrollWheel:
             // The list still rolling after the fingers have left the trackpad.
             if event.getIntegerValueField(.scrollWheelEventMomentumPhase) != 0 { return nil }
+            // Fingers resting on the trackpad.
+            let distances: [CGEventField] = [
+                .scrollWheelEventDeltaAxis1, .scrollWheelEventDeltaAxis2,
+                .scrollWheelEventPointDeltaAxis1, .scrollWheelEventPointDeltaAxis2,
+            ]
+            if distances.allSatisfy({ event.getIntegerValueField($0) == 0 }) { return nil }
             kind = .scroll
             location = place
         default:

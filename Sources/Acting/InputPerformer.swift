@@ -20,7 +20,7 @@ public final class InputPerformer: Sendable {
     }
 
     /// The conditions an action started under. When one no longer holds, the action ends.
-    private struct Run: Sendable {
+    fileprivate struct Run: Sendable {
         let pass: StopGate.Pass
         let practice: Bool
         let practiceSwitches: Int
@@ -51,7 +51,7 @@ public final class InputPerformer: Sendable {
         onPractice: (@Sendable (PracticeEntry) -> Void)? = nil
     ) {
         self.init(
-            gate: gate, practiceMode: practiceMode, poster: CGEventPoster(), apps: WorkspaceApps(),
+            gate: gate, practiceMode: practiceMode, poster: CGEventPoster(), apps: WorkspaceApps.live,
             layout: SystemKeyLayout(), surroundings: LiveSurroundings(),
             isSecureInputActive: { IsSecureEventInputEnabled() },
             sleep: { try await Task.sleep(for: .seconds($0)) }, onPractice: onPractice)
@@ -81,17 +81,23 @@ public final class InputPerformer: Sendable {
     }
 
     /// Opens the gate and returns what may act until the next stop, pause or `begin`. Call it only on the user's
-    /// say-so: a new request, a confirmation or a resume. Everything begun earlier can never act again.
+    /// say-so: a new request, a confirmation or a resume. Everything begun earlier can never act again. At most one
+    /// press that was already on its way can still follow a stop.
     ///
     /// Throws `.stopped` if the user stopped after `mark`, and `.notMonitoring` if nobody watches for double Escape.
-    public func begin(since mark: StopGate.Mark) throws -> any InputPerforming {
-        BoundInput(performer: self, pass: try gate.open(since: mark))
+    public func begin(since mark: StopGate.Mark) throws -> TaskInput {
+        // The mode first: a switch after this line ends what is begun here.
+        let mode = state.withLock { (practice: $0.practice, switches: $0.practiceSwitches) }
+        let pass = try gate.open(since: mark)
+        return TaskInput(
+            performer: self, run: Run(pass: pass, practice: mode.practice, practiceSwitches: mode.switches))
     }
 
     /// While on, nothing is sent to the Mac; actions are only recorded.
     public var isPracticeMode: Bool { state.withLock { $0.practice } }
 
-    /// Also ends an action that is running or waiting, with `.practiceModeChanged`.
+    /// Also ends everything begun before, with `.practiceModeChanged`: steps that were only practised never happened, so
+    /// the next one must not be real.
     public func setPracticeMode(_ on: Bool) {
         state.withLock {
             guard $0.practice != on else { return }
@@ -107,8 +113,7 @@ public final class InputPerformer: Sendable {
         state.withLock { $0.log = [] }
     }
 
-    fileprivate func perform(_ action: ResolvedAction, pass: StopGate.Pass) async throws {
-        let run = state.withLock { Run(pass: pass, practice: $0.practice, practiceSwitches: $0.practiceSwitches) }
+    fileprivate func perform(_ action: ResolvedAction, run: Run, expecting app: ExpectedApp) async throws {
         try check(run)
         try validate(action)
         // An earlier action may still be letting go of its keys.
@@ -131,17 +136,18 @@ public final class InputPerformer: Sendable {
             try await click(at: point, button: button, count: count, run: run)
         case .type(let text):
             try poster.checkAccess()
-            try await type(text, run: run)
+            try await type(text, run: run, expecting: app)
         case .key(let stroke):
             try poster.checkAccess()
-            try await press(stroke, run: run)
+            try await press(stroke, run: run, expecting: app)
         case .scroll(let direction, let amount, let point):
             try poster.checkAccess()
             try await scroll(direction, amount: amount, at: point, run: run)
         case .openApp(let name):
-            try await apps.open(named: name, check: { try self.checkpoint(run) })
+            // The app may turn on secure input itself, which is no reason to call it a failure.
+            try await apps.open(named: name, start: { try self.checkpoint(run) }, check: { try self.check(run) })
         case .quitApp(let name):
-            try await apps.quit(named: name, check: { try self.checkpoint(run) })
+            try await apps.quit(named: name, start: { try self.checkpoint(run) }, check: { try self.check(run) })
         case .wait(let seconds):
             var left = seconds
             while left > 0 {
@@ -189,6 +195,16 @@ public final class InputPerformer: Sendable {
         if now == .swoop { throw ActingError.ownWindow }
         if now == .unknown || now != target { throw ActingError.focusChanged }
         try checkpoint(run)
+    }
+
+    /// The app that gets the keys of one action. When the caller said which app was checked, it must be that one.
+    private func keyTarget(_ expected: ExpectedApp) async throws -> KeyTarget {
+        let target = await surroundings.keyTarget()
+        guard case .checked(let app) = expected, target != .swoop else { return target }
+        guard case .app(_, let bundleID) = target, !bundleID.isEmpty, bundleID == app?.bundleID else {
+            throw ActingError.focusChanged
+        }
+        return target
     }
 
     /// Cancellation is picked up at the next checkpoint.
@@ -254,8 +270,14 @@ public final class InputPerformer: Sendable {
         case .control, .lineSeparator, .paragraphSeparator, .privateUse: return true
         default: break
         }
-        // Direction overrides and isolates.
-        return (0x202A...0x202E).contains(scalar.value) || (0x2066...0x2069).contains(scalar.value)
+        switch scalar.value {
+        case 0x200C, 0x200D, 0xFE00...0xFE0F:
+            // Joiners and variation selectors, which emoji and some scripts need.
+            return false
+        default:
+            // Zero-width spaces, direction controls, tag characters and the like.
+            return scalar.properties.isDefaultIgnorableCodePoint
+        }
     }
 
     private static func isLineBreak(_ character: Character) -> Bool {
@@ -279,8 +301,8 @@ public final class InputPerformer: Sendable {
         }
     }
 
-    private func type(_ text: String, run: Run) async throws {
-        let target = await surroundings.keyTarget()
+    private func type(_ text: String, run: Run, expecting app: ExpectedApp) async throws {
+        let target = try await keyTarget(app)
         for character in text {
             let down: SyntheticEvent
             let up: SyntheticEvent
@@ -309,8 +331,8 @@ public final class InputPerformer: Sendable {
         return (match.code, match.needsShift ? stroke.modifiers.union([.shift]) : stroke.modifiers)
     }
 
-    private func press(_ stroke: KeyStroke, run: Run) async throws {
-        let target = await surroundings.keyTarget()
+    private func press(_ stroke: KeyStroke, run: Run, expecting app: ExpectedApp) async throws {
+        let target = try await keyTarget(app)
         let (code, modifiers) = try await resolve(stroke)
 
         var presses: [PreparedEvent] = []
@@ -328,8 +350,10 @@ public final class InputPerformer: Sendable {
         defer {
             for release in releases.prefix(pressed).reversed() { release.post() }
         }
+        // Once only: asking waits for the main thread, and no modifier may stay down for as long as that takes.
+        try await keyboardCheckpoint(target, run)
         for press in presses {
-            try await keyboardCheckpoint(target, run)
+            try checkpoint(run)
             press.post()
             pressed += 1
             await settle()
@@ -348,7 +372,8 @@ public final class InputPerformer: Sendable {
         let horizontal = direction == .left ? lines : (direction == .right ? -lines : 0)
         for _ in 0..<amount {
             let step = try poster.prepare(.scroll(vertical: vertical, horizontal: horizontal))
-            try await mouseCheckpoint(at: point, run)
+            // A scroll goes to where the pointer really is, which the user may have changed.
+            try await mouseCheckpoint(at: nil, run)
             step.post()
             await settle()
         }
@@ -388,17 +413,31 @@ public final class InputPerformer: Sendable {
     }
 }
 
-/// Acts for one part of a task: from a `begin` to the next stop, pause or `begin`.
-private final class BoundInput: InputPerforming {
-    private let performer: InputPerformer
-    private let pass: StopGate.Pass
+/// What the caller knows about the app that is to get the keys.
+private enum ExpectedApp: Sendable {
+    case unchecked
+    case checked(AppInfo?)
+}
 
-    init(performer: InputPerformer, pass: StopGate.Pass) {
+/// Acts for one part of a task: from a `begin` to the next stop, pause, switch of practice mode or `begin`.
+public final class TaskInput: InputPerforming {
+    private let performer: InputPerformer
+    private let run: InputPerformer.Run
+
+    fileprivate init(performer: InputPerformer, run: InputPerformer.Run) {
         self.performer = performer
-        self.pass = pass
+        self.run = run
     }
 
-    func perform(_ action: ResolvedAction) async throws {
-        try await performer.perform(action, pass: pass)
+    /// Keys and text go to whichever app is in front when the action starts. Prefer `perform(_:checkedIn:)`.
+    public func perform(_ action: ResolvedAction) async throws {
+        try await performer.perform(action, run: run, expecting: .unchecked)
+    }
+
+    /// Like `perform`, but keys and text are only sent while the given app is in front; otherwise throws
+    /// `.focusChanged`. Pass `app` of the snapshot the safety check looked at. Nil, or an app without a bundle
+    /// identifier, matches nothing.
+    public func perform(_ action: ResolvedAction, checkedIn app: AppInfo?) async throws {
+        try await performer.perform(action, run: run, expecting: .checked(app))
     }
 }

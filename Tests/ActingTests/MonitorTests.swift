@@ -72,7 +72,7 @@ final class MonitorTests: XCTestCase {
         func monitor() -> InterruptMonitor {
             InterruptMonitor(
                 gate: gate, isTrusted: { [trusted] in trusted.withLock { $0 } }, ownWindows: windows,
-                makeSource: { [source] in source })
+                makeSource: { [source] in source }, deliver: { $0() })
         }
 
         func start(_ monitor: InterruptMonitor) throws {
@@ -160,7 +160,7 @@ final class MonitorTests: XCTestCase {
             let source = FakeSource()
             sources.withLock { $0.append(source) }
             return source
-        })
+        }, deliver: { $0() })
         for _ in 0..<2 {
             try monitor.start(handler: { interrupt in seen.withLock { $0.append(interrupt) } })
         }
@@ -184,7 +184,7 @@ final class MonitorTests: XCTestCase {
                 box.withLock { $0 }?.setHandler({ _ in box.withLock { $0 }?.stop() })
                 return false
             },
-            isTrusted: { true }, makeSource: { source })
+            isTrusted: { true }, makeSource: { source }, deliver: { $0() })
         box.withLock { $0 = monitor }
         try monitor.start(handler: { _ in })
         gate.reset()
@@ -194,7 +194,85 @@ final class MonitorTests: XCTestCase {
         box.withLock { $0 = nil }
     }
 
+    func testATapThatDiesDuringStartIsReported() throws {
+        let setup = Setup()
+        let trust = OSAllocatedUnfairLock(initialState: [false, true])
+        // Trusted when asked first, no longer right after.
+        let monitor = InterruptMonitor(
+            gate: setup.gate, isTrusted: { trust.withLock { $0.popLast() ?? false } },
+            makeSource: { setup.source }, deliver: { $0() })
+        try setup.start(monitor)
+        XCTAssertEqual(setup.interrupts, [.monitoringLost])
+        XCTAssertEqual(setup.gate.state, .closed)
+    }
+
+    // MARK: The event tap
+
+    func testTheTapWatchesEverythingThatCounts() {
+        XCTAssertEqual(Set(EventTapSource.types.map { $0.rawValue }), Set([
+            CGEventType.keyDown, .flagsChanged, .leftMouseDown, .rightMouseDown, .otherMouseDown, .mouseMoved,
+            .leftMouseDragged, .rightMouseDragged, .otherMouseDragged, .scrollWheel,
+        ].map { $0.rawValue }))
+    }
+
+    func testADisabledTapIsCheckedAtOnce() throws {
+        let event = try XCTUnwrap(CGEventPoster.makeCGEvent(.key(code: 53, down: true, modifiers: [])))
+        let events = OSAllocatedUnfairLock(initialState: 0)
+        let checks = OSAllocatedUnfairLock(initialState: 0)
+        let source = EventTapSource()
+        source.listen(onEvent: { _ in events.withLock { $0 += 1 } }, onCheck: { checks.withLock { $0 += 1 } })
+        source.handle(event, type: .tapDisabledByTimeout)
+        source.handle(event, type: .tapDisabledByUserInput)
+        XCTAssertEqual(checks.withLock { $0 }, 2)
+        XCTAssertEqual(events.withLock { $0 }, 0)
+        source.handle(event, type: .keyDown)
+        XCTAssertEqual(events.withLock { $0 }, 1)
+        XCTAssertFalse(source.isAlive)
+    }
+
     // MARK: Reports
+
+    func testASlowHandlerDoesNotDelayTheStop() {
+        let gate = openGate()
+        let monitor = InterruptMonitor(
+            gate: gate, isTrusted: { true }, makeSource: { FakeSource() }, deliver: InterruptMonitor.serialDelivery())
+        let seen = OSAllocatedUnfairLock(initialState: [UserInterrupt]())
+        let release = DispatchSemaphore(value: 0)
+        let both = expectation(description: "both reported")
+        both.expectedFulfillmentCount = 2
+        monitor.setHandler { interrupt in
+            release.wait()
+            seen.withLock { $0.append(interrupt) }
+            both.fulfill()
+        }
+        monitor.receive(escape(at: 1))
+        monitor.receive(escape(at: 1.4))
+        XCTAssertEqual(gate.state, .stopped)
+        XCTAssertEqual(seen.withLock { $0 }, [])
+        release.signal()
+        release.signal()
+        wait(for: [both], timeout: 10)
+        XCTAssertEqual(seen.withLock { $0 }, [.userInput, .stop])
+    }
+
+    func testTheGateIsClosedBeforeTheHandlerIsCalled() throws {
+        let setup = Setup()
+        let monitor = setup.monitor()
+        let gate = setup.gate
+        let states = OSAllocatedUnfairLock(initialState: [StopGate.State]())
+        try monitor.start(handler: { _ in
+            let state = gate.state
+            states.withLock { $0.append(state) }
+        })
+        gate.reset()
+        setup.source.send(escape(at: 1))
+        setup.source.send(escape(at: 1.2))
+        gate.reset()
+        setup.source.die()
+        setup.source.check()
+        XCTAssertEqual(states.withLock { $0 }, [.paused, .stopped, .closed])
+        withExtendedLifetime(monitor) {}
+    }
 
     func testPauseIsReportedOnceAndNeverAfterAStop() throws {
         let setup = Setup()
@@ -270,6 +348,17 @@ final class MonitorTests: XCTestCase {
         XCTAssertFalse(isOwn([marker, dock, panel, other], x: 500))
         XCTAssertFalse(isOwn([marker, dock, other, panel], x: 150))
         XCTAssertFalse(isOwn([], x: 150))
+
+        // Swoop itself keeps away from its windows even when they are covered, and when it cannot tell.
+        let inside = CGPoint(x: 150, y: 150)
+        func mayTouch(_ place: CGPoint?, _ windows: [ScreenWindow]?) -> Bool {
+            ScreenWindow.mayTouch([3], of: 5, at: place, windows: windows)
+        }
+        XCTAssertTrue(mayTouch(inside, [other, panel]))
+        XCTAssertFalse(mayTouch(inside, [marker, other]))
+        XCTAssertFalse(mayTouch(CGPoint(x: 500, y: 150), [other, panel]))
+        XCTAssertTrue(mayTouch(nil, [other]))
+        XCTAssertTrue(mayTouch(inside, nil))
     }
 
     // MARK: Classification
@@ -370,5 +459,7 @@ final class MonitorTests: XCTestCase {
         let scroll = try XCTUnwrap(CGEventPoster.makeCGEvent(.scroll(vertical: 3, horizontal: 0)))
         scroll.setIntegerValueField(.scrollWheelEventMomentumPhase, value: 2)
         XCTAssertNil(EventTapSource.convert(scroll, type: .scrollWheel, time: 0))
+        let resting = try XCTUnwrap(CGEventPoster.makeCGEvent(.scroll(vertical: 0, horizontal: 0)))
+        XCTAssertNil(EventTapSource.convert(resting, type: .scrollWheel, time: 0))
     }
 }

@@ -73,14 +73,15 @@ struct SystemKeyLayout: KeyLayoutResolving {
                 var units = [UniChar](repeating: 0, count: 4)
                 let status = UCKeyTranslate(
                     layout, code, UInt16(kUCKeyActionDown), modifierState(layer), keyboardType,
-                    OptionBits(kUCKeyTranslateNoDeadKeysMask), &deadKeys, units.count, &length, &units)
+                    OptionBits(0), &deadKeys, units.count, &length, &units)
+                // A dead key gives nothing until the next key, so it does not count as its character.
                 guard status == noErr, length > 0 else { return nil }
                 return String(utf16CodeUnits: units, count: length)
             }
         }
     }
 
-    private static func modifierState(_ layer: KeySearch.Layer) -> UInt32 {
+    static func modifierState(_ layer: KeySearch.Layer) -> UInt32 {
         let held: Int
         switch layer {
         case .base: held = 0

@@ -1,9 +1,15 @@
 import AppKit
+import os
 
-/// Opens and politely quits apps. `check` throws when the action must end; it is asked again and again while waiting.
+/// Opens and politely quits apps. `start` is asked right before anything happens and `check` again and again while
+/// waiting for the result. Both throw when the action must end.
 protocol AppControlling: Sendable {
-    func open(named name: String, check: @escaping @Sendable () throws -> Void) async throws
-    func quit(named name: String, check: @escaping @Sendable () throws -> Void) async throws
+    func open(
+        named name: String, start: @escaping @Sendable () throws -> Void, check: @escaping @Sendable () throws -> Void
+    ) async throws
+    func quit(
+        named name: String, start: @escaping @Sendable () throws -> Void, check: @escaping @Sendable () throws -> Void
+    ) async throws
 }
 
 /// Finds an app bundle by name in the usual folders.
@@ -96,68 +102,101 @@ struct RunningApp {
     }
 }
 
-/// The real app control, through NSWorkspace. The parts that touch the system can be replaced in tests.
+/// App control through the given system calls. None has a default, so that no test uses a real one by accident.
 struct WorkspaceApps: AppControlling {
+    typealias LaunchResult = Result<Int32, any Error>
+
     static let pollInterval = 0.1
-    /// How often to look for an opened app in front, and for the end of an app that was asked to quit.
+    /// How often to look for the end of a launch, for an opened app in front, and for the end of an app that was asked
+    /// to quit. A launch may wait for a question to the user.
+    static let launchPolls = 300
     static let openPolls = 50
     static let quitPolls = 20
 
-    var locate: @Sendable (String) async throws -> String? = { try await AppLocator.locate($0) }
-    var running: @MainActor @Sendable () -> [RunningApp] = { WorkspaceApps.systemApps() }
-    var launch: @MainActor @Sendable (URL) async throws -> Int32 = { try await WorkspaceApps.systemLaunch($0) }
-    var front: @MainActor @Sendable () -> Int32? = { NSWorkspace.shared.frontmostApplication?.processIdentifier }
-    var sleep: @Sendable (Double) async throws -> Void = { try await Task.sleep(for: .seconds($0)) }
+    var locate: @Sendable (String) async throws -> String?
+    var running: @MainActor @Sendable () -> [RunningApp]
+    /// Returns at once and reports the process later. Cannot be taken back.
+    var launch: @MainActor @Sendable (URL, @escaping @Sendable (LaunchResult) -> Void) -> Void
+    var front: @MainActor @Sendable () -> Int32?
+    var sleep: @Sendable (Double) async throws -> Void
+
+    /// The real thing.
+    static let live = WorkspaceApps(
+        locate: { try await AppLocator.locate($0) },
+        running: { WorkspaceApps.systemApps() },
+        launch: { WorkspaceApps.systemLaunch($0, done: $1) },
+        front: { NSWorkspace.shared.frontmostApplication?.processIdentifier },
+        sleep: { try await Task.sleep(for: .seconds($0)) })
 
     @MainActor
-    func open(named name: String, check: @escaping @Sendable () throws -> Void) async throws {
+    func open(
+        named name: String, start: @escaping @Sendable () throws -> Void, check: @escaping @Sendable () throws -> Void
+    ) async throws {
         guard let clean = AppLocator.cleanName(name) else { throw ActingError.appNotFound(name) }
-        let path = try await locate(clean)
-        guard let url = path.map({ URL(fileURLWithPath: $0) })
-            ?? running().first(where: { $0.isCalled(clean) })?.bundleURL
-        else { throw ActingError.appNotFound(clean) }
-        try check()
-        let processID: Int32
+        let url: URL
         do {
-            processID = try await launch(url)
+            guard let path = try await locate(clean) else { throw ActingError.appNotFound(clean) }
+            url = URL(fileURLWithPath: path)
         } catch {
-            throw ActingError.appRefused(clean)
+            guard let known = running().first(where: { $0.isCalled(clean) })?.bundleURL else { throw error }
+            url = known
         }
+        let outcome = OSAllocatedUnfairLock<LaunchResult?>(initialState: nil)
+        try start()
+        launch(url) { result in outcome.withLock { $0 = result } }
+        guard let result = try await poll(Self.launchPolls, check, for: { outcome.withLock { $0 } }) else {
+            throw ActingError.appTooSlow(clean)
+        }
+        guard case .success(let processID) = result else { throw ActingError.appRefused(clean) }
         // Whatever comes next is meant for this app, so it must be in front.
-        for _ in 0..<Self.openPolls {
-            try check()
-            if front() == processID { return }
-            try await sleep(Self.pollInterval)
-        }
+        if try await poll(Self.openPolls, check, for: { front() == processID ? true : nil }) == true { return }
         throw ActingError.appNotInFront(clean)
     }
 
     @MainActor
-    func quit(named name: String, check: @escaping @Sendable () throws -> Void) async throws {
+    func quit(
+        named name: String, start: @escaping @Sendable () throws -> Void, check: @escaping @Sendable () throws -> Void
+    ) async throws {
         guard let clean = AppLocator.cleanName(name) else { throw ActingError.appNotFound(name) }
         let matches = running().filter { $0.isCalled(clean) }
         if matches.contains(where: { $0.processID == SwoopWindows.ownProcessID }) {
             throw ActingError.invalidAction("Swoop does not quit itself")
         }
         if matches.isEmpty { throw ActingError.appNotRunning(clean) }
-        try check()
+        try start()
         // Polite only: the app may ask to save, or refuse. Never forced.
         var isRefused = false
         for app in matches {
             let isAccepted = app.terminate()
             if !isAccepted { isRefused = true }
         }
-        for _ in 0..<Self.quitPolls {
-            if matches.allSatisfy({ $0.isTerminated() }) { return }
-            try check()
-            try await sleep(Self.pollInterval)
-        }
+        let isDone = try await poll(Self.quitPolls, check, for: {
+            matches.allSatisfy { $0.isTerminated() } ? true : nil
+        })
+        if isDone == true { return }
         throw isRefused ? ActingError.appRefused(clean) : ActingError.appStillRunning(clean)
     }
 
+    /// Looks for a value until there is one, a last time after the last pause.
+    @MainActor
+    private func poll<Value: Sendable>(
+        _ times: Int, _ check: @Sendable () throws -> Void, for value: @MainActor () -> Value?
+    ) async throws -> Value? {
+        for _ in 0..<times {
+            try check()
+            if let found = value() { return found }
+            try await sleep(Self.pollInterval)
+        }
+        try check()
+        return value()
+    }
+
+    /// Only apps with a Dock icon, and Swoop itself: never a helper of the system that happens to have the same name.
     @MainActor
     private static func systemApps() -> [RunningApp] {
-        NSWorkspace.shared.runningApplications.map { app in
+        NSWorkspace.shared.runningApplications.filter {
+            $0.activationPolicy == .regular || $0.processIdentifier == SwoopWindows.ownProcessID
+        }.map { app in
             RunningApp(
                 processID: app.processIdentifier, name: app.localizedName, bundleURL: app.bundleURL,
                 terminate: { app.terminate() }, isTerminated: { app.isTerminated })
@@ -165,14 +204,12 @@ struct WorkspaceApps: AppControlling {
     }
 
     @MainActor
-    private static func systemLaunch(_ url: URL) async throws -> Int32 {
-        try await withCheckedThrowingContinuation { (done: CheckedContinuation<Int32, Error>) in
-            NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration()) { app, error in
-                if let app {
-                    done.resume(returning: app.processIdentifier)
-                } else {
-                    done.resume(throwing: error ?? CocoaError(.fileNoSuchFile))
-                }
+    private static func systemLaunch(_ url: URL, done: @escaping @Sendable (LaunchResult) -> Void) {
+        NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration()) { app, error in
+            if let app {
+                done(.success(app.processIdentifier))
+            } else {
+                done(.failure(error ?? CocoaError(.fileNoSuchFile)))
             }
         }
     }

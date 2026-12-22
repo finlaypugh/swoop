@@ -47,14 +47,18 @@ final class RecordingApps: AppControlling {
 
     var calls: [String] { box.withLock { $0 } }
 
-    func open(named name: String, check: @escaping @Sendable () throws -> Void) async throws {
-        try check()
+    func open(
+        named name: String, start: @escaping @Sendable () throws -> Void, check: @escaping @Sendable () throws -> Void
+    ) async throws {
+        try start()
         box.withLock { $0.append("open " + name) }
         if name == "Broken" { throw ActingError.appRefused(name) }
     }
 
-    func quit(named name: String, check: @escaping @Sendable () throws -> Void) async throws {
-        try check()
+    func quit(
+        named name: String, start: @escaping @Sendable () throws -> Void, check: @escaping @Sendable () throws -> Void
+    ) async throws {
+        try start()
         box.withLock { $0.append("quit " + name) }
     }
 }
@@ -63,6 +67,8 @@ final class RecordingApps: AppControlling {
 struct FakeLayout: KeyLayoutResolving {
     func find(_ character: String, modifiers: Set<KeyModifier>) async throws -> KeyMatch? {
         if character == "?" { return KeyMatch(code: 44, needsShift: true) }
+        // Only there while Command is held, and then with Shift.
+        if character == "1" { return modifiers == [.command] ? KeyMatch(code: 18, needsShift: true) : nil }
         let codes: [String: UInt16] = ["a": 0, "s": 1, "v": 9]
         return codes[character].map { KeyMatch(code: $0, needsShift: false) }
     }
@@ -71,16 +77,46 @@ struct FakeLayout: KeyLayoutResolving {
 let offScreen = ScreenPoint(x: 9_000, y: 9_000)
 
 final class FakeSurroundings: Surroundings {
-    private let ownPlace = OSAllocatedUnfairLock(initialState: false)
-    private let target = OSAllocatedUnfairLock(initialState: KeyTarget.app(processID: 7))
+    private struct State: Sendable {
+        var ownFrame: ScreenRect?
+        var pointer = ScreenPoint(x: 3_000, y: 3_000)
+        var target = KeyTarget.app(processID: 7, bundleID: "test.front")
+        var questions = 0
+        var hook: (@Sendable (Int) -> Void)?
+    }
+
+    private let state = OSAllocatedUnfairLock(initialState: State())
 
     /// Whether every place on screen belongs to Swoop.
-    func setOwn(_ on: Bool) { ownPlace.withLock { $0 = on } }
-    func setTarget(_ new: KeyTarget) { target.withLock { $0 = new } }
+    func setOwn(_ on: Bool) {
+        setOwnFrame(on ? ScreenRect(x: -10_000, y: -10_000, width: 20_000, height: 20_000) : nil)
+    }
+
+    func setOwnFrame(_ frame: ScreenRect?) { state.withLock { $0.ownFrame = frame } }
+    func setPointer(_ place: ScreenPoint) { state.withLock { $0.pointer = place } }
+    func setTarget(_ new: KeyTarget) { state.withLock { $0.target = new } }
+    /// Runs while the performer waits for an answer, and is told how many questions there were so far.
+    func setHook(_ hook: @escaping @Sendable (Int) -> Void) { state.withLock { $0.hook = hook } }
 
     func isOnDisplay(_ point: ScreenPoint) -> Bool { point.x < 5_000 }
-    func isSwoop(at point: ScreenPoint?) async -> Bool { ownPlace.withLock { $0 } }
-    func keyTarget() async -> KeyTarget { target.withLock { $0 } }
+
+    func isSwoop(at point: ScreenPoint?) async -> Bool {
+        ask()
+        return state.withLock { $0.ownFrame?.contains(point ?? $0.pointer) ?? false }
+    }
+
+    func keyTarget() async -> KeyTarget {
+        ask()
+        return state.withLock { $0.target }
+    }
+
+    private func ask() {
+        let (hook, count) = state.withLock { state -> ((@Sendable (Int) -> Void)?, Int) in
+            state.questions += 1
+            return (state.hook, state.questions)
+        }
+        hook?(count)
+    }
 }
 
 extension StopGate {
@@ -105,7 +141,7 @@ func openGate() -> StopGate {
 /// A performer together with what `begin` returned.
 struct BegunPerformer: Sendable {
     let base: InputPerformer
-    let input: (any InputPerforming)?
+    let input: TaskInput?
 
     var practiceLog: [PracticeEntry] { base.practiceLog }
     func setPracticeMode(_ on: Bool) { base.setPracticeMode(on) }

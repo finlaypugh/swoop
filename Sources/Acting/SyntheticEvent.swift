@@ -48,15 +48,7 @@ struct CGEventPoster: EventPosting {
     /// Builds the tagged CGEvent without posting it. Never falls back to the default source, which would mix in keys
     /// the user is holding.
     static func makeCGEvent(_ event: SyntheticEvent) -> CGEvent? {
-        guard let source = CGEventSource(stateID: .privateState) else { return nil }
-        // Without this, macOS may hold back the user's own input, Escape included, for a moment after each event.
-        source.localEventsSuppressionInterval = 0
-        let everything: CGEventFilterMask = [
-            .permitLocalMouseEvents, .permitLocalKeyboardEvents, .permitSystemDefinedEvents,
-        ]
-        source.setLocalEventsFilterDuringSuppressionState(everything, state: .eventSuppressionStateSuppressionInterval)
-        source.setLocalEventsFilterDuringSuppressionState(everything, state: .eventSuppressionStateRemoteMouseDrag)
-
+        guard let source = makeSource() else { return nil }
         let result: CGEvent?
         var flags: CGEventFlags = []
         switch event {
@@ -87,6 +79,18 @@ struct CGEventPoster: EventPosting {
         result?.flags = flags
         result?.setIntegerValueField(.eventSourceUserData, value: SwoopEventTag.value)
         return result
+    }
+
+    static func makeSource() -> CGEventSource? {
+        guard let source = CGEventSource(stateID: .privateState) else { return nil }
+        // Without this, macOS may hold back the user's own input, Escape included, for a moment after each event.
+        source.localEventsSuppressionInterval = 0
+        let everything: CGEventFilterMask = [
+            .permitLocalMouseEvents, .permitLocalKeyboardEvents, .permitSystemDefinedEvents,
+        ]
+        source.setLocalEventsFilterDuringSuppressionState(everything, state: .eventSuppressionStateSuppressionInterval)
+        source.setLocalEventsFilterDuringSuppressionState(everything, state: .eventSuppressionStateRemoteMouseDrag)
+        return source
     }
 
     private static func mouse(

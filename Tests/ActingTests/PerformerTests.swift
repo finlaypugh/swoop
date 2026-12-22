@@ -126,7 +126,8 @@ final class PerformerTests: XCTestCase {
             await assertThrows(
                 .invalidAction("text after a line break or tab must be a new action"), rig, .type(text: text))
         }
-        for text in ["\u{F700}", "\u{F8FF}", "a\u{2028}", "a\u{2029}", "\u{202E}a", "a\u{2066}", "\u{85}", "\u{0B}"] {
+        for text in ["\u{F700}", "\u{F8FF}", "a\u{2028}", "a\u{2029}", "\u{202E}a", "a\u{2066}", "\u{85}", "\u{0B}",
+                     "a\u{200B}", "\u{200E}a", "a\u{E0041}"] {
             await assertThrows(.invalidAction("the text holds control characters"), rig, .type(text: text))
         }
         let pile = "e" + String(repeating: "\u{301}", count: 20)

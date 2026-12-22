@@ -9,8 +9,16 @@ final class AppsTests: XCTestCase {
             try await body()
             XCTAssertNil(expected, line: line)
         } catch {
+            XCTAssertNotNil(expected, "\(error)", line: line)
             XCTAssertEqual(error as? ActingError, expected, line: line)
         }
+    }
+
+    /// Nothing here touches a real app.
+    private func fakes() -> WorkspaceApps {
+        WorkspaceApps(
+            locate: { _ in "/Applications/Notes.app" }, running: { [] }, launch: { $1(.success(42)) }, front: { 42 },
+            sleep: { _ in })
     }
 
     private func app(
@@ -60,37 +68,89 @@ final class AppsTests: XCTestCase {
 
     @MainActor
     func testOpenWaitsForTheAppToComeToTheFront() async {
-        var apps = WorkspaceApps()
+        var apps = fakes()
         let polls = OSAllocatedUnfairLock(initialState: 0)
-        apps.locate = { _ in "/Applications/Notes.app" }
-        apps.running = { [] }
-        apps.launch = { _ in 42 }
         apps.sleep = { _ in polls.withLock { $0 += 1 } }
         apps.front = { polls.withLock { $0 } >= 3 ? 42 : 7 }
-        await expect(nil) { try await apps.open(named: "Notes", check: {}) }
+        await expect(nil) { try await apps.open(named: "Notes", start: {}, check: {}) }
         XCTAssertEqual(polls.withLock { $0 }, 3)
 
         apps.front = { 7 }
-        await expect(.appNotInFront("Notes")) { try await apps.open(named: "Notes", check: {}) }
+        await expect(.appNotInFront("Notes")) { try await apps.open(named: "Notes", start: {}, check: {}) }
         await expect(.stopped) {
             let end = polls.withLock { $0 } + 2
-            try await apps.open(named: "Notes", check: {
+            try await apps.open(named: "Notes", start: {}, check: {
                 if polls.withLock({ $0 }) >= end { throw ActingError.stopped }
             })
         }
-        apps.launch = { _ in throw CocoaError(.fileNoSuchFile) }
-        await expect(.appRefused("Notes")) { try await apps.open(named: "Notes", check: {}) }
+        apps.launch = { $1(.failure(CocoaError(.fileNoSuchFile))) }
+        await expect(.appRefused("Notes")) { try await apps.open(named: "Notes", start: {}, check: {}) }
         apps.locate = { _ in nil }
-        await expect(.appNotFound("Notes")) { try await apps.open(named: "Notes", check: {}) }
+        await expect(.appNotFound("Notes")) { try await apps.open(named: "Notes", start: {}, check: {}) }
+
+        // An unreadable folder does not matter for an app that is running anyway.
+        apps = fakes()
+        apps.locate = { throw ActingError.appFoldersUnreadable($0) }
+        await expect(.appFoldersUnreadable("Notes")) { try await apps.open(named: "Notes", start: {}, check: {}) }
+        let box = MainActorBox([app(42, name: "Notes")])
+        apps.running = { box.apps }
+        await expect(nil) { try await apps.open(named: "Notes", start: {}, check: {}) }
+    }
+
+    @MainActor
+    func testStopBeforeALaunchPreventsIt() async {
+        let isStopped = OSAllocatedUnfairLock(initialState: false)
+        let launches = OSAllocatedUnfairLock(initialState: 0)
+        var apps = fakes()
+        apps.locate = { _ in
+            isStopped.withLock { $0 = true }
+            return "/Applications/Notes.app"
+        }
+        apps.launch = { launches.withLock { $0 += 1 }; $1(.success(42)) }
+        await expect(.stopped) {
+            try await apps.open(
+                named: "Notes", start: { if isStopped.withLock({ $0 }) { throw ActingError.stopped } }, check: {})
+        }
+        XCTAssertEqual(launches.withLock { $0 }, 0)
+    }
+
+    @MainActor
+    func testALaunchThatHangsCanBeStoppedAndEnds() async {
+        let polls = OSAllocatedUnfairLock(initialState: 0)
+        var apps = fakes()
+        apps.launch = { _, _ in }
+        apps.sleep = { _ in polls.withLock { $0 += 1 } }
+        await expect(.stopped) {
+            try await apps.open(named: "Notes", start: {}, check: {
+                if polls.withLock({ $0 }) == 3 { throw ActingError.stopped }
+            })
+        }
+        XCTAssertEqual(polls.withLock { $0 }, 3)
+        await expect(.appTooSlow("Notes")) { try await apps.open(named: "Notes", start: {}, check: {}) }
+    }
+
+    @MainActor
+    func testStopBeforeQuittingAsksNoApp() async {
+        let asked = OSAllocatedUnfairLock(initialState: [Int32]())
+        var apps = fakes()
+        let box = MainActorBox([app(1, name: "Notes", quits: false, asked: asked)])
+        apps.running = { box.apps }
+        await expect(.stopped) {
+            try await apps.quit(named: "Notes", start: { throw ActingError.stopped }, check: {})
+        }
+        XCTAssertEqual(asked.withLock { $0 }, [])
+        // And one while waiting for it to quit ends the wait.
+        await expect(.stopped) {
+            try await apps.quit(named: "Notes", start: {}, check: { throw ActingError.stopped })
+        }
+        XCTAssertEqual(asked.withLock { $0 }, [1])
     }
 
     @MainActor
     func testQuit() async {
         let asked = OSAllocatedUnfairLock(initialState: [Int32]())
-        var apps = WorkspaceApps()
-        apps.sleep = { _ in }
-        apps.running = { [] }
-        await expect(.appNotRunning("Notes")) { try await apps.quit(named: "Notes", check: {}) }
+        let apps = fakes()
+        await expect(.appNotRunning("Notes")) { try await apps.quit(named: "Notes", start: {}, check: {}) }
 
         let two = [app(1, name: "Notes", asked: asked), app(2, name: "Notes", asked: asked)]
         await quit(two, apps, expect: nil)
@@ -112,12 +172,7 @@ final class AppsTests: XCTestCase {
         let box = MainActorBox(running)
         var apps = apps
         apps.running = { box.apps }
-        do {
-            try await apps.quit(named: "Notes", check: {})
-            XCTAssertNil(expected)
-        } catch {
-            XCTAssertEqual(error as? ActingError, expected)
-        }
+        await expect(expected) { try await apps.quit(named: "Notes", start: {}, check: {}) }
     }
 
     @MainActor

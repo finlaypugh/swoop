@@ -41,8 +41,9 @@ protocol OwnWindowChecking: Sendable {
 
 /// Watches the mouse and keyboard everywhere, on its own thread, so that it works while the app is busy.
 ///
-/// It closes the gate itself before telling the handler. The handler is called on another thread than the main one, and
-/// may call this monitor. Not seen: media keys and trackpad gestures other than scrolling. While secure keyboard entry
+/// It closes the gate itself before telling the handler. The handler is called on a queue of its own, one interrupt after
+/// the other, and may take its time and call this monitor. A call that was already waiting can still come after `stop`.
+/// Not seen: media keys and trackpad gestures other than scrolling. While secure keyboard entry
 /// is on macOS hides all keys, Escape included, which is why `InputPerformer` does nothing then.
 public final class InterruptMonitor: InterruptMonitoring, Sendable {
     private struct Run: Sendable {
@@ -61,17 +62,30 @@ public final class InterruptMonitor: InterruptMonitoring, Sendable {
     private let isTrusted: @Sendable () -> Bool
     private let ownWindows: (any OwnWindowChecking)?
     private let makeSource: @Sendable () -> any InputSource
+    private let deliver: @Sendable (@escaping @Sendable () -> Void) -> Void
     private let state = OSAllocatedUnfairLock(initialState: State())
     /// Makes each `start` and `stop` one step. Never taken by a callback.
     private let lifecycle = NSLock()
 
-    /// `shouldIgnore` leaves out the app's own hotkey. It is never asked to decide about Escape.
+    /// `shouldIgnore` leaves out the app's own hotkey. It cannot hide Escape, and must return at once.
     public convenience init(
         gate: StopGate,
         ignoring shouldIgnore: @escaping @Sendable (InterruptEvent) -> Bool = { _ in false }
     ) {
         self.init(
-            gate: gate, ignoring: shouldIgnore, isTrusted: { AXIsProcessTrusted() }, ownWindows: SwoopWindows.shared)
+            gate: gate, ignoring: shouldIgnore, isTrusted: { AXIsProcessTrusted() }, ownWindows: SwoopWindows.shared,
+            makeSource: { EventTapSource() }, deliver: Self.serialDelivery())
+    }
+
+    /// Shows the macOS request for Input Monitoring, for when `start` throws `.keysHidden`. Returns true if it is
+    /// already allowed.
+    @discardableResult
+    public static func requestInputMonitoring() -> Bool { CGRequestListenEventAccess() }
+
+    /// Runs the handler away from the thread that listens, which must stay free to see the second Escape in time.
+    static func serialDelivery() -> @Sendable (@escaping @Sendable () -> Void) -> Void {
+        let queue = DispatchQueue(label: "Swoop interrupt handler", qos: .userInteractive)
+        return { work in queue.async(execute: work) }
     }
 
     init(
@@ -79,13 +93,15 @@ public final class InterruptMonitor: InterruptMonitoring, Sendable {
         ignoring shouldIgnore: @escaping @Sendable (InterruptEvent) -> Bool = { _ in false },
         isTrusted: @escaping @Sendable () -> Bool,
         ownWindows: (any OwnWindowChecking)? = nil,
-        makeSource: @escaping @Sendable () -> any InputSource = { EventTapSource() }
+        makeSource: @escaping @Sendable () -> any InputSource,
+        deliver: @escaping @Sendable (@escaping @Sendable () -> Void) -> Void
     ) {
         self.gate = gate
         self.shouldIgnore = shouldIgnore
         self.isTrusted = isTrusted
         self.ownWindows = ownWindows
         self.makeSource = makeSource
+        self.deliver = deliver
     }
 
     deinit {
@@ -117,7 +133,8 @@ public final class InterruptMonitor: InterruptMonitoring, Sendable {
             throw error
         }
         state.withLock { $0.run?.source = source }
-        ownWindows?.refresh()
+        // Checks before this line found no source to look at. A tap that died meanwhile is reported here.
+        _ = check(id)
     }
 
     public func stop() {
@@ -169,7 +186,7 @@ public final class InterruptMonitor: InterruptMonitoring, Sendable {
         }
         if let lost {
             end(lost.run)
-            lost.handler?(.monitoringLost)
+            tell(lost.handler, .monitoringLost)
         }
         return false
     }
@@ -201,6 +218,10 @@ public final class InterruptMonitor: InterruptMonitoring, Sendable {
             let changed = gate.pause()
             guard changed || (event.isEscape && gate.state == .paused) else { return }
         }
-        state.withLock { $0.handler }?(result)
+        tell(state.withLock { $0.handler }, result)
+    }
+
+    private func tell(_ handler: (@Sendable (UserInterrupt) -> Void)?, _ interrupt: UserInterrupt) {
+        if let handler { deliver { handler(interrupt) } }
     }
 }

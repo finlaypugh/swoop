@@ -5,7 +5,7 @@ import os
 /// Who gets the keys that are pressed now.
 enum KeyTarget: Equatable, Sendable {
     case swoop
-    case app(processID: Int32)
+    case app(processID: Int32, bundleID: String)
     case unknown
 }
 
@@ -28,14 +28,10 @@ struct LiveSurroundings: Surroundings {
     func isSwoop(at point: ScreenPoint?) async -> Bool {
         await MainActor.run {
             let known = SwoopWindows.shared.look()
-            guard let place = point.map({ CGPoint(x: $0.x, y: $0.y) }) ?? CGEvent(source: nil)?.location,
-                  let windows = ScreenWindow.onScreen()
-            else { return true }
-            // Also when another window lies on top: order can change, and there is no need to click so close.
-            return windows.contains {
-                $0.processID == SwoopWindows.ownProcessID && known.clickable.contains($0.number)
-                    && $0.frame.contains(place)
-            }
+            return ScreenWindow.mayTouch(
+                known.clickable, of: SwoopWindows.ownProcessID,
+                at: point.map { CGPoint(x: $0.x, y: $0.y) } ?? CGEvent(source: nil)?.location,
+                windows: ScreenWindow.onScreen())
         }
     }
 
@@ -44,7 +40,7 @@ struct LiveSurroundings: Surroundings {
             if SwoopWindows.shared.look().hasKeys { return .swoop }
             guard let front = NSWorkspace.shared.frontmostApplication else { return .unknown }
             return front.processIdentifier == SwoopWindows.ownProcessID
-                ? .swoop : .app(processID: front.processIdentifier)
+                ? .swoop : .app(processID: front.processIdentifier, bundleID: front.bundleIdentifier ?? "")
         }
     }
 }
@@ -57,19 +53,32 @@ struct ScreenWindow: Equatable, Sendable {
     /// In global display coordinates, origin at the top left.
     var frame: CGRect
 
-    /// All visible windows, front to back. Nil when macOS does not say. Needs no permission.
+    /// All visible windows, front to back. Nil when macOS does not say, also about only one. Needs no permission.
     static func onScreen() -> [ScreenWindow]? {
         let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
         guard let list = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else { return nil }
-        return list.compactMap { info in
+        var windows: [ScreenWindow] = []
+        for info in list {
             guard let number = info[kCGWindowNumber as String] as? Int,
                   let processID = info[kCGWindowOwnerPID as String] as? Int32,
                   let bounds = info[kCGWindowBounds as String] as? [String: Any],
-                  let frame = CGRect(dictionaryRepresentation: bounds as CFDictionary),
-                  info[kCGWindowAlpha as String] as? Double != 0
+                  let frame = CGRect(dictionaryRepresentation: bounds as CFDictionary)
             else { return nil }
+            if info[kCGWindowAlpha as String] as? Double == 0 { continue }
             let layer = info[kCGWindowLayer as String] as? Int ?? 0
-            return ScreenWindow(number: number, processID: processID, layer: layer, frame: frame)
+            windows.append(ScreenWindow(number: number, processID: processID, layer: layer, frame: frame))
+        }
+        return windows
+    }
+
+    /// True when a click at the point could reach one of the given windows of the given process, or when the place or
+    /// the windows are unknown. Also when another window lies on top: the order can change.
+    static func mayTouch(
+        _ numbers: Set<Int>, of processID: Int32, at point: CGPoint?, windows: [ScreenWindow]?
+    ) -> Bool {
+        guard let point, let windows else { return true }
+        return windows.contains {
+            $0.processID == processID && numbers.contains($0.number) && $0.frame.contains(point)
         }
     }
 

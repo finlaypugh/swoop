@@ -10,7 +10,9 @@ final class SafetyTests: XCTestCase {
         ignoring ignore: @escaping @Sendable (InterruptEvent) -> Bool = { _ in false }
     ) -> (InterruptMonitor, OSAllocatedUnfairLock<[UserInterrupt]>) {
         let seen = OSAllocatedUnfairLock(initialState: [UserInterrupt]())
-        let monitor = InterruptMonitor(gate: rig.gate, ignoring: ignore, isTrusted: { true })
+        let monitor = InterruptMonitor(
+            gate: rig.gate, ignoring: ignore, isTrusted: { true }, makeSource: { EventTapSource() },
+            deliver: { $0() })
         monitor.setHandler { interrupt in seen.withLock { $0.append(interrupt) } }
         return (monitor, seen)
     }
@@ -99,7 +101,8 @@ final class SafetyTests: XCTestCase {
     }
 
     func testMonitorNeedsPermission() {
-        let monitor = InterruptMonitor(gate: StopGate(), isTrusted: { false })
+        let monitor = InterruptMonitor(
+            gate: StopGate(), isTrusted: { false }, makeSource: { EventTapSource() }, deliver: { $0() })
         XCTAssertThrowsError(try monitor.start(handler: { _ in })) {
             XCTAssertEqual($0 as? InterruptMonitorError, .notTrusted)
         }
@@ -126,7 +129,15 @@ final class SafetyTests: XCTestCase {
     func testRule_practiceMode_harmlessActionPasses() async throws {
         let rig = Rig(practice: true)
         rig.performer.setPracticeMode(false)
-        try await rig.performer.perform(.scroll(direction: .down, amount: 1, at: nil))
+        // What was begun in practice mode never turns real.
+        for action in everyAction {
+            let error = await rig.performInTask(action)
+            XCTAssertEqual(error as? ActingError, .practiceModeChanged)
+        }
+        XCTAssertEqual(rig.poster.events, [])
+        XCTAssertEqual(rig.apps.calls, [])
+        let input = try rig.performer.base.begin(since: rig.gate.mark)
+        try await input.perform(.scroll(direction: .down, amount: 1, at: nil))
         XCTAssertEqual(rig.poster.events.count, 1)
         XCTAssertEqual(rig.performer.practiceLog, [])
     }
@@ -153,7 +164,11 @@ final class SafetyTests: XCTestCase {
     }
 
     func testRule_secureInput_harmlessActionPasses() async throws {
-        let scrolling = Rig(secure: { false })
+        let flag = OSAllocatedUnfairLock(initialState: true)
+        let scrolling = Rig(secure: { flag.withLock { $0 } })
+        let refusal = await scrolling.performInTask(.scroll(direction: .up, amount: 1, at: nil))
+        XCTAssertEqual(refusal as? ActingError, .secureInputActive)
+        flag.withLock { $0 = false }
         try await scrolling.performer.perform(.scroll(direction: .up, amount: 1, at: nil))
         XCTAssertEqual(scrolling.poster.events.count, 1)
         let normal = Rig()

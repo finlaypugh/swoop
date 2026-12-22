@@ -70,7 +70,7 @@ final class InputTests: XCTestCase {
     // MARK: Where the input goes
 
     func testKeysStopWhenAnotherAppComesToTheFront() async {
-        for next in [KeyTarget.app(processID: 8), .unknown, .swoop] {
+        for next in [KeyTarget.app(processID: 8, bundleID: "test.front"), .unknown, .swoop] {
             let hook = OSAllocatedUnfairLock<FakeSurroundings?>(initialState: nil)
             let rig = Rig(onPost: { _ in hook.withLock { $0 }?.setTarget(next) })
             hook.withLock { $0 = rig.surroundings }
@@ -81,6 +81,95 @@ final class InputTests: XCTestCase {
         unknown.surroundings.setTarget(.unknown)
         await assertThrows(.focusChanged, unknown, chord)
         XCTAssertEqual(unknown.poster.events, [])
+    }
+
+    func testKeysOnlyGoToTheAppThatWasChecked() async throws {
+        let rig = Rig()
+        let input = try XCTUnwrap(rig.performer.input)
+        let others = [AppInfo(bundleID: "test.other", name: "Other"), AppInfo(bundleID: "", name: ""), nil]
+        for app in others {
+            for action in [ResolvedAction.type(text: "a"), chord] {
+                do {
+                    try await input.perform(action, checkedIn: app)
+                    XCTFail("the keys went to an unchecked app")
+                } catch {
+                    XCTAssertEqual(error as? ActingError, .focusChanged)
+                }
+            }
+        }
+        rig.surroundings.setTarget(.app(processID: 7, bundleID: ""))
+        do {
+            try await input.perform(.type(text: "a"), checkedIn: AppInfo(bundleID: "", name: ""))
+            XCTFail("an app without an identifier was accepted")
+        } catch {
+            XCTAssertEqual(error as? ActingError, .focusChanged)
+        }
+        XCTAssertEqual(rig.poster.events, [])
+
+        rig.surroundings.setTarget(.app(processID: 7, bundleID: "test.front"))
+        try await input.perform(.type(text: "a"), checkedIn: AppInfo(bundleID: "test.front", name: "Front"))
+        XCTAssertEqual(rig.poster.events.count, 2)
+    }
+
+    /// A stop, or secure input, while the performer waits for the main thread must still prevent the press.
+    func testNothingFollowsAStopDuringTheLastQuestion() async {
+        // Keys ask once to learn the app and once more right before the press.
+        let cases: [(ResolvedAction, Int)] = [
+            (.click(at: point, button: .left, count: 1), 1), (.scroll(direction: .down, amount: 1, at: nil), 1),
+            (.type(text: "a"), 2), (chord, 2),
+        ]
+        for (action, question) in cases {
+            let gate = openGate()
+            let stopped = Rig(gate: gate)
+            stopped.surroundings.setHook { if $0 == question { gate.stop() } }
+            await assertThrows(.stopped, stopped, action)
+            XCTAssertEqual(stopped.poster.events, [])
+
+            let flag = OSAllocatedUnfairLock(initialState: false)
+            let secure = Rig(secure: { flag.withLock { $0 } })
+            secure.surroundings.setHook { if $0 == question { flag.withLock { $0 = true } } }
+            await assertThrows(.secureInputActive, secure, action)
+            XCTAssertEqual(secure.poster.events, [])
+        }
+    }
+
+    func testNoQuestionIsAskedWhileModifiersAreHeld() async throws {
+        let poster = OSAllocatedUnfairLock<RecordingPoster?>(initialState: nil)
+        let rig = Rig()
+        poster.withLock { $0 = rig.poster }
+        let posted = OSAllocatedUnfairLock(initialState: [Int]())
+        rig.surroundings.setHook { _ in
+            let count = poster.withLock { $0 }?.events.count ?? -1
+            posted.withLock { $0.append(count) }
+        }
+        try await rig.performer.perform(chord)
+        XCTAssertEqual(posted.withLock { $0 }, [0, 0])
+        XCTAssertEqual(rig.poster.events.count, 4)
+    }
+
+    func testOnlyThePlaceOfTheActionCounts() async throws {
+        let rig = Rig()
+        rig.surroundings.setOwnFrame(ScreenRect(x: 0, y: 0, width: 100, height: 100))
+        let free = ScreenPoint(x: 500, y: 500)
+        await assertThrows(.ownWindow, rig, .click(at: point, button: .left, count: 1))
+        await assertThrows(.ownWindow, rig, .scroll(direction: .down, amount: 1, at: point))
+        XCTAssertEqual(rig.poster.events, [])
+
+        try await rig.performer.perform(.click(at: free, button: .right, count: 1))
+        try await rig.performer.perform(.scroll(direction: .down, amount: 1, at: free))
+        XCTAssertEqual(rig.poster.events, [
+            .mouseMoved(to: free),
+            .mouseDown(button: .right, at: free, clickState: 1),
+            .mouseUp(button: .right, at: free, clickState: 1),
+            .mouseMoved(to: free),
+            .scroll(vertical: -3, horizontal: 0),
+        ])
+
+        // A scroll goes to the pointer, wherever it was sent before.
+        rig.surroundings.setPointer(point)
+        await assertThrows(.ownWindow, rig, .scroll(direction: .down, amount: 1, at: nil))
+        await assertThrows(.ownWindow, rig, .scroll(direction: .down, amount: 1, at: free))
+        XCTAssertEqual(rig.poster.events.count, 6)
     }
 
     func testNothingGoesToOwnWindows() async {
@@ -177,9 +266,13 @@ final class InputTests: XCTestCase {
         try await rig.performer.perform(.type(text: "a"))
         rig.performer.setPracticeMode(true)
         XCTAssertTrue(rig.performer.base.isPracticeMode)
-        for _ in 0..<(InputPerformer.practiceLogLimit + 5) {
-            try await rig.performer.perform(.type(text: "b"))
+        await assertThrows(.practiceModeChanged, rig, .type(text: "a"))
+        let input = try rig.performer.base.begin(since: rig.gate.mark)
+        for number in 0..<(InputPerformer.practiceLogLimit + 5) {
+            try await input.perform(.type(text: "\(number)"))
         }
+        XCTAssertEqual(rig.performer.practiceLog.first?.action, .type(text: "5"))
+        XCTAssertEqual(rig.performer.practiceLog.last?.action, .type(text: "204"))
         XCTAssertEqual(rig.poster.events.count, 2)
         XCTAssertEqual(told.withLock { $0 }, InputPerformer.practiceLogLimit + 5)
         XCTAssertEqual(rig.performer.practiceLog.count, InputPerformer.practiceLogLimit)
@@ -204,6 +297,19 @@ final class InputTests: XCTestCase {
             .key(code: 44, down: false, modifiers: [.shift]),
             .key(code: 56, down: false, modifiers: []),
         ])
+        // The layout is asked with the modifiers that will be held.
+        await assertThrows(.unsupportedKey("1"), rig, .key(KeyStroke(key: "1")))
+        try await rig.performer.perform(.key(KeyStroke(key: "1", modifiers: [.command])))
+        XCTAssertTrue(rig.poster.events.contains(.key(code: 18, down: true, modifiers: [.command, .shift])))
+    }
+
+    func testWaitTakesTheWholeTimeInShortSlices() async throws {
+        let naps = OSAllocatedUnfairLock(initialState: [Double]())
+        let rig = Rig(sleep: { time in naps.withLock { $0.append(time) } })
+        try await rig.performer.perform(.wait(seconds: 0.25))
+        let taken = naps.withLock { $0 }
+        XCTAssertEqual(taken.reduce(0, +), 0.25, accuracy: 0.001)
+        XCTAssertLessThanOrEqual(taken.max() ?? 1, 0.1)
     }
 
     func testKeysOutsideTheContractAreRefused() async {
@@ -231,6 +337,13 @@ final class InputTests: XCTestCase {
     func testKeyCodes() {
         XCTAssertEqual(Set(FixedKeyCodes.named.keys), Set(KeyStroke.namedKeys))
         XCTAssertEqual(Set(FixedKeyCodes.modifiers.map { $0.modifier }), Set(KeyModifier.allCases))
+        let modifiers: [KeyModifier: Int] = [
+            .command: kVK_Command, .shift: kVK_Shift, .option: kVK_Option, .control: kVK_Control,
+        ]
+        for entry in FixedKeyCodes.modifiers {
+            XCTAssertEqual(Int(entry.code), modifiers[entry.modifier])
+        }
+        XCTAssertEqual(KeySearch.Layer.allCases.map { SystemKeyLayout.modifierState($0) }, [0, 2, 1, 3])
         let expected: [String: Int] = [
             "return": kVK_Return, "tab": kVK_Tab, "space": kVK_Space, "delete": kVK_Delete, "escape": kVK_Escape,
             "forwarddelete": kVK_ForwardDelete, "left": kVK_LeftArrow, "right": kVK_RightArrow,
@@ -282,6 +395,18 @@ final class InputTests: XCTestCase {
         let made = try XCTUnwrap(CGEventPoster.makeCGEvent(event))
         XCTAssertEqual(made.getIntegerValueField(.eventSourceUserData), SwoopEventTag.value)
         return made
+    }
+
+    func testPostingDoesNotHoldBackTheUsersInput() throws {
+        let source = try XCTUnwrap(CGEventPoster.makeSource())
+        XCTAssertEqual(source.localEventsSuppressionInterval, 0)
+        let everything: CGEventFilterMask = [
+            .permitLocalMouseEvents, .permitLocalKeyboardEvents, .permitSystemDefinedEvents,
+        ]
+        for state in [CGEventSuppressionState.eventSuppressionStateSuppressionInterval,
+                      .eventSuppressionStateRemoteMouseDrag] {
+            XCTAssertEqual(source.getLocalEventsFilterDuringSuppressionState(state), everything)
+        }
     }
 
     func testMouseEvents() throws {
