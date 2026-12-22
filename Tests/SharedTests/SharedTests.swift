@@ -27,7 +27,7 @@ final class SharedTests: XCTestCase {
     }
 
     private func sampleSnapshot(_ elements: [UIElement]) -> ScreenSnapshot {
-        ScreenSnapshot(elements: elements, isAccessibilityAvailable: true, isSecureInputActive: false)
+        ScreenSnapshot(elements: elements, isAccessibilityAvailable: true, isSecureInputActive: false, isComplete: true)
     }
 
     func testElementByIdFindsMatch() {
@@ -54,6 +54,29 @@ final class SharedTests: XCTestCase {
         let point = ScreenPoint(x: 5, y: 5)
         XCTAssertEqual(sampleSnapshot([plain, secure]).element(at: point), secure)
         XCTAssertEqual(sampleSnapshot([secure, plain]).element(at: point), secure)
+    }
+
+    func testSecureElementIsFoundUnderASmallerOne() {
+        let secure = sampleElement(id: 1, frame: ScreenRect(x: 0, y: 0, width: 80, height: 20), isSecure: true)
+        let label = sampleElement(id: 2, frame: ScreenRect(x: 0, y: 0, width: 10, height: 10))
+        let snapshot = sampleSnapshot([label, secure])
+        let point = ScreenPoint(x: 5, y: 5)
+        XCTAssertEqual(snapshot.element(at: point), label)
+        XCTAssertTrue(snapshot.hasSecureElement(at: point))
+        XCTAssertFalse(snapshot.hasSecureElement(at: ScreenPoint(x: 90, y: 5)))
+        XCTAssertFalse(sampleSnapshot([label]).hasSecureElement(at: point))
+    }
+
+    func testFocusedSecureElementIsFoundWhenTheListMissesIt() {
+        var snapshot = sampleSnapshot([])
+        snapshot.focused = sampleElement(id: 1, frame: ScreenRect(x: 0, y: 0, width: 80, height: 20), isSecure: true)
+        XCTAssertTrue(snapshot.hasSecureElement(at: ScreenPoint(x: 5, y: 5)))
+    }
+
+    func testSnapshotSaysWhenItIsNotComplete() {
+        let snapshot = ScreenSnapshot(isAccessibilityAvailable: true, isSecureInputActive: false, isComplete: false)
+        XCTAssertFalse(snapshot.isComplete)
+        XCTAssertNotEqual(snapshot, sampleSnapshot([]))
     }
 
     func testElementAtPointKeepsFirstOfEqualPlainElements() {
@@ -177,6 +200,13 @@ final class SharedTests: XCTestCase {
         XCTAssertEqual(ModelTier.fable.effort, "high")
     }
 
+    func testAutomaticEscalationStopsAtOpus() {
+        XCTAssertEqual(ModelTier.haiku.nextAutomaticTier, .sonnet)
+        XCTAssertEqual(ModelTier.sonnet.nextAutomaticTier, .opus)
+        XCTAssertNil(ModelTier.opus.nextAutomaticTier)
+        XCTAssertNil(ModelTier.fable.nextAutomaticTier)
+    }
+
     func testModelTierDisplayNames() {
         XCTAssertEqual(ModelTier.allCases.map { $0.displayName }, ["Haiku", "Sonnet", "Opus", "Fable"])
     }
@@ -213,6 +243,7 @@ final class SharedTests: XCTestCase {
         let prompt = CommandProtocol.systemPrompt
         XCTAssertTrue(prompt.contains("Modifiers: cmd, shift, option, ctrl."))
         XCTAssertTrue(prompt.contains(KeyStroke.namedKeys.joined(separator: ", ")))
+        XCTAssertTrue(prompt.contains("\"cmd++\" is cmd and the plus key"))
         XCTAssertTrue(prompt.contains("from 1 to 20 steps"))
         XCTAssertTrue(prompt.contains("from 0 to 10 seconds"))
         XCTAssertTrue(prompt.contains("at most 5000 characters"))
@@ -226,6 +257,54 @@ final class SharedTests: XCTestCase {
         }
         XCTAssertTrue(Action.key(KeyStroke(key: "return")).pressesReturn)
         XCTAssertTrue(Action.key(KeyStroke(key: "return", modifiers: [.command])).pressesReturn)
+    }
+
+    func testEverySpellingOfReturnPressesReturn() {
+        for key in ["Return", "RETURN", "enter", "Enter", "\n", "\r", "\r\n", "\u{3}"] {
+            XCTAssertTrue(Action.key(KeyStroke(key: key)).pressesReturn, key.debugDescription)
+        }
+    }
+
+    func testCanonicalKey() {
+        let expected = ["S": "s", "s": "s", "+": "+", "Esc": "escape", " ": "space", "\t": "tab", "PageUp": "pageup", "\u{FF33}": "s"]
+        for (key, name) in expected {
+            XCTAssertEqual(KeyStroke(key: key).canonicalKey, name, key.debugDescription)
+        }
+        for name in KeyStroke.namedKeys {
+            XCTAssertEqual(KeyStroke(key: name).canonicalKey, name)
+        }
+        for key in ["", "nope", "ab", "\u{2028}", "\u{85}", "\u{0}", "\u{E9}", "return "] {
+            XCTAssertNil(KeyStroke(key: key).canonicalKey, key.debugDescription)
+        }
+    }
+
+    func testActionsWithinLimits() {
+        let label = String(repeating: "x", count: 300)
+        let good: [Action] = [
+            .click(target: .element(id: 0), button: .left, count: 1),
+            .click(target: .imagePoint(x: 0, y: 5.5, label: label), button: .right, count: 2),
+            .type(text: String(repeating: "x", count: 5_000)), .key(KeyStroke(key: "Enter")),
+            .scroll(direction: .up, amount: 1, target: nil), .scroll(direction: .up, amount: 20, target: .element(id: 3)),
+            .openApp(name: "Safari"), .quitApp(name: "Safari"), .wait(seconds: 0), .wait(seconds: 10),
+        ]
+        for action in good { XCTAssertTrue(action.isWithinLimits, "\(action)") }
+    }
+
+    func testActionsOutsideLimits() {
+        let bad: [Action] = [
+            .click(target: .element(id: 1), button: .left, count: 0), .click(target: .element(id: 1), button: .left, count: 3),
+            .click(target: .element(id: -1), button: .left, count: 1),
+            .click(target: .imagePoint(x: 1, y: 1, label: " \u{200B}"), button: .left, count: 1),
+            .click(target: .imagePoint(x: -1, y: 1, label: "Play"), button: .left, count: 1),
+            .click(target: .imagePoint(x: 1, y: .nan, label: "Play"), button: .left, count: 1),
+            .click(target: .imagePoint(x: .infinity, y: 1, label: "Play"), button: .left, count: 1),
+            .type(text: ""), .type(text: String(repeating: "x", count: 5_001)),
+            .type(text: "e" + String(repeating: "\u{301}", count: 5_000)), .key(KeyStroke(key: "nope")),
+            .scroll(direction: .up, amount: 0, target: nil), .scroll(direction: .up, amount: 21, target: nil),
+            .scroll(direction: .up, amount: 1, target: .element(id: -1)), .openApp(name: " "), .quitApp(name: ""),
+            .wait(seconds: -1), .wait(seconds: 10.5), .wait(seconds: .nan), .wait(seconds: .infinity),
+        ]
+        for action in bad { XCTAssertFalse(action.isWithinLimits, "\(action)".prefix(80).description) }
     }
 
     func testOtherActionsDoNotPressReturn() {
@@ -247,10 +326,21 @@ final class SharedTests: XCTestCase {
         let root = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
         let text = try String(contentsOf: root.appendingPathComponent(".github/safety-rules.txt"), encoding: .utf8)
-        let names = text.split(whereSeparator: { $0.isNewline })
+        let lines = text.split(whereSeparator: { $0.isNewline })
             .filter { !$0.hasPrefix("#") }
-            .compactMap { $0.split(separator: " ").first.map { String($0) } }
-        XCTAssertEqual(names.sorted(), SafetyRule.allCases.map { $0.rawValue }.sorted())
+            .map { $0.split(separator: " ").joined(separator: " ") }
+        XCTAssertEqual(lines.sorted(), SafetyRule.allCases.map { "\($0.rawValue) \(folder(of: $0))" }.sorted())
+    }
+
+    /// The module that enforces each rule, and so has to hold its tests.
+    private func folder(of rule: SafetyRule) -> String {
+        switch rule {
+        case .passwordField, .terminal, .sending, .deleting, .paying, .submitting, .quitting, .screenText, .stepLimit,
+             .brokenReply:
+            return "Core"
+        case .doubleEscape, .userInput, .practiceMode, .secureInput:
+            return "Acting"
+        }
     }
 
     // MARK: TaskLimits
