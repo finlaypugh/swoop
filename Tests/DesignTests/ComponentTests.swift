@@ -99,18 +99,30 @@ final class ComponentTests: XCTestCase {
             let card = ConfirmationCard(
                 title: title, detail: detail, confirmTitle: confirm, isDestructive: true, onConfirm: {}, onCancel: {}
             )
-            let bitmap = try render(card)
-            let size = CGSize(width: bitmap.pixelsWide, height: bitmap.pixelsHigh)
+            let size = NSHostingView(rootView: card).fittingSize
             XCTAssertEqual(size.width, ConfirmationLayout.contentWidth + 2 * Spacing.large, name)
             XCTAssertLessThan(size.height, 340, name)
 
-            let button = try XCTUnwrap(bounds(in: bitmap, where: isDangerFill), name)
-            let inset = Spacing.large
-            XCTAssertEqual(button.maxX, CGFloat(bitmap.pixelsWide) - inset, accuracy: 2, name)
-            XCTAssertEqual(button.maxY, CGFloat(bitmap.pixelsHigh) - inset, accuracy: 2, name)
+            let window = TestWindow(card, size: size)
+            defer { window.close() }
+            let bitmap = try XCTUnwrap(window.bitmap())
+            let scale = CGFloat(bitmap.pixelsWide) / size.width
+            let button = try XCTUnwrap(bounds(in: bitmap, where: isDangerFill), "\(name): \(commonColours(bitmap)) \(window.state.prefix(3000))")
+            XCTAssertEqual(button.maxX / scale, size.width - Spacing.large, accuracy: 2, name)
+            XCTAssertEqual(button.maxY / scale, size.height - Spacing.large, accuracy: 2, name)
             // Room is left for Cancel.
-            XCTAssertGreaterThan(button.minX, inset + 60, name)
+            XCTAssertGreaterThan(button.minX / scale, Spacing.large + 60, name)
         }
+    }
+
+    private func commonColours(_ bitmap: NSBitmapImageRep) -> String {
+        var counts: [String: Int] = [:]
+        for y in 0..<bitmap.pixelsHigh {
+            for x in 0..<bitmap.pixelsWide {
+                counts[bitmap.colorAt(x: x, y: y).map(String.init(describing:)) ?? "nil", default: 0] += 1
+            }
+        }
+        return counts.sorted { $0.value > $1.value }.prefix(6).map { "\($0.key) x\($0.value)" }.joined(separator: "; ")
     }
 
     private func isDangerFill(_ colour: NSColor) -> Bool {
