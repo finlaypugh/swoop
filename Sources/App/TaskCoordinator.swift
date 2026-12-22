@@ -327,14 +327,25 @@ final class TaskCoordinator: AssistantControlling {
     }
 
     /// Waits for the answer to a question. Nil when the task is over.
+    ///
+    /// Moving to the card's buttons closes the gate, so an answer opens it again. A stop since the card appeared keeps
+    /// it closed.
     private func ask(_ request: ConfirmationRequest, _ run: Run) async -> Bool? {
         guard isAlive(run) else { return nil }
         run.question = request.id
+        let mark = hands.mark
         let isOpen = await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
             run.waiter = continuation
             presenter?.show(status: .awaitingConfirmation(request))
         }
-        return isOpen && isAlive(run) ? run.answer : nil
+        guard isOpen, isAlive(run) else { return nil }
+        do {
+            run.session = try hands.begin(since: mark)
+        } catch {
+            end(run, with: .failed(Self.message(error)))
+            return nil
+        }
+        return run.answer
     }
 
     /// Waits for Resume. False when the task is over.
@@ -473,19 +484,11 @@ final class TaskCoordinator: AssistantControlling {
     private func confirmThenAct(
         _ action: Action, _ request: ConfirmationRequest, _ marker: StepMarker?, _ run: Run
     ) async -> Outcome {
-        // Taken as the card is shown: a stop after this keeps the answer from counting.
-        let mark = hands.mark
         if let marker { presenter?.showMarker(at: marker.point, label: marker.label) }
         guard let approved = await ask(request, run) else { return .over }
         presenter?.hideMarker()
         guard approved else {
             end(run, with: .finished("You said no, so Swoop did not do that."))
-            return .over
-        }
-        do {
-            run.session = try hands.begin(since: mark)
-        } catch {
-            end(run, with: .failed(Self.message(error)))
             return .over
         }
         // Time for the app behind the card to have the keyboard again.
