@@ -84,6 +84,14 @@ final class SafetyPolicyTests: XCTestCase {
         }
     }
 
+    func testTheTalkKeyIsRefused() {
+        let talk = KeyStroke(key: "space", modifiers: [.control, .shift])
+        XCTAssertEqual(CommandReader.read(#"{"cmd":"key","keys":"ctrl+shift+space"}"#), .action(.key(talk), riskHint: nil))
+        for snapshot in [Fixtures.writing, Fixtures.screen(Fixtures.finder), Fixtures.screen(nil)] {
+            assertRefused(.key(talk), snapshot, .terminal)
+        }
+    }
+
     func testClicksThatReachACommandLine() {
         let menu = Fixtures.element(1, "AXMenuItem", "Paste")
         assertRefused(clickOne(), focused(Fixtures.textArea, Fixtures.terminal, [menu]), .terminal)

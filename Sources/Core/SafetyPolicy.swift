@@ -262,8 +262,9 @@ enum KeyPolicy {
         case "tab":
             return held.isEmpty || held == [.command] || held == [.control] ? .allow : unknownShortcut
         case "space":
+            // Spotlight and other launchers, and Swoop's own talk key (control-shift-space).
             guard held.isEmpty else {
-                return .block(rule: .terminal, reason: "This shortcut opens a command window. Use \"open\" to start apps.")
+                return .block(rule: .terminal, reason: "This shortcut opens a command window or starts listening. Use \"open\" to start apps.")
             }
             if let element = focus.element, Roles.pressable.contains(element.role), !focus.isSecure {
                 return SafetyPolicy.press(element, mustHaveLabel: true, snapshot)
