@@ -63,9 +63,15 @@ for line in '/* func testSending() {} */' '#if NEVER\nfunc testSending() {}\n#en
 done
 new_repo; echo 'func makeTestSnapshot() {}; func testHelper(of name: String) {}; #if DEBUG' >> "$repo/Tests/CoreTests/ModuleTests.swift"
 must_pass test.sh "helpers with test in their name"
-echo '@Test func testNew() {}' >> "$repo/Tests/CoreTests/ModuleTests.swift"
-{ all; echo "✔ Test testNew() passed after 0.001 seconds."; finish; } > "$SWIFT_OUTPUT"
-must_pass test.sh "a Swift Testing test"
+for line in '@Test func sending() {}' '@Test("Sending") func testSending() {}' 'import Testing' '@testable import struct Testing.Test'; do
+  new_repo; echo "$line" >> "$repo/Tests/CoreTests/ModuleTests.swift"
+  must_fail test.sh "$line" "" "switched-off"
+done
+# The same test name in another module does not count.
+new_repo; echo 'func testSending() {}' >> "$repo/Tests/CoreTests/ModuleTests.swift"
+{ all; passed BrainTests.ModuleTests testSending; finish; } > "$SWIFT_OUTPUT"
+must_fail test.sh "a pass in another module" "" "CoreTests.testSending is in the sources but did not run"
+{ all; finish; } > "$SWIFT_OUTPUT"
 new_repo
 for line in "Test Case '-[A.B testC]' skipped (0.001 seconds)." "Executed 3 tests, with 1 test skipped and 0 failures" \
   "➜ Test sending() skipped." '➜ Test "Sending asks" skipped: "later"'; do

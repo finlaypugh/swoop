@@ -10,7 +10,9 @@ find Tests -name '*.swift' -type f -exec cat {} + > "$sources" || exit 1
 [ -s "$sources" ] || { echo "::error title=Tests::no test sources found"; exit 1; }
 banned='XCTSkip|XCTExpectFailure|withKnownIssue|\.disabled\(|\.enabled\(|#if +(false|0)([^A-Za-z0-9_]|$)'
 banned="$banned|func +([xX]|_+|[dD]isabled_?|[sS]kip(ped)?_?|[iI]gnored?_?|[oO]ff_?|[nN]o_?)[tT]est"
-banned="$banned|//.*func +test|//.*@Test"
+banned="$banned|//.*func +test"
+# Swift Testing is not used here: the check below can only follow XCTest methods.
+banned="$banned|@Test([^A-Za-z0-9_]|\$)|import +([a-z]+ +)?Testing([^A-Za-z0-9_]|\$)"
 if matches "$banned" "$sources"; then
   grep -rnE -e "$banned" Tests
   echo "::error title=Tests::skipped, switched-off or expected-failure tests are not allowed"; exit 1
@@ -33,12 +35,11 @@ for run in 1 2 3 4 5; do
 import collections, pathlib, re, sys
 log = open(sys.argv[1], encoding="utf-8", errors="replace").read()
 ran = collections.Counter(re.findall(r"^Test Case '-\[(\w+)\.\w+ (\w+)\]' passed", log, re.M))
-ran_any = collections.Counter(re.findall(r"Test (\w+)\(\) passed", log))
 written = collections.Counter()
 for path in pathlib.Path("Tests").rglob("*.swift"):
     for name in re.findall(r"\bfunc\s+(test\w*)\s*\(\s*\)", path.read_text(encoding="utf-8")):
         written[path.parts[1], name] += 1
-missing = [f"{m}.{n}" for (m, n), count in sorted(written.items()) if ran[m, n] + ran_any[n] < count]
+missing = [f"{m}.{n}" for (m, n), count in sorted(written.items()) if ran[m, n] < count]
 print("\n".join(f"error: {name} is in the sources but did not run" for name in missing))
 sys.exit(1 if missing else 0)
 PY

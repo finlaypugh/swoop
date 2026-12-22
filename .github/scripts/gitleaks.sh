@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Runs gitleaks over the whole history with its own default rules. A pull request cannot quieten it: the configuration
-# is written here, "gitleaks:allow" comments are ignored, and a gitleaks settings file in the repository is an error.
+# is written here, its .gitattributes cannot hide text (--text), merges are read too (-m), "gitleaks:allow" comments are ignored, and a gitleaks settings file in the repository is an error.
 # GITLEAKS_BIN names a local gitleaks to use instead of the pinned image.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
@@ -15,7 +15,7 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 printf '[extend]\nuseDefault = true\n' > "$tmp/config.toml"
 chmod 755 "$tmp"
-options=(--redact --no-banner --ignore-gitleaks-allow)
+options=(--redact --no-banner --ignore-gitleaks-allow --log-opts="--text -m --full-history --all")
 if [ -n "${GITLEAKS_BIN:-}" ]; then
   "$GITLEAKS_BIN" git . --config "$tmp/config.toml" "${options[@]}"
 else
