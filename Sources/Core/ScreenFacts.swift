@@ -99,6 +99,7 @@ struct KeyboardFocus {
 
     private static func isSecure(_ focused: UIElement, _ snapshot: ScreenSnapshot) -> Bool {
         if focused.isSecure || focused.role == "AXSecureTextField" { return true }
+        if snapshot.hasSecureElement(at: focused.frame.center) { return true }
         if snapshot.elements.contains(where: { ($0.isSecure || $0.role == "AXSecureTextField") && $0.frame == focused.frame }) {
             return true
         }

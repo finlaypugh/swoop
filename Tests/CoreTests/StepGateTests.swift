@@ -199,6 +199,9 @@ final class StepGateTests: XCTestCase {
         let typed = gate(.type(text: "a\nb"), Fixtures.screen(Fixtures.browser, [field], focus: field)).decision
         guard case let .needsConfirmation(request, _) = typed else { return XCTFail("should ask") }
         XCTAssertTrue(request.detail.contains("line breaks"))
+        let tabbed = gate(.type(text: "a\tb"), Fixtures.screen(Fixtures.browser, [field], focus: field)).decision
+        guard case let .needsConfirmation(tabRequest, _) = tabbed else { return XCTFail("should ask") }
+        XCTAssertTrue(tabRequest.detail.contains("another box"))
     }
 
     func testDescriptions() {

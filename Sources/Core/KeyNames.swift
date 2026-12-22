@@ -1,34 +1,18 @@
 import Foundation
 import SwoopShared
 
-/// Turns the many ways of naming a key into the one spelling used by the safety checks and by the keyboard code,
-/// so both always mean the same key.
+/// Reads key names from commands. How a key is spelled is decided by `KeyStroke.canonicalKey` alone.
 enum KeyNames {
-    static let named = Set(KeyStroke.namedKeys)
     static let navigation: Set<String> = ["left", "right", "up", "down", "home", "end", "pageup", "pagedown"]
 
-    private static let aliases = [
-        "enter": "return", "\n": "return", "\r": "return", "\u{3}": "return", "\t": "tab", "esc": "escape",
-        "\u{1B}": "escape", "backspace": "delete", "\u{8}": "delete", "\u{7F}": "delete", " ": "space",
-    ]
     private static let modifiers: [String: KeyModifier] = [
         "cmd": .command, "command": .command, "shift": .shift, "option": .option, "opt": .option, "alt": .option,
         "ctrl": .control, "control": .control,
     ]
 
-    /// The one spelling of a key name, or nil when it is not a key Swoop knows.
-    static func canonical(_ name: String) -> String? {
-        if let alias = aliases[name] { return alias }
-        let plain = name.precomposedStringWithCompatibilityMapping.lowercased()
-        if named.contains(plain) { return plain }
-        if let alias = aliases[plain] { return alias }
-        let scalars = Array(plain.unicodeScalars)
-        guard scalars.count == 1, scalars[0].value > 0x20, scalars[0].value < 0x7F else { return nil }
-        return plain
-    }
-
+    /// The same key press with the key spelled the one way, or nil when it is not a key Swoop knows.
     static func canonical(_ stroke: KeyStroke) -> KeyStroke? {
-        canonical(stroke.key).map { KeyStroke(key: $0, modifiers: stroke.modifiers) }
+        stroke.canonicalKey.map { KeyStroke(key: $0, modifiers: stroke.modifiers) }
     }
 
     /// Reads "cmd+shift+s". Strict: no spaces, no repeated modifiers, exactly one key, which comes last.
@@ -43,11 +27,11 @@ enum KeyNames {
         } else {
             parts = text.split(separator: "+", omittingEmptySubsequences: false).map(String.init)
         }
-        guard let key = canonical(parts.removeLast()) else { return nil }
+        let key = parts.removeLast()
         var held: Set<KeyModifier> = []
         for part in parts {
             guard let modifier = modifiers[part.lowercased()], held.insert(modifier).inserted else { return nil }
         }
-        return KeyStroke(key: key, modifiers: held)
+        return canonical(KeyStroke(key: key, modifiers: held))
     }
 }

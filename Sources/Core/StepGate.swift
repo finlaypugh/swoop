@@ -160,10 +160,11 @@ public struct StepGate: Sendable {
     }
 
     private func detail(_ reason: String, _ action: Action) -> String {
-        guard case let .type(text) = action, text.unicodeScalars.contains(where: { Scalars.isLineBreak($0) }) else {
-            return reason
-        }
-        return reason + " The text has line breaks, which count as pressing return."
+        guard case let .type(text) = action else { return reason }
+        var notes = [reason]
+        if action.pressesReturn { notes.append("The text has line breaks, which count as pressing return.") }
+        if text.contains("\t") { notes.append("The text has tabs, so part of it may go into another box.") }
+        return notes.joined(separator: " ")
     }
 
     private static func confirmLabel(_ rule: SafetyRule) -> String {

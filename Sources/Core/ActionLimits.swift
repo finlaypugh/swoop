@@ -13,38 +13,25 @@ public enum ActionLimits {
 
     /// The action with key names spelled one way, or nil when any part of it is out of bounds.
     static func checked(_ action: Action) -> Action? {
+        guard action.isWithinLimits, action.target.map({ isValid($0) }) ?? true else { return nil }
         switch action {
-        case let .click(target, _, count):
-            return TaskLimits.clickCounts.contains(count) && isValid(target) ? action : nil
         case let .type(text):
-            return isValidTypedText(text) ? action : nil
+            return isValidProse(text, longest: TaskLimits.maxTypedCharacters) ? action : nil
         case let .key(stroke):
             return KeyNames.canonical(stroke).map { .key($0) }
-        case let .scroll(_, amount, target):
-            return TaskLimits.scrollSteps.contains(amount) && (target.map(isValid) ?? true) ? action : nil
         case let .openApp(name), let .quitApp(name):
             return isValidAppName(name) ? action : nil
-        case let .wait(seconds):
-            return TaskLimits.waitSeconds.contains(seconds) ? action : nil
+        case .click, .scroll, .wait:
+            return action
         }
     }
 
-    static func isValid(_ target: ClickTarget) -> Bool {
+    private static func isValid(_ target: ClickTarget) -> Bool {
         switch target {
-        case let .element(id): return elementIDs.contains(id)
+        case let .element(id):
+            return elementIDs.contains(id)
         case let .imagePoint(x, y, label):
-            return imagePixels.contains(x) && imagePixels.contains(y) && isValidLabel(label)
-        }
-    }
-
-    static func isValidTypedText(_ text: String) -> Bool {
-        text.count <= TaskLimits.maxTypedCharacters && isValidProse(text, longest: TaskLimits.maxTypedCharacters * 4)
-    }
-
-    /// Not blank, counting invisible characters as blank.
-    private static func isValidLabel(_ label: String) -> Bool {
-        isValidProse(label, longest: longestLabel) && label.unicodeScalars.contains {
-            !$0.properties.isWhitespace && $0.properties.generalCategory != .format
+            return imagePixels.contains(x) && imagePixels.contains(y) && isValidProse(label, longest: longestLabel)
         }
     }
 

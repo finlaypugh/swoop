@@ -74,6 +74,11 @@ public enum SafetyPolicy {
         return .block(rule: .submitting, reason: "Swoop does not click or type in its own windows.")
     }
 
+    /// Asks when part of the screen could not be read, because then finding nothing risky proves nothing.
+    static func unread(_ snapshot: ScreenSnapshot, _ rule: SafetyRule) -> SafetyVerdict {
+        snapshot.isComplete ? .allow : .ask(rule: rule, reason: "Swoop could not read all of the screen.")
+    }
+
     // MARK: Clicking
 
     /// Everything a click at the point could press: the chosen element, the smallest one there, and any control there.
@@ -105,11 +110,14 @@ public enum SafetyPolicy {
                 result = result.or(.ask(rule: .terminal, reason: "Opening this may run a program or script."))
             }
         }
+        if snapshot.hasSecureElement(at: point) {
+            result = result.or(.ask(rule: .passwordField, reason: "This would click into a password field."))
+        }
         // Some terminals paste on a right click.
         if button == .right, KeyboardFocus(snapshot).isCommandLine {
             result = result.or(.ask(rule: .terminal, reason: "A right click can paste into a terminal."))
         }
-        return result
+        return result.or(unread(snapshot, .submitting))
     }
 
     /// Judges pressing one element by the words on it.
@@ -174,8 +182,9 @@ public enum SafetyPolicy {
         if RiskWords.looksLikeInstructions(label) {
             result = result.or(.ask(rule: .screenText, reason: "The text on this box reads like an instruction to Swoop."))
         }
+        result = result.or(unread(snapshot, .passwordField))
         guard let text else { return result }
-        if text.unicodeScalars.contains(where: { Scalars.isLineBreak($0) }) { result = result.or(pressReturn(snapshot)) }
+        if Action.type(text: text).pressesReturn { result = result.or(pressReturn(snapshot)) }
         if text.unicodeScalars.contains("\t"), !(AppKinds.isPlainEditor(app) && element.role == "AXTextArea") {
             result = result.or(.ask(rule: .submitting, reason: "The text has a tab in it, which can move to another box."))
         }
@@ -195,7 +204,7 @@ public enum SafetyPolicy {
         }
         let label = PlainText(element.label)
         let isSuspect = !label.isReadable || RiskWords.kind(of: label) != nil || RiskWords.looksLikeInstructions(label)
-        if !isSuspect {
+        if !isSuspect, snapshot.isComplete {
             if element.role == "AXSearchField" { return .allow }
             if element.role == "AXTextArea", AppKinds.isPlainEditor(app) { return .allow }
             if isAddressBar(element, app, snapshot) { return .allow }
@@ -267,12 +276,13 @@ enum KeyPolicy {
                 return .block(rule: .terminal, reason: "This shortcut opens a command window or starts listening. Use \"open\" to start apps.")
             }
             if let element = focus.element, Roles.pressable.contains(element.role), !focus.isSecure {
-                return SafetyPolicy.press(element, mustHaveLabel: true, snapshot)
+                return SafetyPolicy.press(element, mustHaveLabel: true, snapshot).or(SafetyPolicy.unread(snapshot, .submitting))
             }
             return SafetyPolicy.typing(nil, snapshot)
         case "delete", "forwarddelete":
             if focus.isSecure { return SafetyPolicy.typing(nil, snapshot) }
-            return focus.isTextEntry && (held.isEmpty || held == [.option]) ? .allow : .risky(.delete)
+            return focus.isTextEntry && (held.isEmpty || held == [.option])
+                ? SafetyPolicy.unread(snapshot, .deleting) : .risky(.delete)
         case _ where KeyNames.navigation.contains(key):
             // In Finder, command-down opens whatever is selected.
             if key == "down", held.contains(.command), let app = focus.app, AppKinds.isFinder(app) { return unknownShortcut }

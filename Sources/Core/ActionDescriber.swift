@@ -19,29 +19,29 @@ public enum ActionDescriber {
         case let .scroll(direction, _, _):
             return "Scroll \(direction.rawValue)"
         case let .openApp(name):
-            return "Open \(tidy(name, longestLabel))"
+            return "Open \(ScreenText.clean(name, limit: longestLabel))"
         case let .quitApp(name):
-            return "Quit \(tidy(name, longestLabel))"
+            return "Quit \(ScreenText.clean(name, limit: longestLabel))"
         case let .wait(seconds):
             return seconds == 1 ? "Wait 1 second" : "Wait \(String(format: "%g", seconds)) seconds"
         }
     }
 
     private static func describeTyping(_ text: String, _ snapshot: ScreenSnapshot) -> String {
-        let length = text.count
+        let length = text.unicodeScalars.count
         if KeyboardFocus(snapshot).isSecure { return "Type \(length) hidden characters" }
-        let shown = "Type \u{201C}\(tidy(text, longestTyped))\u{201D}"
+        let shown = "Type \u{201C}\(ScreenText.clean(text, limit: longestTyped))\u{201D}"
         return length > longestTyped ? "\(shown) (\(length) characters)" : shown
     }
 
     private static func name(of target: ClickTarget, _ snapshot: ScreenSnapshot) -> String {
         switch target {
         case .element:
-            let label = tidy(target.element(in: snapshot)?.label ?? "", longestLabel)
+            let label = ScreenText.clean(target.element(in: snapshot)?.label ?? "", limit: longestLabel)
             return label.isEmpty ? "an item with no label" : "\u{201C}\(label)\u{201D}"
         case let .imagePoint(_, _, label):
             // Only the model says so, and the wording makes that clear.
-            return "the spot the model calls \u{201C}\(tidy(label, longestLabel))\u{201D}"
+            return "the spot the model calls \u{201C}\(ScreenText.clean(label, limit: longestLabel))\u{201D}"
         }
     }
 
@@ -50,20 +50,6 @@ public enum ActionDescriber {
         let held = symbols.filter { stroke.modifiers.contains($0.0) }.map { $0.1 }.joined()
         let names = ["forwarddelete": "Forward Delete", "pageup": "Page Up", "pagedown": "Page Down"]
         let key = names[stroke.key] ?? (stroke.key.count == 1 ? stroke.key.uppercased() : stroke.key.capitalized)
-        return held + tidy(key, longestLabel)
-    }
-
-    /// One line, no invisible characters, cut to length.
-    private static func tidy(_ text: String, _ longest: Int) -> String {
-        var line = String.UnicodeScalarView()
-        for scalar in text.unicodeScalars.prefix(longest * 20) {
-            if Scalars.isLineBreak(scalar) || scalar == "\t" {
-                line.append(" ")
-            } else if !Scalars.isControl(scalar), scalar.properties.generalCategory != .format {
-                line.append(scalar)
-            }
-        }
-        let clean = String(line).split(separator: " ").joined(separator: " ")
-        return clean.count > longest ? String(clean.prefix(longest)) + "\u{2026}" : clean
+        return held + ScreenText.clean(key, limit: longestLabel)
     }
 }

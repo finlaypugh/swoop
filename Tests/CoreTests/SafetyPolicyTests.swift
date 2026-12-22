@@ -37,6 +37,33 @@ final class SafetyPolicyTests: XCTestCase {
         assertRefused(clickOne(), focused(secret, Fixtures.browser, [Fixtures.element(1, "AXMenuItem", "Paste and Match Style")]), .passwordField)
     }
 
+    func testAnIncompleteScreenNeverCountsAsSafe() {
+        func partly(_ snapshot: ScreenSnapshot) -> ScreenSnapshot {
+            var copy = snapshot
+            copy.isComplete = false
+            return copy
+        }
+        assertAsks(clickOne(), partly(screen(label: "Play")), .submitting)
+        assertAsks(clickOne(), partly(screen(label: "Pay")), .paying)
+        for action in [Action.type(text: "hello"), key("a"), key("space"), key("cmd+v")] {
+            assertAsks(action, partly(Fixtures.writing), .passwordField, "\(action)")
+        }
+        assertAsks(key("delete"), partly(Fixtures.writing), .deleting)
+        assertAsks(key("return"), partly(Fixtures.writing), .submitting)
+        assertAsks(key("space"), partly(focused(Fixtures.element(2, "AXButton", "Play"))), .submitting)
+        assertRefused(.type(text: "x"), partly(Fixtures.screen(Fixtures.terminal)), .terminal)
+        // Harmless whatever is on the screen.
+        assertRuns(key("pagedown"), partly(Fixtures.writing))
+        assertRuns(.scroll(direction: .down, amount: 3, target: nil), partly(Fixtures.writing))
+    }
+
+    func testSecureElementsAreFoundBehindOthers() {
+        let outer = Fixtures.element(9, "AXGroup", "", x: 90, y: 90, width: 200, height: 60, secure: true)
+        assertRefused(.type(text: "x"), focused(Fixtures.element(2, "AXTextField", "Name"), Fixtures.browser, [outer]), .passwordField)
+        let hint = Fixtures.element(1, "AXStaticText", "Your code word")
+        assertAsks(clickOne(), Fixtures.screen(Fixtures.browser, [hint, outer]), .passwordField)
+    }
+
     func testTypingAsksWhenTheFocusIsUnknown() {
         assertAsks(.type(text: "hello"), Fixtures.screen(Fixtures.editor), .passwordField)
         assertAsks(key("cmd+v"), Fixtures.screen(Fixtures.editor), .passwordField)

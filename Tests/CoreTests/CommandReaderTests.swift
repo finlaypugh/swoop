@@ -117,10 +117,10 @@ final class CommandReaderTests: XCTestCase {
         XCTAssertEqual(KeyNames.parse("cmd++"), KeyStroke(key: "+", modifiers: [.command]))
         XCTAssertEqual(KeyNames.parse("+"), KeyStroke(key: "+"))
         XCTAssertEqual(KeyNames.parse("Ctrl+Alt+Shift+Backspace"), KeyStroke(key: "delete", modifiers: [.control, .option, .shift]))
-        XCTAssertEqual(KeyNames.canonical("\r"), "return")
-        XCTAssertEqual(KeyNames.canonical("ESC"), "escape")
-        XCTAssertEqual(KeyNames.canonical("\u{FF31}"), "q")
-        XCTAssertNil(KeyNames.canonical("\u{200B}"))
-        XCTAssertNil(KeyNames.canonical("return "))
+        XCTAssertEqual(KeyStroke(key: "\r").canonicalKey, "return")
+        XCTAssertEqual(KeyStroke(key: "ESC").canonicalKey, "escape")
+        XCTAssertEqual(KeyStroke(key: "\u{FF31}").canonicalKey, "q")
+        XCTAssertNil(KeyStroke(key: "\u{200B}").canonicalKey)
+        XCTAssertNil(KeyStroke(key: "return ").canonicalKey)
     }
 }
