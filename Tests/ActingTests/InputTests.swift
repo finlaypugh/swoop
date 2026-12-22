@@ -208,10 +208,24 @@ final class InputTests: XCTestCase {
 
     func testKeysOutsideTheContractAreRefused() async {
         let rig = Rig()
-        for key in ["\r", "\n", "Return", "S", "", "\u{F700}"] {
+        for key in ["", "return ", "\u{0B}", "\u{2028}", "\u{F700}", "é", "ss"] {
             await assertThrows(.unsupportedKey(key), rig, .key(KeyStroke(key: key)))
         }
         XCTAssertEqual(rig.poster.events, [])
+    }
+
+    func testEverySpellingPressesTheKeyTheSafetyCheckSaw() async throws {
+        let spellings: [(String, UInt16)] = [
+            ("Return", 36), ("enter", 36), ("\n", 36), ("\r", 36), ("\t", 48), ("Esc", 53), (" ", 49), ("S", 1),
+        ]
+        for (key, code) in spellings {
+            let rig = Rig()
+            try await rig.performer.perform(.key(KeyStroke(key: key)))
+            XCTAssertEqual(rig.poster.events, [
+                .key(code: code, down: true, modifiers: []), .key(code: code, down: false, modifiers: []),
+            ])
+        }
+        XCTAssertEqual(InputPerformer.summary(of: .key(KeyStroke(key: "\n"))), "Would press return")
     }
 
     func testKeyCodes() {

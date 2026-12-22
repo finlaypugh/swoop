@@ -92,7 +92,10 @@ final class PerformerTests: XCTestCase {
             (.wait(seconds: 10.1), "the wait is out of range"),
             (.wait(seconds: .nan), "the wait is out of range"),
             (.wait(seconds: .infinity), "the wait is out of range"),
+            (.type(text: ""), "there is no text to type"),
             (.type(text: String(repeating: "a", count: longest + 1)), "the text is too long"),
+            // Counted in Unicode scalars, so this is one too many.
+            (.type(text: String(repeating: "e\u{301}", count: longest / 2) + "a"), "the text is too long"),
         ]
         let rig = Rig()
         for (action, why) in refused {

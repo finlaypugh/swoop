@@ -229,7 +229,8 @@ public final class InputPerformer: Sendable {
     }
 
     private static func validate(_ text: String) throws {
-        if text.count > TaskLimits.maxTypedCharacters { throw ActingError.invalidAction("the text is too long") }
+        if text.isEmpty { throw ActingError.invalidAction("there is no text to type") }
+        if text.unicodeScalars.count > TaskLimits.maxTypedCharacters { throw ActingError.invalidAction("the text is too long") }
         var movedFocus = false
         for character in text {
             // Return and Tab can move to a field nobody has checked, such as a password field.
@@ -299,13 +300,12 @@ public final class InputPerformer: Sendable {
     }
 
     private func resolve(_ stroke: KeyStroke) async throws -> (code: UInt16, modifiers: Set<KeyModifier>) {
-        if let code = FixedKeyCodes.named[stroke.key] { return (code, stroke.modifiers) }
-        // Only what the contract allows: one lowercase character. A control character would be Return under another
-        // name, and the safety check would not know it.
-        guard stroke.key.count == 1, stroke.key == stroke.key.lowercased(),
-              !stroke.key.unicodeScalars.contains(where: Self.isForbidden),
-              let match = try await layout.find(stroke.key, modifiers: stroke.modifiers)
-        else { throw ActingError.unsupportedKey(stroke.key) }
+        // The spelling the safety check used too, so that both mean the same key.
+        guard let key = stroke.canonicalKey else { throw ActingError.unsupportedKey(stroke.key) }
+        if let code = FixedKeyCodes.named[key] { return (code, stroke.modifiers) }
+        guard let match = try await layout.find(key, modifiers: stroke.modifiers) else {
+            throw ActingError.unsupportedKey(key)
+        }
         return (match.code, match.needsShift ? stroke.modifiers.union([.shift]) : stroke.modifiers)
     }
 
@@ -374,7 +374,7 @@ public final class InputPerformer: Sendable {
             return "Would type \"\(text)\""
         case .key(let stroke):
             let held = FixedKeyCodes.modifiers.filter { stroke.modifiers.contains($0.modifier) }
-            return "Would press " + (held.map { $0.modifier.rawValue } + [stroke.key]).joined(separator: "+")
+            return "Would press " + (held.map { $0.modifier.rawValue } + [stroke.canonicalKey ?? stroke.key]).joined(separator: "+")
         case .scroll(let direction, let amount, let point):
             let place = point.map { " at (\($0.x), \($0.y))" } ?? ""
             return "Would scroll \(direction.rawValue) \(amount)" + place
