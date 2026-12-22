@@ -13,58 +13,98 @@ protocol ViewModelHost: AnyObject {
     /// Throw away anything being recorded.
     func cancelVoice()
     func spokenRepliesChanged(_ on: Bool)
+    /// Make sure the user learns about a new notice.
+    func noticeShown(_ text: String)
 }
 
 /// State of the command bar and menu, and the handling of every user action.
 ///
-/// Approval rule: only `answer(_:approved:)` can approve a confirmation, and only the confirmation
-/// card calls it, from a click or keyboard activation. Spoken text goes through `submitSpoken(_:)`,
-/// which drops everything while a confirmation is pending, so a spoken "yes" never approves.
+/// Approval rule: only `answer(_:approved:)` can approve a confirmation, and only the confirmation card's
+/// main button calls it with `approved: true`. Escape, Stop and shutting down call it too, always to refuse.
+/// Spoken text goes through `submitSpoken(_:)`, which drops everything while a confirmation is pending, so a
+/// spoken "yes" never approves.
 @MainActor
 @Observable
 public final class AssistantViewModel {
+    static let notReadyNotice = "Swoop is not ready yet, so nothing was done. Try again in a moment."
+    static let runningNotice = "A task is running. Stop it before giving a new command."
+    static let pausedNotice = "A task is paused. Resume or stop it before giving a new command."
+
     public private(set) var status: AssistantStatus = .idle
     public private(set) var currentTier: ModelTier?
     public private(set) var availableTiers: [ModelTier] = []
     public private(set) var modelChoice: ModelChoice = .auto
+    /// Whether practice mode is in effect right now.
     public private(set) var isPracticeMode = false
+    /// The user turned practice mode off during a task. It stays in effect until the next task starts.
+    public private(set) var isPracticeModeEnding = false
     public private(set) var speaksReplies = false
     /// The confirmation waiting for an answer, if any.
     public private(set) var pendingConfirmation: ConfirmationRequest?
-    /// A problem to tell the user about, such as voice being unavailable.
-    public private(set) var notice: String?
+    /// The microphone is on.
     public private(set) var isListening = false
+    /// The microphone is off and the last words are being worked out.
+    private(set) var isFinishing = false
     /// Words recognised so far while listening.
     private(set) var heard = ""
     /// What is typed in the command bar.
     var draft = ""
     /// Changes each time the text field should take focus.
     private(set) var focusRequest = 0
+    /// Goes away at the next status change.
+    private var passingNotice: String?
+    /// The talk key does not work. Stays until it does.
+    private(set) var holdKeyNotice: String?
+    /// Practice mode was turned on during a step, which may still finish.
+    private var isStepFinishing = false
 
     @ObservationIgnored weak var delegate: AssistantControlling?
     @ObservationIgnored weak var host: ViewModelHost?
-    @ObservationIgnored private var answeredID: ConfirmationRequest.ID?
+    @ObservationIgnored private var answered: ConfirmationRequest?
+    /// A command was sent and the App has not shown a status since.
+    @ObservationIgnored private var isTaskRequested = false
+    /// Speech that was put in `draft` for checking, to tell it from typed text.
+    @ObservationIgnored private var unsentSpeech: String?
 
-    var statusLine: StatusLine { StatusLine.make(status: status, isListening: isListening, heard: heard) }
-    var modelOptions: [ModelOption] { ModelPicker.options(available: availableTiers) }
+    /// A problem to tell the user about, such as voice being unavailable.
+    public var notice: String? { passingNotice ?? holdKeyNotice }
+    var notices: [String] { [passingNotice, holdKeyNotice].compactMap { $0 } }
+
+    var statusLine: StatusLine {
+        StatusLine.make(status: status, isListening: isListening, heard: heard, isFinishing: isFinishing)
+    }
+    var modelOptions: [ModelOption] { ModelPicker.options(available: availableTiers, choice: modelChoice) }
     var canSubmit: Bool { status.acceptsCommands }
     var canStop: Bool { status.isTaskRunning }
     var canResume: Bool {
         if case .paused = status { return true }
         return false
     }
+    /// Whether the command bar may have the keyboard. Never while Swoop may be typing into another app, nor
+    /// between a question and what the App does with the answer.
+    var allowsKeyboard: Bool { !status.isBusy && status.confirmation == nil }
+
+    var isPracticeSwitchOn: Bool { isPracticeMode && !isPracticeModeEnding }
+    var practiceNote: String? {
+        guard isPracticeMode else { return nil }
+        if isPracticeModeEnding { return "Practice mode stays on until your next task starts." }
+        if isStepFinishing { return "Practice mode is on. A step that had already started may still finish." }
+        return "Practice mode is on. Nothing will be sent to your Mac."
+    }
+    private var isTaskUnderWay: Bool { isTaskRequested || status.isTaskRunning }
 
     // MARK: From the App
 
     func apply(status: AssistantStatus) {
-        if status != self.status { notice = nil }
-        self.status = status
-        let request = status.confirmation
-        let next = request?.id == answeredID ? nil : request
-        if next != nil {
-            host?.cancelVoice()
+        if status != self.status {
+            passingNotice = nil
+            isStepFinishing = false
         }
-        setConfirmation(next)
+        isTaskRequested = false
+        self.status = status
+        if status.isTaskRunning { host?.cancelVoice() }
+        let request = status.confirmation
+        setConfirmation(request == answered ? nil : request)
         if status.isBusy { host?.releaseKeyboard() }
     }
 
@@ -76,6 +116,7 @@ public final class AssistantViewModel {
         availableTiers = tiers
         if case .fixed(let tier) = modelChoice, !tiers.isEmpty, !tiers.contains(tier) {
             setModelChoice(.auto)
+            notify("\(tier.displayName) is not available right now, so the model is set to Auto.")
         }
     }
 
@@ -83,29 +124,76 @@ public final class AssistantViewModel {
     func restore(modelChoice: ModelChoice, practiceMode: Bool, speaksReplies: Bool) {
         self.modelChoice = modelChoice
         isPracticeMode = practiceMode
+        isPracticeModeEnding = false
         self.speaksReplies = speaksReplies
+    }
+
+    /// Refuses the question on screen, if there is one.
+    func refuseConfirmation() {
+        if let request = pendingConfirmation { answer(request.id, approved: false) }
+    }
+
+    // MARK: Notices
+
+    /// Shows a notice, opens the command bar and reads the notice out.
+    func notify(_ text: String) {
+        passingNotice = text
+        host?.noticeShown(text)
+    }
+
+    func setHoldKeyNotice(_ text: String?) {
+        guard text != holdKeyNotice else { return }
+        holdKeyNotice = text
+        if let text { host?.noticeShown(text) }
+    }
+
+    /// Tells the user why a new command is not taken right now.
+    func explainRefusal() {
+        notify(canResume ? Self.pausedNotice : Self.runningNotice)
     }
 
     // MARK: Voice
 
-    func apply(listening: Bool, heard: String) {
-        isListening = listening
-        self.heard = heard
-        if listening { notice = nil }
-    }
-
-    func showNotice(_ text: String) {
-        notice = text
-    }
-
-    /// Sends what the user said. It can never answer a confirmation.
-    func submitSpoken(_ text: String) {
-        guard pendingConfirmation == nil else { return }
-        guard canSubmit else {
-            notice = "A task is running. Stop it before giving a new command."
-            return
+    func apply(voice: VoiceActivity) {
+        switch voice {
+        case .off:
+            (isListening, isFinishing, heard) = (false, false, "")
+        case .listening(let words):
+            (isListening, isFinishing, heard) = (true, false, words)
+            passingNotice = nil
+        case .finishing:
+            (isListening, isFinishing) = (false, true)
         }
-        send(text)
+    }
+
+    /// Sends what the user said. It can never answer a confirmation. True if it was sent.
+    @discardableResult
+    func submitSpoken(_ text: String) -> Bool {
+        guard pendingConfirmation == nil else { return false }
+        guard canSubmit else {
+            keepForChecking(text)
+            explainRefusal()
+            return false
+        }
+        guard send(text) else {
+            keepForChecking(text)
+            return false
+        }
+        // The user said it again in full, so the unfinished version is of no use.
+        if draft == unsentSpeech { draft = "" }
+        unsentSpeech = nil
+        return true
+    }
+
+    /// Puts speech that was not sent in the text field, after anything typed there.
+    func keepForChecking(_ text: String) {
+        if draft.isEmpty || draft == unsentSpeech {
+            draft = text
+            unsentSpeech = text
+        } else {
+            draft += " " + text
+            unsentSpeech = nil
+        }
     }
 
     // MARK: From the user
@@ -113,24 +201,32 @@ public final class AssistantViewModel {
     func submit() {
         guard canSubmit, send(draft) else { return }
         draft = ""
+        unsentSpeech = nil
     }
 
-    @discardableResult
     private func send(_ text: String) -> Bool {
         let command = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !command.isEmpty else { return false }
-        notice = nil
+        guard let delegate = readyDelegate() else { return false }
+        passingNotice = nil
         currentTier = nil
+        host?.cancelVoice()
         host?.releaseKeyboard()
-        delegate?.submit(command)
+        if isPracticeModeEnding {
+            isPracticeModeEnding = false
+            isPracticeMode = false
+            delegate.setPracticeMode(false)
+        }
+        isTaskRequested = true
+        delegate.submit(command)
         return true
     }
 
-    /// Escape: stops a running task, otherwise closes the command bar.
+    /// Escape: refuses a question, stops a running task, or otherwise closes the command bar.
     func escape() {
         host?.cancelVoice()
-        if let request = pendingConfirmation {
-            answer(request.id, approved: false)
+        if pendingConfirmation != nil {
+            refuseConfirmation()
         } else if canStop {
             stop()
         } else {
@@ -138,25 +234,36 @@ public final class AssistantViewModel {
         }
     }
 
+    /// Closes the command bar. A running task goes on.
+    func close() {
+        // The microphone must not be on with nothing on screen to show it.
+        host?.cancelVoice()
+        host?.dismissCommandBar()
+    }
+
     /// Answers the confirmation on screen. Stale and repeated answers are ignored.
     func answer(_ id: ConfirmationRequest.ID, approved: Bool) {
-        guard pendingConfirmation?.id == id else { return }
-        answeredID = id
-        // The card goes first, so the keyboard is back with the target app before anything runs.
+        guard let request = pendingConfirmation, request.id == id else { return }
+        // The card goes first and the command bar gives up the keyboard, so the target app has it back
+        // before anything runs.
         setConfirmation(nil)
-        delegate?.confirm(id, approved: approved)
+        host?.releaseKeyboard()
+        guard let delegate = readyDelegate() else { return }
+        answered = request
+        delegate.confirm(id, approved: approved)
     }
 
     func stop() {
         host?.cancelVoice()
-        if let request = pendingConfirmation { answer(request.id, approved: false) }
-        delegate?.stop()
+        refuseConfirmation()
+        readyDelegate()?.stop()
     }
 
     func resume() {
-        guard canResume else { return }
+        guard canResume, let delegate = readyDelegate() else { return }
+        host?.cancelVoice()
         host?.releaseKeyboard()
-        delegate?.resume()
+        delegate.resume()
     }
 
     func setModelChoice(_ choice: ModelChoice) {
@@ -167,19 +274,35 @@ public final class AssistantViewModel {
         delegate?.setModelChoice(choice)
     }
 
+    /// Turning practice mode on takes effect at once. Turning it off during a task waits for the next task, so
+    /// a run the user is only watching never becomes real.
     func setPracticeMode(_ on: Bool) {
-        guard on != isPracticeMode else { return }
-        isPracticeMode = on
-        delegate?.setPracticeMode(on)
+        guard on != isPracticeSwitchOn else { return }
+        if on, isPracticeModeEnding {
+            isPracticeModeEnding = false
+        } else if !on, isTaskUnderWay {
+            isPracticeModeEnding = true
+        } else if let delegate = readyDelegate() {
+            isStepFinishing = on && isTaskUnderWay
+            isPracticeMode = on
+            delegate.setPracticeMode(on)
+        }
     }
 
     func setSpeaksReplies(_ on: Bool) {
+        guard on != speaksReplies else { return }
         speaksReplies = on
         host?.spokenRepliesChanged(on)
     }
 
     func requestFocus() {
         focusRequest += 1
+    }
+
+    /// The delegate, or nil after telling the user that there is none.
+    private func readyDelegate() -> AssistantControlling? {
+        if delegate == nil { notify(Self.notReadyNotice) }
+        return delegate
     }
 
     private func setConfirmation(_ request: ConfirmationRequest?) {

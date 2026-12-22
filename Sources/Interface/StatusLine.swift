@@ -7,10 +7,24 @@ struct StatusLine: Equatable {
     var tone: StatusTone
     var symbol: String?
 
-    static func make(status: AssistantStatus, isListening: Bool, heard: String) -> StatusLine {
+    /// What the command bar shows: the voice session while there is one, otherwise the status.
+    static func make(
+        status: AssistantStatus,
+        isListening: Bool,
+        heard: String,
+        isFinishing: Bool = false
+    ) -> StatusLine {
         if isListening {
             return StatusLine(text: heard.isEmpty ? "Listening" : heard, tone: .neutral, symbol: "mic.fill")
         }
+        if isFinishing {
+            return StatusLine(text: "Finishing what you said", tone: .neutral, symbol: "ellipsis.circle")
+        }
+        return make(status: status)
+    }
+
+    /// The status alone, whatever the voice session is doing.
+    static func make(status: AssistantStatus) -> StatusLine {
         switch status {
         case .idle:
             return StatusLine(text: "Ready", tone: .neutral, symbol: "circle")
@@ -33,7 +47,8 @@ struct StatusLine: Equatable {
 }
 
 extension AssistantStatus {
-    /// A task is under way, so Escape and Stop end it.
+    /// A task is under way, so Stop ends it. Escape does too, except that with a confirmation up it only
+    /// refuses the question.
     var isTaskRunning: Bool {
         switch self {
         case .thinking, .acting, .awaitingConfirmation, .paused: return true
@@ -49,11 +64,11 @@ extension AssistantStatus {
         }
     }
 
-    /// A new command can be sent.
+    /// A new command can be sent. Not while paused: the user first resumes or stops that task.
     var acceptsCommands: Bool {
         switch self {
-        case .idle, .listening, .paused, .finished, .failed: return true
-        case .thinking, .acting, .awaitingConfirmation: return false
+        case .idle, .listening, .finished, .failed: return true
+        case .thinking, .acting, .awaitingConfirmation, .paused: return false
         }
     }
 

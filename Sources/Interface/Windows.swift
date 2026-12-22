@@ -6,8 +6,10 @@ import SwoopShared
 /// The windows Swoop puts on screen.
 @MainActor
 protocol InterfaceWindows: AnyObject {
+    /// While the marker is where the bar would be, the bar waits and appears at `hideMarker()`.
     func showCommandBar(takingKeyboard: Bool)
     func hideCommandBar()
+    /// True also while the bar is out of the marker's way.
     var isCommandBarVisible: Bool { get }
     func releaseKeyboard()
     func showConfirmation(_ request: ConfirmationRequest)
@@ -16,23 +18,26 @@ protocol InterfaceWindows: AnyObject {
     func hideMarker()
     /// Reads a change out to VoiceOver users.
     func announce(_ text: String)
+    /// Displays were added, removed or rearranged.
+    func displaysChanged()
 }
 
 /// A borderless panel that never activates Swoop, so the app in front stays in front.
-private final class SwoopPanel: NSPanel {
-    var allowsKey = true
+final class SwoopPanel: NSPanel {
+    var allowsKey: () -> Bool = { true }
+    /// For the marker, which must sit exactly on its point even at a screen edge.
+    var mayLeaveScreen = false
     var onCancel: () -> Void = {}
 
-    override var canBecomeKey: Bool { allowsKey }
+    override var canBecomeKey: Bool { allowsKey() }
     override var canBecomeMain: Bool { false }
 
     override func cancelOperation(_ sender: Any?) {
         onCancel()
     }
 
-    /// The marker must sit exactly on its point, even at a screen edge.
     override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
-        frameRect
+        mayLeaveScreen ? frameRect : super.constrainFrameRect(frameRect, to: screen)
     }
 
     static func make() -> SwoopPanel {
@@ -50,7 +55,8 @@ private final class SwoopPanel: NSPanel {
         panel.hidesOnDeactivate = false
         panel.isReleasedWhenClosed = false
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-        // Keep Swoop's own windows out of screenshots where the system allows it.
+        // Keeps Swoop out of older kinds of screenshot only: newer capture APIs ignore this. What counts is that
+        // the screen reader leaves Swoop's own windows out.
         panel.sharingType = .none
         return panel
     }
@@ -59,45 +65,56 @@ private final class SwoopPanel: NSPanel {
 /// The real windows.
 @MainActor
 final class AppKitWindows: InterfaceWindows {
-    private static let barSize = CGSize(width: 568, height: 320)
+    private static let barWidth: CGFloat = 568
+    /// Used until the content has been measured.
+    private static let firstBarHeight: CGFloat = 320
 
     private let model: AssistantViewModel
-    private var bar: SwoopPanel?
-    private var card: SwoopPanel?
-    private var marker: SwoopPanel?
-    /// The command bar was moved aside so a click can reach what is under it.
-    private var isBarSteppedAside = false
+    private(set) var bar: SwoopPanel?
+    private(set) var card: SwoopPanel?
+    private(set) var marker: SwoopPanel?
+    /// The command bar should be on screen, unless the marker needs the place.
+    private var wantsBar = false
+    /// Where Swoop is about to click, in AppKit coordinates.
+    private var markerCentre: CGPoint?
 
     init(model: AssistantViewModel) {
         self.model = model
     }
 
-    var isCommandBarVisible: Bool {
-        isBarSteppedAside || (bar?.isVisible ?? false)
-    }
+    var isCommandBarVisible: Bool { wantsBar }
 
     func showCommandBar(takingKeyboard: Bool) {
         let panel = bar ?? makeBar()
         bar = panel
-        if !panel.isVisible { place(panel) }
-        isBarSteppedAside = false
-        if takingKeyboard {
-            panel.makeKeyAndOrderFront(nil)
-            model.requestFocus()
-        } else {
-            panel.orderFrontRegardless()
-        }
+        if !wantsBar { place(panel) }
+        wantsBar = true
+        updateBar()
+        guard takingKeyboard, panel.isVisible, panel.canBecomeKey else { return }
+        panel.makeKeyAndOrderFront(nil)
+        model.requestFocus()
     }
 
     func hideCommandBar() {
-        isBarSteppedAside = false
-        bar?.orderOut(nil)
+        wantsBar = false
+        updateBar()
     }
 
     func releaseKeyboard() {
         guard let bar, bar.isKeyWindow else { return }
         bar.orderOut(nil)
-        bar.orderFrontRegardless()
+        updateBar()
+    }
+
+    /// Shows or hides the bar. It is never over the marker, because the click would land on it.
+    private func updateBar() {
+        guard let bar else { return }
+        let isInTheWay = markerCentre.map { bar.frame.contains($0) } ?? false
+        if wantsBar, !isInTheWay {
+            bar.orderFrontRegardless()
+        } else {
+            bar.orderOut(nil)
+        }
     }
 
     func showConfirmation(_ request: ConfirmationRequest) {
@@ -121,10 +138,8 @@ final class AppKitWindows: InterfaceWindows {
     func showMarker(at point: ScreenPoint, label: String) {
         guard let mainHeight = NSScreen.screens.first?.frame.height else { return }
         let frame = ScreenGeometry.markerFrame(at: point, diameter: ClickMarker.diameter, mainDisplayHeight: mainHeight)
-        if let bar, bar.isVisible, bar.frame.contains(CGPoint(x: frame.midX, y: frame.midY)) {
-            isBarSteppedAside = true
-            bar.orderOut(nil)
-        }
+        markerCentre = CGPoint(x: frame.midX, y: frame.midY)
+        updateBar()
         let panel = marker ?? makeMarker()
         marker = panel
         panel.contentView = NSHostingView(rootView: ClickMarker(target: label))
@@ -133,12 +148,11 @@ final class AppKitWindows: InterfaceWindows {
     }
 
     func hideMarker() {
+        guard markerCentre != nil else { return }
+        markerCentre = nil
         marker?.orderOut(nil)
         marker?.contentView = nil
-        if isBarSteppedAside {
-            isBarSteppedAside = false
-            bar?.orderFrontRegardless()
-        }
+        updateBar()
     }
 
     func announce(_ text: String) {
@@ -149,22 +163,58 @@ final class AppKitWindows: InterfaceWindows {
         )
     }
 
+    func displaysChanged() {
+        let screens = NSScreen.screens.map(\.visibleFrame)
+        if let bar, wantsBar, !ScreenGeometry.isOnScreen(bar.frame, margin: Spacing.extraLarge, screens: screens) {
+            place(bar)
+            updateBar()
+        }
+        if let card, !ScreenGeometry.isOnScreen(card.frame, margin: Spacing.extraLarge, screens: screens) {
+            card.center()
+        }
+    }
+
     private func makeBar() -> SwoopPanel {
         let panel = SwoopPanel.make()
         panel.becomesKeyOnlyIfNeeded = true
         panel.isMovableByWindowBackground = true
+        panel.allowsKey = { [weak model] in model?.allowsKeyboard ?? false }
         panel.onCancel = { [weak model] in model?.escape() }
         let root = CommandBarView(model: model)
             .padding(Spacing.extraLarge)
-            .frame(width: Self.barSize.width, height: Self.barSize.height, alignment: .top)
-        panel.contentView = NSHostingView(rootView: root)
-        panel.setContentSize(Self.barSize)
+            .frame(width: Self.barWidth)
+            .fixedSize(horizontal: false, vertical: true)
+            .onGeometryChange(for: CGFloat.self) { proxy in
+                proxy.size.height
+            } action: { [weak self] height in
+                // After the layout pass that measured it.
+                let owner = self
+                Task { @MainActor in owner?.setBarHeight(height) }
+            }
+            .frame(minHeight: 0, maxHeight: .infinity, alignment: .top)
+        let view = NSHostingView(rootView: root)
+        // The panel follows the content through `setBarHeight` alone.
+        view.sizingOptions = []
+        panel.contentView = view
+        panel.setContentSize(CGSize(width: Self.barWidth, height: Self.firstBarHeight))
         return panel
+    }
+
+    /// Fits the panel to its content. The top edge stays where it is.
+    private func setBarHeight(_ height: CGFloat) {
+        guard let bar, height > 0, height != bar.frame.height else { return }
+        var frame = bar.frame
+        frame.origin.y = frame.maxY - height
+        frame.size.height = height
+        bar.setFrame(frame, display: true)
+        // A taller bar may now reach the marker.
+        if markerCentre != nil { updateBar() }
     }
 
     private func makeMarker() -> SwoopPanel {
         let panel = SwoopPanel.make()
-        panel.allowsKey = false
+        panel.allowsKey = { false }
+        panel.mayLeaveScreen = true
         panel.ignoresMouseEvents = true
         panel.level = .screenSaver
         return panel

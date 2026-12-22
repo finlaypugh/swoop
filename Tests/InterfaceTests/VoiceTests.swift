@@ -4,8 +4,10 @@ import XCTest
 
 @MainActor
 final class VoiceTests: XCTestCase {
-    func testNothingIsAskedOrRecordedUntilTheKeyIsHeld() {
+    func testNothingIsAskedOrRecordedUntilTheKeyIsHeld() async {
         let rig = Rig()
+        // Time for any work that was started by mistake.
+        try? await Task.sleep(for: .milliseconds(100))
         XCTAssertTrue(rig.hotKey.isRegistered)
         XCTAssertEqual(rig.speech.permissionRequests, 0)
         XCTAssertEqual(rig.speech.starts, 0)
@@ -16,7 +18,7 @@ final class VoiceTests: XCTestCase {
         await rig.hold()
         XCTAssertTrue(rig.speech.isRecording)
         XCTAssertTrue(rig.model.isListening)
-        rig.speech.partial?("open the")
+        rig.speech.partial("open the")
         XCTAssertEqual(rig.model.statusLine.text, "open the")
         await rig.letGo()
         XCTAssertFalse(rig.speech.isRecording)
@@ -106,6 +108,13 @@ final class VoiceTests: XCTestCase {
         let speech = FakeSpeech()
         let session = VoiceSession(speech: speech, waitForLimit: {})
         var notices: [String] = []
+        var sent: [String] = []
+        var unfinished: [String] = []
+        session.onTranscript = {
+            sent.append($0)
+            return true
+        }
+        session.onUnfinishedText = { unfinished.append($0) }
         let stopped = expectation(description: "stopped")
         session.onNotice = {
             notices.append($0)
@@ -116,6 +125,9 @@ final class VoiceTests: XCTestCase {
         XCTAssertFalse(speech.isRecording)
         XCTAssertEqual(session.state, .idle)
         XCTAssertEqual(notices, [VoiceSession.tooLongNotice])
+        XCTAssertEqual(sent, [])
+        XCTAssertEqual(unfinished, ["open the example app"])
+        XCTAssertEqual(speech.starts, 1)
     }
 
     func testTakenHotKeyIsReported() {

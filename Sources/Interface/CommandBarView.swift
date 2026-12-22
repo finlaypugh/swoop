@@ -3,8 +3,15 @@ import SwoopDesign
 import SwoopShared
 
 /// The command bar. At most one main (filled) button is shown at a time.
+///
+/// Stop stays in one place, whatever the status and however long the text below it: moving the mouse towards
+/// it pauses the task, and the click must still land on Stop.
 struct CommandBarView: View {
     static let contentWidth: CGFloat = 488
+    /// Longer status text scrolls.
+    static let maximumCharacters = 400
+    static let maximumLineBreaks = 6
+    static let scrollHeight: CGFloat = 160
 
     @Bindable var model: AssistantViewModel
     @FocusState private var isFieldFocused: Bool
@@ -14,11 +21,11 @@ struct CommandBarView: View {
             VStack(alignment: .leading, spacing: Spacing.large) {
                 header
                 status
-                controls
+                settings
             }
             .frame(width: Self.contentWidth, alignment: .leading)
             .motion(value: model.statusLine)
-            .motion(value: model.isPracticeMode)
+            .motion(value: model.practiceNote)
         }
         .onExitCommand { model.escape() }
         .onAppear { isFieldFocused = true }
@@ -35,24 +42,64 @@ struct CommandBarView: View {
                 .disabled(!model.canSubmit)
                 .onSubmit { model.submit() }
                 .accessibilityLabel("Command")
-            let badge = ModelPicker.badge(choice: model.modelChoice, inUse: model.currentTier)
-            ModelBadge(name: badge.name, detail: badge.detail)
+            mainButton
+            Button("Stop", role: .destructive) { model.stop() }
+                .buttonStyle(.swoopSecondary)
+                .disabled(!model.canStop)
+            Button { model.close() } label: {
+                Image(systemName: "xmark")
+                    .foregroundStyle(SwoopColor.secondaryText)
+                    .padding(Spacing.small)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Close command bar")
+        }
+    }
+
+    /// Nothing while a task runs. During a question, the confirmation card holds the main action.
+    @ViewBuilder private var mainButton: some View {
+        if model.canResume {
+            Button("Resume") { model.resume() }
+                .buttonStyle(.swoopPrimary)
+        } else if model.canSubmit {
+            Button("Go") { model.submit() }
+                .buttonStyle(.swoopPrimary)
+                .disabled(model.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         }
     }
 
     @ViewBuilder private var status: some View {
         let line = model.statusLine
-        StatusRow(line.text, tone: line.tone, symbol: line.symbol)
-            .lineLimit(4)
-        if let notice = model.notice {
+        let badge = ModelPicker.badge(choice: model.modelChoice, inUse: model.currentTier)
+        HStack(alignment: .top, spacing: Spacing.medium) {
+            if Self.needsScrolling(line.text) {
+                ScrollView { statusRow(line) }
+                    .frame(height: Self.scrollHeight)
+            } else {
+                statusRow(line)
+            }
+            ModelBadge(name: badge.name, detail: badge.detail)
+                .fixedSize()
+        }
+        ForEach(model.notices, id: \.self) { notice in
             StatusRow(notice, tone: .warning)
         }
-        if model.isPracticeMode {
-            StatusRow("Practice mode is on. Nothing will be clicked or typed.", tone: .warning, symbol: "eye")
+        if let note = model.practiceNote {
+            StatusRow(note, tone: .warning, symbol: "eye")
         }
     }
 
-    private var controls: some View {
+    private func statusRow(_ line: StatusLine) -> some View {
+        StatusRow(line.text, tone: line.tone, symbol: line.symbol)
+            .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    static func needsScrolling(_ text: String) -> Bool {
+        text.count > maximumCharacters || text.filter(\.isNewline).count > maximumLineBreaks
+    }
+
+    private var settings: some View {
         HStack(spacing: Spacing.large) {
             Picker("Model", selection: choice) {
                 ForEach(model.modelOptions) { option in
@@ -66,29 +113,8 @@ struct CommandBarView: View {
                 .toggleStyle(.switch)
                 .accessibilityHint("Shows what Swoop would do without doing it")
             Spacer(minLength: 0)
-            buttons
         }
         .font(Typography.body)
-    }
-
-    @ViewBuilder private var buttons: some View {
-        if model.canResume {
-            Button("Stop") { model.stop() }
-                .buttonStyle(.swoopSecondary)
-            Button("Resume") { model.resume() }
-                .buttonStyle(.swoopPrimary)
-        } else if model.pendingConfirmation != nil {
-            // The confirmation card holds the main action.
-            Button("Stop") { model.stop() }
-                .buttonStyle(.swoopSecondary)
-        } else if model.canStop {
-            Button("Stop") { model.stop() }
-                .buttonStyle(.swoopPrimary)
-        } else {
-            Button("Go") { model.submit() }
-                .buttonStyle(.swoopPrimary)
-                .disabled(model.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-        }
     }
 
     private var choice: Binding<String> {
@@ -103,7 +129,7 @@ struct CommandBarView: View {
     }
 
     private var practice: Binding<Bool> {
-        Binding(get: { model.isPracticeMode }, set: { model.setPracticeMode($0) })
+        Binding(get: { model.isPracticeSwitchOn }, set: { model.setPracticeMode($0) })
     }
 }
 
@@ -124,18 +150,18 @@ struct ConfirmationView: View {
 
     var body: some View {
         ConfirmationCard(
+            requestID: request.id,
             title: request.title,
             detail: request.detail,
             confirmTitle: request.confirmLabel,
-            isDestructive: Self.isDestructive(request),
+            isDestructive: Self.isDestructive,
             onConfirm: { model.answer(request.id, approved: true) },
             onCancel: { model.answer(request.id, approved: false) }
         )
         .padding(Spacing.extraLarge)
     }
 
-    static func isDestructive(_ request: ConfirmationRequest) -> Bool {
-        let label = request.confirmLabel.lowercased()
-        return ["delete", "quit", "pay"].contains { label.hasPrefix($0) }
-    }
+    /// Everything Swoop asks about is risky, so every question has the warning style. Guessing from the
+    /// button's label could miss one.
+    static let isDestructive = true
 }

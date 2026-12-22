@@ -45,8 +45,8 @@ struct MenuEntry: Equatable {
             MenuEntry(title: "Model", children: models),
             MenuEntry(
                 title: "Practice mode",
-                command: .practiceMode(!model.isPracticeMode),
-                isOn: model.isPracticeMode
+                command: .practiceMode(!model.isPracticeSwitchOn),
+                isOn: model.isPracticeSwitchOn
             ),
             MenuEntry(
                 title: "Spoken replies",

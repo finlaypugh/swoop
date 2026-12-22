@@ -6,9 +6,12 @@ import SwoopShared
 final class FakeController: AssistantControlling {
     var calls: [String] = []
     var confirmations: [(UUID, Bool)] = []
+    /// Runs at the start of `confirm`, to see what has happened by then.
+    var onConfirm: () -> Void = {}
 
     func submit(_ text: String) { calls.append("submit \(text)") }
     func confirm(_ id: UUID, approved: Bool) {
+        onConfirm()
         confirmations.append((id, approved))
         calls.append("confirm \(approved)")
     }
@@ -25,6 +28,7 @@ final class FakeWindows: InterfaceWindows {
     var confirmation: ConfirmationRequest?
     var announced: [String] = []
     var marker: ScreenPoint?
+    var onCardChange: () -> Void = {}
 
     func showCommandBar(takingKeyboard: Bool) {
         isCommandBarVisible = true
@@ -35,42 +39,73 @@ final class FakeWindows: InterfaceWindows {
         calls.append("hideBar")
     }
     func releaseKeyboard() { calls.append("release") }
-    func showConfirmation(_ request: ConfirmationRequest) { confirmation = request }
-    func hideConfirmation() { confirmation = nil }
+    func showConfirmation(_ request: ConfirmationRequest) {
+        confirmation = request
+        onCardChange()
+    }
+    func hideConfirmation() {
+        confirmation = nil
+        onCardChange()
+    }
     func showMarker(at point: ScreenPoint, label: String) { marker = point }
     func hideMarker() { marker = nil }
+    func displaysChanged() { calls.append("displays") }
     func announce(_ text: String) { announced.append(text) }
 }
 
+/// Answers at once, or when the test says so if `pausesPermission` or `pausesFinish` is set.
 @MainActor
 final class FakeSpeech: SpeechRecognizing {
     var isOnDeviceSupported = true
     var granted = true
+    var denial = VoicePermission.microphoneDenied
     var failsToStart = false
+    var startError = SpeechError.noMicrophone
     var transcript = "open the example app"
+    var isFinal = true
+    var pausesPermission = false
+    var pausesFinish = false
     var permissionRequests = 0
     var starts = 0
     var cancels = 0
     var isRecording = false
-    var partial: (@MainActor (String) -> Void)?
+    private(set) var event: (@MainActor @Sendable (SpeechEvent) -> Void)?
+    private var permissionWaiter: CheckedContinuation<Void, Never>?
+    private var finishWaiter: CheckedContinuation<Void, Never>?
 
-    func requestPermission() async -> Bool {
+    var isAskingPermission: Bool { permissionWaiter != nil }
+    var isFinishing: Bool { finishWaiter != nil }
+
+    func requestPermission() async -> VoicePermission {
         permissionRequests += 1
-        return granted
+        if pausesPermission { await withCheckedContinuation { permissionWaiter = $0 } }
+        return granted ? .granted : denial
     }
-    func start(onPartial: @escaping @MainActor (String) -> Void) throws {
-        if failsToStart { throw SpeechError.unavailable }
+    func start(onEvent: @escaping @MainActor @Sendable (SpeechEvent) -> Void) throws {
+        if failsToStart { throw startError }
         starts += 1
         isRecording = true
-        partial = onPartial
+        event = onEvent
     }
-    func finish() async -> String {
+    func finish() async -> SpokenText {
         isRecording = false
-        return transcript
+        let result = SpokenText(text: transcript, isFinal: isFinal)
+        if pausesFinish { await withCheckedContinuation { finishWaiter = $0 } }
+        return result
     }
     func cancel() {
         cancels += 1
         isRecording = false
+    }
+
+    func partial(_ text: String) { event?(.partial(text)) }
+    func answerPermission() {
+        permissionWaiter?.resume()
+        permissionWaiter = nil
+    }
+    func completeFinish() {
+        finishWaiter?.resume()
+        finishWaiter = nil
     }
 }
 
@@ -133,6 +168,16 @@ struct Rig {
         hotKey.release()
         await ui.voiceWork?.value
     }
+}
+
+/// Lets waiting work on the main actor run until `condition` holds, for at most five seconds.
+@MainActor
+func until(_ condition: () -> Bool) async -> Bool {
+    for _ in 0..<500 {
+        if condition() { return true }
+        try? await Task.sleep(for: .milliseconds(10))
+    }
+    return condition()
 }
 
 func exampleRequest() -> ConfirmationRequest {

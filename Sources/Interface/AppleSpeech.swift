@@ -1,93 +1,99 @@
 import AVFoundation
 import Speech
 
-/// Errors from starting the microphone.
-enum SpeechError: Error {
-    case unavailable
+/// Something Speech or the audio engine reported, in the order it happened.
+enum SpeechUpdate: Equatable, Sendable {
+    case recognised(text: String?, isFinal: Bool, failed: Bool)
+    /// The audio device changed or went away.
+    case deviceChanged
 }
 
-/// Holds the text of one recognition, written from Speech's own queue.
-private final class Transcript: @unchecked Sendable {
-    private let lock = NSLock()
-    private var text = ""
-    private var isDone = false
-    private var waiter: CheckedContinuation<String, Never>?
-
-    func update(_ newText: String?, final: Bool) {
-        lock.lock()
-        if let newText, !isDone { text = newText }
-        lock.unlock()
-        if final { finish() }
-    }
-
-    func finish() {
-        lock.lock()
-        isDone = true
-        let waiting = waiter
-        waiter = nil
-        let result = text
-        lock.unlock()
-        waiting?.resume(returning: result)
-    }
-
-    /// The final text, or what has arrived after `timeout` seconds.
-    func result(timeout: Double) async -> String {
-        await withCheckedContinuation { continuation in
-            lock.lock()
-            if isDone {
-                let result = text
-                lock.unlock()
-                continuation.resume(returning: result)
-                return
-            }
-            waiter = continuation
-            lock.unlock()
-            DispatchQueue.global().asyncAfter(deadline: .now() + timeout) { self.finish() }
-        }
-    }
-}
-
-/// Apple Speech with on-device recognition required, so audio never leaves the Mac.
-/// Nothing is written to disk or logged.
+/// The text of one recognition. A text counts as final only when Speech said so without an error.
 @MainActor
-final class AppleSpeechRecognizer: SpeechRecognizing {
-    private let recognizer = SFSpeechRecognizer(locale: .current)
-    private var engine: AVAudioEngine?
-    private var request: SFSpeechAudioBufferRecognitionRequest?
-    private var task: SFSpeechRecognitionTask?
-    private var transcript: Transcript?
+final class Transcript {
+    private var text = ""
+    private var ending: SpokenText?
+    private var waiter: CheckedContinuation<SpokenText, Never>?
 
-    var isOnDeviceSupported: Bool {
-        recognizer?.supportsOnDeviceRecognition ?? false
+    /// Takes in an update and returns what the voice session should hear about it.
+    func apply(_ update: SpeechUpdate) -> SpeechEvent? {
+        guard ending == nil else { return nil }
+        guard case .recognised(let newText, let isFinal, let failed) = update else { return .deviceChanged }
+        // An empty ending after some words means that something was lost.
+        let lostWords = (newText ?? "").isEmpty && !text.isEmpty
+        if let newText, !newText.isEmpty { text = newText }
+        guard isFinal || failed else { return .partial(text) }
+        end(isFinal: isFinal && !failed && !lostWords)
+        return .ended
     }
 
-    func requestPermission() async -> Bool {
-        guard await Self.requestSpeechPermission() else { return false }
-        return await AVCaptureDevice.requestAccess(for: .audio)
+    func end(isFinal: Bool) {
+        guard ending == nil else { return }
+        let result = SpokenText(text: text, isFinal: isFinal)
+        ending = result
+        waiter?.resume(returning: result)
+        waiter = nil
     }
 
-    private nonisolated static func requestSpeechPermission() async -> Bool {
-        await withCheckedContinuation { continuation in
-            SFSpeechRecognizer.requestAuthorization { status in
-                continuation.resume(returning: status == .authorized)
+    /// The final text, or what has arrived after `timeout`, marked as not final. Call it once.
+    func result(timeout: Duration) async -> SpokenText {
+        if let ending { return ending }
+        let timer = Task {
+            try? await Task.sleep(for: timeout)
+            end(isFinal: false)
+        }
+        defer { timer.cancel() }
+        return await withCheckedContinuation { waiter = $0 }
+    }
+}
+
+/// Finds a language to recognise when the Mac's exact language and region pair is not on Speech's list.
+enum SpeechLocale {
+    /// The supported locales with the same language and script: first the same region, then the language's
+    /// usual region, then the others.
+    static func candidates(for current: Locale, supported: Set<Locale>) -> [Locale] {
+        let wanted = full(current.language)
+        let usual = full(Locale.Language(languageCode: wanted.languageCode, script: wanted.script))
+        func rank(_ locale: Locale) -> Int {
+            let region = full(locale.language).region
+            if region == wanted.region { return 0 }
+            return region == usual.region ? 1 : 2
+        }
+        return supported
+            .filter {
+                let language = full($0.language)
+                return language.languageCode == wanted.languageCode && language.script == wanted.script
             }
-        }
+            .sorted { (rank($0), $0.identifier) < (rank($1), $1.identifier) }
     }
 
-    func start(onPartial: @escaping @MainActor (String) -> Void) throws {
-        cancel()
-        guard let recognizer, recognizer.isAvailable, recognizer.supportsOnDeviceRecognition else {
-            throw SpeechError.unavailable
-        }
-        let request = SFSpeechAudioBufferRecognitionRequest()
-        request.requiresOnDeviceRecognition = true
-        request.shouldReportPartialResults = true
+    /// The language with its script and region filled in.
+    private static func full(_ language: Locale.Language) -> Locale.Language {
+        Locale.Language(identifier: language.maximalIdentifier)
+    }
+}
 
+/// One use of the microphone. Closing it touches nothing but itself, so a late finish cannot end a newer one.
+@MainActor
+private final class Recording {
+    let transcript = Transcript()
+    private let request = AppleSpeechRecognizer.makeRequest()
+    private let onEvent: @MainActor @Sendable (SpeechEvent) -> Void
+    private var engine: AVAudioEngine?
+    private var task: SFSpeechRecognitionTask?
+    private var reader: Task<Void, Never>?
+    private var deviceObserver: NSObjectProtocol?
+
+    init(onEvent: @escaping @MainActor @Sendable (SpeechEvent) -> Void) {
+        self.onEvent = onEvent
+    }
+
+    func start(with recognizer: SFSpeechRecognizer) throws {
         let engine = AVAudioEngine()
         let input = engine.inputNode
         let format = input.outputFormat(forBus: 0)
         // With no input device, installing a tap would crash.
-        guard format.sampleRate > 0, format.channelCount > 0 else { throw SpeechError.unavailable }
+        guard format.sampleRate > 0, format.channelCount > 0 else { throw SpeechError.noMicrophone }
         Self.tap(input, format: format, into: request)
         engine.prepare()
         do {
@@ -96,12 +102,46 @@ final class AppleSpeechRecognizer: SpeechRecognizing {
             input.removeTap(onBus: 0)
             throw error
         }
-
-        let transcript = Transcript()
-        task = Self.recognise(request, with: recognizer, into: transcript, onPartial: onPartial)
         self.engine = engine
-        self.request = request
-        self.transcript = transcript
+
+        // One stream, so updates are handled in the order they came.
+        let (updates, sink) = AsyncStream.makeStream(of: SpeechUpdate.self)
+        deviceObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange, object: engine, queue: nil
+        ) { _ in sink.yield(.deviceChanged) }
+        reader = Task { [weak self] in
+            for await update in updates { self?.handle(update) }
+        }
+        task = Self.recognise(request, with: recognizer, into: sink)
+    }
+
+    func endAudio() {
+        stopMicrophone()
+        request.endAudio()
+    }
+
+    func close() {
+        stopMicrophone()
+        task?.cancel()
+        task = nil
+        reader?.cancel()
+        reader = nil
+        transcript.end(isFinal: false)
+    }
+
+    private func handle(_ update: SpeechUpdate) {
+        // The engine stops itself when a change matters.
+        if update == .deviceChanged, engine?.isRunning ?? true { return }
+        if let event = transcript.apply(update) { onEvent(event) }
+    }
+
+    private func stopMicrophone() {
+        if let deviceObserver { NotificationCenter.default.removeObserver(deviceObserver) }
+        deviceObserver = nil
+        guard let engine else { return }
+        engine.inputNode.removeTap(onBus: 0)
+        engine.stop()
+        self.engine = nil
     }
 
     /// Outside the main actor: the block runs on the audio thread.
@@ -115,44 +155,83 @@ final class AppleSpeechRecognizer: SpeechRecognizing {
         }
     }
 
+    /// Outside the main actor: Speech calls the block on a queue of its own.
     private nonisolated static func recognise(
         _ request: SFSpeechAudioBufferRecognitionRequest,
         with recognizer: SFSpeechRecognizer,
-        into transcript: Transcript,
-        onPartial: @escaping @MainActor (String) -> Void
+        into sink: AsyncStream<SpeechUpdate>.Continuation
     ) -> SFSpeechRecognitionTask {
         recognizer.recognitionTask(with: request) { result, error in
-            let text = result?.bestTranscription.formattedString
-            transcript.update(text, final: (result?.isFinal ?? false) || error != nil)
-            if let text {
-                Task { @MainActor in onPartial(text) }
-            }
+            sink.yield(.recognised(
+                text: result?.bestTranscription.formattedString,
+                isFinal: result?.isFinal ?? false,
+                failed: error != nil
+            ))
         }
     }
+}
 
-    func finish() async -> String {
-        stopMicrophone()
-        request?.endAudio()
-        guard let current = transcript else { return "" }
-        let text = await current.result(timeout: 2)
+/// Apple Speech with on-device recognition required, so audio never leaves the Mac.
+/// Nothing is written to disk or logged.
+@MainActor
+final class AppleSpeechRecognizer: SpeechRecognizing {
+    private var recognizer: SFSpeechRecognizer?
+    private var recording: Recording?
+
+    var isOnDeviceSupported: Bool { onDeviceRecognizer() != nil }
+
+    func requestPermission() async -> VoicePermission {
+        guard await Self.requestSpeechPermission() else { return .speechDenied }
+        return await AVCaptureDevice.requestAccess(for: .audio) ? .granted : .microphoneDenied
+    }
+
+    func start(onEvent: @escaping @MainActor @Sendable (SpeechEvent) -> Void) throws {
+        cancel()
+        guard let recognizer = onDeviceRecognizer(), recognizer.isAvailable else {
+            throw SpeechError.recognitionUnavailable
+        }
+        let recording = Recording(onEvent: onEvent)
+        try recording.start(with: recognizer)
+        self.recording = recording
+    }
+
+    func finish() async -> SpokenText {
+        guard let current = recording else { return SpokenText(text: "", isFinal: false) }
+        current.endAudio()
+        let result = await current.transcript.result(timeout: .seconds(2))
+        current.close()
         // A newer recording may have started while waiting; leave that one alone.
-        if transcript === current { cancel() }
-        return text
+        if recording === current { recording = nil }
+        return result
     }
 
     func cancel() {
-        stopMicrophone()
-        task?.cancel()
-        transcript?.finish()
-        task = nil
-        request = nil
-        transcript = nil
+        recording?.close()
+        recording = nil
     }
 
-    private func stopMicrophone() {
-        guard let engine else { return }
-        engine.inputNode.removeTap(onBus: 0)
-        engine.stop()
-        self.engine = nil
+    static func makeRequest() -> SFSpeechAudioBufferRecognitionRequest {
+        let request = SFSpeechAudioBufferRecognitionRequest()
+        request.requiresOnDeviceRecognition = true
+        request.shouldReportPartialResults = true
+        return request
+    }
+
+    /// Looks again each time until one is found, because the user may add a language while Swoop runs.
+    private func onDeviceRecognizer() -> SFSpeechRecognizer? {
+        if let recognizer, recognizer.supportsOnDeviceRecognition { return recognizer }
+        recognizer = SpeechLocale.candidates(for: .current, supported: SFSpeechRecognizer.supportedLocales())
+            .lazy
+            .compactMap { SFSpeechRecognizer(locale: $0) }
+            .first { $0.supportsOnDeviceRecognition }
+        return recognizer
+    }
+
+    private nonisolated static func requestSpeechPermission() async -> Bool {
+        await withCheckedContinuation { continuation in
+            SFSpeechRecognizer.requestAuthorization { status in
+                continuation.resume(returning: status == .authorized)
+            }
+        }
     }
 }

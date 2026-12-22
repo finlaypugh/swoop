@@ -87,6 +87,9 @@ final class ViewModelTests: XCTestCase {
         rig.model.submit()
         rig.model.submitSpoken("yes")
         XCTAssertEqual(rig.delegate.calls, [])
+        // The confirmation guard stops it before the "a task is running" check, which would also stop it.
+        XCTAssertNil(rig.model.notice)
+        XCTAssertEqual(rig.model.draft, "yes")
         XCTAssertTrue(rig.ui.isShowingConfirmation)
     }
 
@@ -193,11 +196,7 @@ final class ViewModelTests: XCTestCase {
         XCTAssertNil(rig.windows.marker)
     }
 
-    func testDestructiveLabels() {
-        func request(_ label: String) -> ConfirmationRequest {
-            ConfirmationRequest(title: "t", detail: "d", confirmLabel: label)
-        }
-        XCTAssertTrue(ConfirmationView.isDestructive(request("Delete")))
-        XCTAssertFalse(ConfirmationView.isDestructive(request("Send")))
+    func testEveryConfirmationHasTheWarningStyle() {
+        XCTAssertTrue(ConfirmationView.isDestructive)
     }
 }

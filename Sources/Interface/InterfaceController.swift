@@ -4,8 +4,17 @@ import SwoopShared
 /// Swoop's user interface. Create one, set `delegate`, then call `start()`.
 ///
 /// Only a click or keyboard activation on the confirmation card approves an action; speech never
-/// does. While a card is up, `isShowingConfirmation` is true, `onConfirmationShowingChanged` has
-/// been called, and the talk key does nothing.
+/// does. While a card is up, `isShowingConfirmation` is true and the talk key does nothing.
+///
+/// What the App must do:
+/// - Send no synthetic input while `isShowingConfirmation` is true. `onConfirmationShowingChanged(true)` comes
+///   before the card is on screen, and `(false)` after it is gone but before `confirm(_:approved:)`.
+/// - For each click: `showMarker`, click, then `hideMarker`. Until then the command bar keeps out of the way.
+///   Hiding the marker before the click could put the bar under it.
+/// - Answer every `submit`, `confirm`, `stop` and `resume` with a new status.
+/// - Give every `ConfirmationRequest` a new id. A request equal to the one last answered is not shown again.
+/// - Pass the user's keyboard events through a `HoldKeyFilter` before treating them as an interruption.
+/// - Before quitting, call `shutdown()` while `delegate` is still set. It refuses a question on screen.
 @MainActor
 public final class InterfaceController: AssistantPresenting {
     public let model: AssistantViewModel
@@ -17,9 +26,11 @@ public final class InterfaceController: AssistantPresenting {
         set { model.delegate = newValue }
     }
 
-    /// Called when a confirmation card appears or goes away.
+    /// Called just before a confirmation card appears, and just after it goes away.
     public var onConfirmationShowingChanged: ((Bool) -> Void)?
     public var isShowingConfirmation: Bool { model.pendingConfirmation != nil }
+    /// Called when the user turns spoken replies on or off, so that it can be saved.
+    public var onSpokenRepliesChanged: ((Bool) -> Void)?
 
     private let windows: InterfaceWindows
     private let speaker: SpeechSpeaking
@@ -27,7 +38,14 @@ public final class InterfaceController: AssistantPresenting {
     private let voice: VoiceSession
     private let permissions: PermissionsMenuEntry?
     private var menuBar: MenuBarController?
-    private var observers: [NSObjectProtocol] = []
+    private var observers: [(center: NotificationCenter, token: NSObjectProtocol)] = []
+    private var isStarted = false
+    /// After `shutdown()` nothing opens a window again.
+    private var isShutDown = false
+    /// The user closed the command bar during this task, so its next steps do not open it again.
+    private var isBarClosedForTask = false
+    /// A change to read out once the microphone is off.
+    private var heldAnnouncement: String?
 
     /// The interface with real windows, microphone and hot key. Nothing prompts for permission
     /// until the talk key is first held.
@@ -61,22 +79,17 @@ public final class InterfaceController: AssistantPresenting {
         self.permissions = permissions
         voice = VoiceSession(speech: speech)
         model.host = self
-        voice.onListening = { [weak self] listening, heard in
-            guard let self else { return }
-            self.model.apply(listening: listening, heard: heard)
-            if listening { self.windows.showCommandBar(takingKeyboard: false) }
-        }
-        voice.onTranscript = { [weak model] text in model?.submitSpoken(text) }
-        voice.onNotice = { [weak self] text in
-            guard let self else { return }
-            self.model.showNotice(text)
-            self.windows.showCommandBar(takingKeyboard: false)
-            self.windows.announce(text)
-        }
+        voice.onActivity = { [weak self] activity in self?.voiceChanged(activity) }
+        voice.onTranscript = { [weak model] text in model?.submitSpoken(text) ?? false }
+        voice.onUnfinishedText = { [weak model] text in model?.keepForChecking(text) }
+        voice.onNotice = { [weak model] text in model?.notify(text) }
     }
 
-    /// Adds the menu bar item and registers the talk key.
+    /// Adds the menu bar item and registers the talk key. A second call does nothing.
     public func start() {
+        guard !isStarted else { return }
+        isStarted = true
+        isShutDown = false
         let menuBar = MenuBarController(
             entries: { [weak self] in
                 guard let self else { return [] }
@@ -88,13 +101,24 @@ public final class InterfaceController: AssistantPresenting {
         self.menuBar = menuBar
         registerHoldKey()
         // The release event can be lost when the Mac sleeps or the user switches.
-        let center = NSWorkspace.shared.notificationCenter
-        observers = [NSWorkspace.willSleepNotification, NSWorkspace.sessionDidResignActiveNotification].map { name in
-            center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                let owner = self
-                MainActor.assumeIsolated { owner?.cancelVoice() }
+        let workspace = NSWorkspace.shared.notificationCenter
+        observe(NSWorkspace.willSleepNotification, in: workspace) { $0.cancelVoice() }
+        observe(NSWorkspace.sessionDidResignActiveNotification, in: workspace) { $0.cancelVoice() }
+        observe(NSApplication.didChangeScreenParametersNotification, in: .default) { $0.windows.displaysChanged() }
+    }
+
+    private func observe(
+        _ name: Notification.Name,
+        in center: NotificationCenter,
+        action: @escaping @MainActor @Sendable (InterfaceController) -> Void
+    ) {
+        let token = center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+            let owner = self
+            MainActor.assumeIsolated {
+                if let owner { action(owner) }
             }
         }
+        observers.append((center, token))
     }
 
     func registerHoldKey() {
@@ -103,28 +127,38 @@ public final class InterfaceController: AssistantPresenting {
             onPress: { [weak self] in self?.holdKeyPressed() },
             onRelease: { [weak self] in self?.voice.release() }
         )
-        if !registered {
-            model.showNotice("\(holdKey.displayName) is in use by another app, so hold-to-talk is off.")
-        }
+        model.setHoldKeyNotice(
+            registered ? nil : "\(holdKey.displayName) is in use by another app, so hold-to-talk is off."
+        )
     }
 
-    /// Removes the menu bar item and talk key and closes all windows.
+    /// Refuses a question on screen, removes the menu bar item and talk key, and closes all windows. It does not
+    /// stop a running task; the App does that itself.
     public func shutdown() {
+        isShutDown = true
+        isStarted = false
+        heldAnnouncement = nil
+        model.refuseConfirmation()
         hotKey.unregister()
         voice.cancel()
         speaker.stopSpeaking()
         menuBar?.remove()
         menuBar = nil
-        for observer in observers { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
+        for observer in observers { observer.center.removeObserver(observer.token) }
         observers = []
         windows.hideMarker()
         windows.hideConfirmation()
         windows.hideCommandBar()
     }
 
-    /// Opens the command bar ready for typing.
+    /// Opens the command bar, ready for typing unless Swoop is using the keyboard for a task or a question is
+    /// on screen.
     public func openCommandBar() {
-        windows.showCommandBar(takingKeyboard: true)
+        guard !isShutDown else { return }
+        isBarClosedForTask = false
+        // The other app may have let go of the talk key by now.
+        if model.holdKeyNotice != nil { registerHoldKey() }
+        windows.showCommandBar(takingKeyboard: model.allowsKeyboard)
     }
 
     /// Sets saved preferences at launch, without calling the delegate.
@@ -133,14 +167,36 @@ public final class InterfaceController: AssistantPresenting {
     }
 
     private func holdKeyPressed() {
-        guard !isShowingConfirmation else { return }
+        guard !isShutDown, !isShowingConfirmation else { return }
         // Otherwise the microphone would hear Swoop.
         speaker.stopSpeaking()
         guard model.canSubmit else {
-            model.showNotice("A task is running. Stop it before giving a new command.")
+            model.explainRefusal()
             return
         }
         voice.press()
+    }
+
+    private func voiceChanged(_ activity: VoiceActivity) {
+        model.apply(voice: activity)
+        switch activity {
+        case .listening:
+            if !isShutDown { windows.showCommandBar(takingKeyboard: false) }
+        case .finishing:
+            break
+        case .off:
+            if let text = heldAnnouncement { windows.announce(text) }
+            heldAnnouncement = nil
+        }
+    }
+
+    /// Reads a result out to VoiceOver users, but never into the open microphone.
+    private func announce(_ text: String) {
+        if model.isListening {
+            heldAnnouncement = text
+        } else {
+            windows.announce(text)
+        }
     }
 
     func perform(_ command: MenuCommand) {
@@ -160,17 +216,27 @@ public final class InterfaceController: AssistantPresenting {
     // MARK: AssistantPresenting
 
     public func show(status: AssistantStatus) {
+        guard !isShutDown else { return }
         let changed = status != model.status
         model.apply(status: status)
+        switch status {
+        case .idle, .paused, .finished, .failed:
+            // No click is coming, so a marker left behind goes, and the command bar can come back.
+            windows.hideMarker()
+            isBarClosedForTask = false
+        case .listening, .thinking, .acting, .awaitingConfirmation:
+            break
+        }
         guard changed, status != .idle else { return }
-        if !windows.isCommandBarVisible { windows.showCommandBar(takingKeyboard: false) }
+        if !windows.isCommandBarVisible, !isBarClosedForTask { windows.showCommandBar(takingKeyboard: false) }
+        // Not the command bar's line, which shows the user's own words while listening.
+        let text = StatusLine.make(status: status).text
         switch status {
         case .finished, .failed:
-            let text = model.statusLine.text
-            windows.announce(text)
-            if model.speaksReplies { speaker.speak(text) }
+            announce(text)
+            if model.speaksReplies, !model.isListening { speaker.speak(text) }
         case .paused:
-            windows.announce(model.statusLine.text)
+            announce(text)
         case .idle, .listening, .thinking, .acting, .awaitingConfirmation:
             break
         }
@@ -184,7 +250,9 @@ public final class InterfaceController: AssistantPresenting {
         model.apply(availableTiers: tiers)
     }
 
+    /// Call before the click, and `hideMarker()` after it.
     public func showMarker(at point: ScreenPoint, label: String) {
+        guard !isShutDown else { return }
         windows.showMarker(at: point, label: label)
     }
 
@@ -195,6 +263,7 @@ public final class InterfaceController: AssistantPresenting {
 
 extension InterfaceController: ViewModelHost {
     func dismissCommandBar() {
+        isBarClosedForTask = model.canStop
         windows.hideCommandBar()
     }
 
@@ -203,12 +272,14 @@ extension InterfaceController: ViewModelHost {
     }
 
     func confirmationChanged(_ request: ConfirmationRequest?) {
+        // The App holds input back before the card appears, and until it is gone.
         if let request {
+            onConfirmationShowingChanged?(true)
             windows.showConfirmation(request)
         } else {
             windows.hideConfirmation()
+            onConfirmationShowingChanged?(false)
         }
-        onConfirmationShowingChanged?(request != nil)
     }
 
     func cancelVoice() {
@@ -217,5 +288,12 @@ extension InterfaceController: ViewModelHost {
 
     func spokenRepliesChanged(_ on: Bool) {
         if !on { speaker.stopSpeaking() }
+        onSpokenRepliesChanged?(on)
+    }
+
+    func noticeShown(_ text: String) {
+        guard !isShutDown else { return }
+        windows.showCommandBar(takingKeyboard: false)
+        windows.announce(text)
     }
 }

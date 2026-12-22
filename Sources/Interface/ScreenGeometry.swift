@@ -16,4 +16,10 @@ enum ScreenGeometry {
         let centre = appKitPoint(from: point, mainDisplayHeight: mainDisplayHeight)
         return CGRect(x: centre.x - diameter / 2, y: centre.y - diameter / 2, width: diameter, height: diameter)
     }
+
+    /// Whether a window can be seen whole on one display. `margin` is clear space around its content.
+    static func isOnScreen(_ frame: CGRect, margin: CGFloat, screens: [CGRect]) -> Bool {
+        let content = frame.insetBy(dx: margin, dy: margin)
+        return screens.contains { $0.contains(content) }
+    }
 }

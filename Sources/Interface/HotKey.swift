@@ -21,11 +21,13 @@ extension HoldKey {
 }
 
 /// A Carbon hot key: press and release events, with no Accessibility or Input Monitoring permission.
-/// The owner must keep it alive until `unregister()`.
+/// While registered it keeps itself alive, because the system holds a plain pointer to it.
 @MainActor
 final class CarbonHotKey: HotKeyRegistering {
     private var hotKey: EventHotKeyRef?
     private var handler: EventHandlerRef?
+    /// The reference behind the pointer given to Carbon.
+    private var retained: Unmanaged<CarbonHotKey>?
     private var onPress: () -> Void = {}
     private var onRelease: () -> Void = {}
 
@@ -37,6 +39,8 @@ final class CarbonHotKey: HotKeyRegistering {
             EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed)),
             EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyReleased)),
         ]
+        let retained = Unmanaged.passRetained(self)
+        self.retained = retained
         let installed = InstallEventHandler(
             GetApplicationEventTarget(),
             { _, event, context in
@@ -49,10 +53,13 @@ final class CarbonHotKey: HotKeyRegistering {
             },
             2,
             &events,
-            Unmanaged.passUnretained(self).toOpaque(),
+            retained.toOpaque(),
             &handler
         )
-        guard installed == noErr else { return false }
+        guard installed == noErr else {
+            unregister()
+            return false
+        }
         let id = EventHotKeyID(signature: OSType(0x5357_4F50), id: 1)
         let registered = RegisterEventHotKey(
             UInt32(key.keyCode), key.carbonModifiers, id, GetApplicationEventTarget(), 0, &hotKey
@@ -69,6 +76,10 @@ final class CarbonHotKey: HotKeyRegistering {
         if let handler { RemoveEventHandler(handler) }
         hotKey = nil
         handler = nil
+        // Last, because this may be the only reference.
+        let held = retained
+        retained = nil
+        held?.release()
     }
 
     private func received(_ kind: UInt32) {
