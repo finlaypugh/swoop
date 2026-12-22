@@ -526,13 +526,13 @@ final class TaskCoordinator: AssistantControlling {
             run.steps.append(.failed)
             if run.pauses != pauses { return .again(Self.resumedText) }
             switch error as? ActingError {
-            case .paused:
+            case .paused?:
                 pause(run)
                 return .again(Self.resumedText)
-            case .stopped:
+            case .stopped?:
                 end(run, with: .finished("Stopped."))
                 return .over
-            case .practiceModeChanged, .superseded, .notMonitoring, .secureInputActive, .inputNotAllowed:
+            case .practiceModeChanged?, .superseded?, .notMonitoring?, .secureInputActive?, .inputNotAllowed?:
                 end(run, with: .failed(Self.message(error)))
                 return .over
             default:
