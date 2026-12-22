@@ -22,8 +22,8 @@ public actor ScreenReader: ScreenReading {
 
     /// The front window as a list. Swoop's own windows are never read.
     ///
-    /// `isAccessibilityAvailable` is also false when most of the window could not be read, so that an image is asked
-    /// for. A long list that was cut off is not marked. `focused` is nil when the focus could not be read.
+    /// `isComplete` is false when anything could not be read, was cut off or was left out on purpose. `focused` is nil
+    /// when the focus could not be read.
     public func snapshot() async -> ScreenSnapshot {
         let deadline = ProcessInfo.processInfo.systemUptime + TreeLimits().maxSeconds
         let allowed = system.isAccessibilityAllowed
@@ -41,15 +41,15 @@ public actor ScreenReader: ScreenReading {
             front = await system.frontApp()
             isSecureInputActive = isSecureInputActive || system.isSecureInputActive
             if front?.processID == app.processID {
-                var snapshot = Self.empty(
-                    app, isAvailable: !contents.isReadFailed, isSecureInputActive: isSecureInputActive)
+                var snapshot = Self.empty(app, isAvailable: true, isSecureInputActive: isSecureInputActive)
                 snapshot.windowTitle = contents.title
                 snapshot.elements = contents.elements
                 snapshot.focused = contents.focused
+                snapshot.isComplete = contents.isComplete && !ImageNeed.isPageMissing(in: snapshot)
                 return snapshot
             }
         }
-        return Self.empty(front, isAvailable: false, isSecureInputActive: isSecureInputActive)
+        return Self.empty(front, isAvailable: allowed, isSecureInputActive: isSecureInputActive)
     }
 
     /// A JPEG of what is on screen now, without Swoop's own windows.
@@ -88,11 +88,13 @@ public actor ScreenReader: ScreenReading {
         await keeper.stop()
     }
 
+    /// A snapshot of an app that was not read, and so never complete.
     private static func empty(_ app: FrontApp?, isAvailable: Bool, isSecureInputActive: Bool) -> ScreenSnapshot {
         ScreenSnapshot(
             app: app.map { AppInfo(bundleID: $0.bundleID, name: $0.name) },
             isAccessibilityAvailable: isAvailable,
-            isSecureInputActive: isSecureInputActive
+            isSecureInputActive: isSecureInputActive,
+            isComplete: false
         )
     }
 

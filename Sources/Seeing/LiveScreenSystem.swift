@@ -30,14 +30,19 @@ struct LiveScreenSystem: ScreenSystem {
             now: { ProcessInfo.processInfo.systemUptime }, deadline: deadline, isCancelled: isCancelled)
         let focused = app.node(kAXFocusedUIElementAttribute)
         let window = focusedWindow(of: app, processID: processID)
-        let menus = flattener.openMenus(of: app, menuBar: app.node(kAXMenuBarAttribute).found)
-        let tree = flattener.flatten(window: window.found, extraRoots: menus, focusedNode: focused.found)
+        let menuBar = app.node(kAXMenuBarAttribute)
+        let menus = flattener.openMenus(of: app, menuBar: menuBar.found)
+        let tree = flattener.flatten(window: window.found, extraRoots: menus.nodes, focusedNode: focused.found)
+        // An app that does not support Accessibility says it has no window, whatever is on screen.
+        let missesWindow = window.found == nil
+            && Geometry.frontWindow(reported: nil, onScreen: WindowList.onScreen(processID: processID), menuLevel: 0) != nil
         let title = window.found?.info().title ?? ""
         return WindowContents(
             title: title.isEmpty ? nil : title,
             elements: tree.elements,
             focused: tree.focused,
-            isReadFailed: window.isFailed || tree.isLargelyFailed || isCancelled()
+            isComplete: tree.isComplete && !menus.isIncomplete && !missesWindow && !isCancelled()
+                && !window.isFailed && !focused.isFailed && !menuBar.isFailed
         )
     }
 

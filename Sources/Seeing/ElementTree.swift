@@ -42,21 +42,10 @@ struct TreeLimits: Equatable, Sendable {
 
 /// The flattened elements of a window.
 struct FlatTree: Equatable, Sendable {
-    /// A list that was cut short and is shorter than this is missing most of the window.
-    static let fewElements = 20
-
     var elements: [UIElement] = []
     var focused: UIElement?
-    var visited = 0
-    /// Nodes that did not answer in full.
-    var failedReads = 0
-    /// True when a limit was reached or children were left out.
-    var isCutShort = false
-
-    /// True when the list cannot stand for the window: a quarter of the reads failed, or it was cut short early.
-    var isLargelyFailed: Bool {
-        (failedReads > 0 && failedReads * 4 >= visited) || (isCutShort && elements.count < Self.fewElements)
-    }
+    /// False when some node did not answer in full, a limit was reached, or children were left out.
+    var isComplete = true
 }
 
 /// Turns an element tree into the flat, filtered list sent to the model.
@@ -79,6 +68,7 @@ struct ElementFlattener {
         var tree = FlatTree()
         var deadline: Double
         var focusedNode: Node?
+        var visited = 0
         var around = Surroundings()
     }
 
@@ -105,6 +95,7 @@ struct ElementFlattener {
         }
         if walk.tree.focused == nil, let focusedNode {
             let info = focusedNode.info()
+            if info.isSubroleUnknown { walk.tree.isComplete = false }
             walk.tree.focused = element(
                 for: focusedNode, info: info, id: 0, frame: info.frame ?? ScreenRect(x: 0, y: 0, width: 0, height: 0),
                 isFocused: true, inTerminal: false, walk: &walk)
@@ -113,16 +104,22 @@ struct ElementFlattener {
     }
 
     /// The open menus of an app: context menus sit right under the app, others under the chosen item of the menu bar.
-    func openMenus<Node: ElementNode>(of app: Node, menuBar: Node?) -> [Node] {
+    func openMenus<Node: ElementNode>(of app: Node, menuBar: Node?) -> ChildList<Node> {
         let end = deadline ?? now() + limits.maxSeconds
-        var menus: [Node] = []
-        for child in app.children(role: "AXApplication", limit: 50).nodes {
-            if isSpent(end) { return menus }
-            if child.info().role == "AXMenu" { menus.append(child) }
-        }
-        for item in menuBar?.children(role: "AXMenuBar", limit: 50).nodes ?? [] {
-            if isSpent(end) { return menus }
-            if item.info().isSelected { menus += item.children(role: "AXMenuBarItem", limit: 1).nodes }
+        let children = app.children(role: "AXApplication", limit: 50)
+        let items = menuBar?.children(role: "AXMenuBar", limit: 50) ?? ChildList()
+        var menus = ChildList<Node>(isIncomplete: children.isIncomplete || items.isIncomplete)
+        for (node, isBarItem) in children.nodes.map({ ($0, false) }) + items.nodes.map({ ($0, true) }) {
+            let info = isSpent(end) ? NodeInfo(isSubroleUnknown: true) : node.info()
+            if info.isSubroleUnknown {
+                menus.isIncomplete = true
+            } else if isBarItem, info.isSelected {
+                let open = node.children(role: info.role, limit: 1)
+                menus.nodes += open.nodes
+                if open.isIncomplete { menus.isIncomplete = true }
+            } else if info.role == "AXMenu" {
+                menus.nodes.append(node)
+            }
         }
         return menus
     }
@@ -135,17 +132,17 @@ struct ElementFlattener {
         _ node: Node, depth: Int, clip: ScreenRect?, inTerminal: Bool, walk: inout Walk<Node>
     ) {
         guard depth <= limits.maxDepth,
-              walk.tree.visited < limits.maxVisited,
+              walk.visited < limits.maxVisited,
               walk.tree.elements.count < limits.maxElements,
               !isSpent(walk.deadline)
         else {
-            walk.tree.isCutShort = true
+            walk.tree.isComplete = false
             return
         }
-        walk.tree.visited += 1
+        walk.visited += 1
 
         let info = node.info()
-        if info.isSubroleUnknown { walk.tree.failedReads += 1 }
+        if info.isSubroleUnknown { walk.tree.isComplete = false }
         let isFocused = walk.focusedNode.map { node.isSame(as: $0) } ?? false
         if let frame = visiblePart(of: info.frame, clip: clip) {
             let candidate = element(
@@ -172,10 +169,7 @@ struct ElementFlattener {
         }
         let marksTerminal = inTerminal || Self.marksTerminal(info)
         let children = node.children(role: info.role, limit: limits.maxChildren)
-        if children.isIncomplete {
-            walk.tree.isCutShort = true
-            if children.nodes.isEmpty { walk.tree.failedReads += 1 }
-        }
+        if children.isIncomplete { walk.tree.isComplete = false }
         for child in children.nodes {
             visit(child, depth: depth + 1, clip: childClip, inTerminal: marksTerminal, walk: &walk)
         }
@@ -244,6 +238,7 @@ struct ElementFlattener {
             value = reading.found.map { Self.clean($0, limit: limits.maxValue) }
             if value?.isEmpty == true { value = nil }
             isValueUnreadable = isTextEntry && reading.isFailed
+            if reading.isFailed { walk.tree.isComplete = false }
         }
 
         var label = [info.title, info.detail, info.placeholder, info.help]
@@ -256,7 +251,6 @@ struct ElementFlattener {
         }
         if isValueUnreadable {
             // Otherwise a filled field looks empty, and the text might be typed twice.
-            walk.tree.failedReads += 1
             label += label.isEmpty ? "(value could not be read)" : " (value could not be read)"
         }
 

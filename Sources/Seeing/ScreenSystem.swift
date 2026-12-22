@@ -13,8 +13,8 @@ struct WindowContents: Equatable, Sendable {
     var elements: [UIElement] = []
     /// Nil when nothing has focus, and also when that could not be read.
     var focused: UIElement?
-    /// True when the elements cannot stand for the window, because most of it could not be read.
-    var isReadFailed = false
+    /// False when any part could not be read, the focus included.
+    var isComplete = true
 }
 
 /// The system calls the reader depends on, so the rest can be tested without permissions or a display.

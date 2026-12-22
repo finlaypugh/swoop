@@ -88,6 +88,7 @@ final class ReaderTests: XCTestCase {
         XCTAssertEqual(snapshot.focused, button)
         XCTAssertTrue(snapshot.isSecureInputActive)
         XCTAssertTrue(snapshot.isAccessibilityAvailable)
+        XCTAssertTrue(snapshot.isComplete)
     }
 
     func testSnapshotWithoutAccessibilityReadsNothing() async {
@@ -95,6 +96,7 @@ final class ReaderTests: XCTestCase {
         system.isAccessibilityAllowed = false
         let snapshot = await ScreenReader(system: system, source: FakeSource()).snapshot()
         XCTAssertFalse(snapshot.isAccessibilityAvailable)
+        XCTAssertFalse(snapshot.isComplete)
         XCTAssertEqual(snapshot.app?.name, "Player")
         XCTAssertNil(snapshot.windowTitle)
         XCTAssertEqual(system.reads, 0)
@@ -104,8 +106,9 @@ final class ReaderTests: XCTestCase {
     func testSnapshotNeverReadsSwoopItself() async {
         let system = FakeSystem()
         system.app = FrontApp(processID: 1, bundleID: "org.example.swoop", name: "Swoop")
-        _ = await ScreenReader(system: system, source: FakeSource()).snapshot()
+        let snapshot = await ScreenReader(system: system, source: FakeSource()).snapshot()
         XCTAssertEqual(system.reads, 0)
+        XCTAssertFalse(snapshot.isComplete)
     }
 
     func testImageIsCroppedToTheFrontWindow() async throws {
@@ -201,6 +204,7 @@ final class ReaderTests: XCTestCase {
         few[0].isEnabled = false
         XCTAssertTrue(isImageNeeded(few))
         XCTAssertTrue(isImageNeeded(many, isAvailable: false))
+        XCTAssertTrue(isImageNeeded(many, isComplete: false))
     }
 
     func testImageNeededWhenAWebPageIsMissing() {
@@ -222,22 +226,31 @@ final class ReaderTests: XCTestCase {
     }
 
     private func isImageNeeded(
-        _ elements: [UIElement], bundleID: String = "org.example.player", isAvailable: Bool = true
+        _ elements: [UIElement], bundleID: String = "org.example.player", isAvailable: Bool = true,
+        isComplete: Bool = true
     ) -> Bool {
         ImageNeed.isNeeded(for: ScreenSnapshot(
             app: AppInfo(bundleID: bundleID, name: "Sample"), elements: elements,
-            isAccessibilityAvailable: isAvailable, isSecureInputActive: false))
+            isAccessibilityAvailable: isAvailable, isSecureInputActive: false, isComplete: isComplete))
     }
 
     // MARK: Snapshots
 
-    func testFailedReadAsksForAnImage() async {
+    func testIncompleteReadIsReportedAndAsksForAnImage() async {
         let system = FakeSystem()
-        system.contents.isReadFailed = true
+        system.contents.isComplete = false
         let snapshot = await ScreenReader(system: system, source: FakeSource()).snapshot()
-        XCTAssertFalse(snapshot.isAccessibilityAvailable)
+        XCTAssertTrue(snapshot.isAccessibilityAvailable)
+        XCTAssertFalse(snapshot.isComplete)
         XCTAssertNil(snapshot.focused)
         XCTAssertTrue(ImageNeed.isNeeded(for: snapshot))
+    }
+
+    func testMissingWebPageMakesTheSnapshotIncomplete() async {
+        let system = FakeSystem()
+        system.app?.bundleID = "com.google.Chrome"
+        let snapshot = await ScreenReader(system: system, source: FakeSource()).snapshot()
+        XCTAssertFalse(snapshot.isComplete)
     }
 
     func testSecureInputTurnedOnDuringTheReadIsReported() async {
@@ -266,7 +279,7 @@ final class ReaderTests: XCTestCase {
         let snapshot = await ScreenReader(system: system, source: FakeSource()).snapshot()
         XCTAssertEqual(system.reads, 2)
         XCTAssertTrue(snapshot.elements.isEmpty)
-        XCTAssertFalse(snapshot.isAccessibilityAvailable)
+        XCTAssertFalse(snapshot.isComplete)
     }
 
     func testCancellationReachesABlockedReadAndStopDoesNotWaitForIt() async {

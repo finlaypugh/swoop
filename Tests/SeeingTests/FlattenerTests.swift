@@ -171,8 +171,7 @@ final class FlattenerTests: XCTestCase {
         let tree = flattener.flatten(window: root, focusedNode: nil)
         // The clock is read once to set the limit, then once per node: the window and two buttons fit in 1.5 seconds.
         XCTAssertEqual(tree.elements.map(\.label), ["b0", "b1"])
-        XCTAssertTrue(tree.isCutShort)
-        XCTAssertTrue(tree.isLargelyFailed)
+        XCTAssertFalse(tree.isComplete)
     }
 
     func testLongTextIsCut() {
@@ -351,34 +350,42 @@ final class FlattenerTests: XCTestCase {
         let tree = flatten(window([field]), focused: field)
         XCTAssertEqual(tree.focused?.frame, ScreenRect(x: 0, y: 0, width: 0, height: 0))
         let snapshot = ScreenSnapshot(
-            elements: tree.elements, focused: tree.focused, isAccessibilityAvailable: true, isSecureInputActive: false)
+            elements: tree.elements, focused: tree.focused, isAccessibilityAvailable: true, isSecureInputActive: false,
+            isComplete: true)
         XCTAssertNil(snapshot.element(id: 0))
         XCTAssertNil(snapshot.element(at: ScreenPoint(x: 0, y: 0)))
     }
 
     // MARK: Failed and cut-off reads
 
-    func testLargelyFailedReads() {
-        let failing = window([])
-        failing.failsChildren = true
-        XCTAssertTrue(flatten(failing).isLargelyFailed)
+    func testAnyFailedOrCutOffReadMakesTheListIncomplete() {
+        let button = FakeNode("AXButton", title: "Play")
+        XCTAssertTrue(flatten(window([button])).isComplete)
+        XCTAssertTrue(flatten(nil).isComplete)
 
-        let good = (0..<30).map { FakeNode("AXButton", title: "b\($0)") }
-        let one = FakeNode("AXGroup")
-        one.failsChildren = true
-        let mostlyFine = flatten(window(good + [one]))
-        XCTAssertEqual(mostlyFine.failedReads, 1)
-        XCTAssertTrue(mostlyFine.isCutShort)
-        XCTAssertFalse(mostlyFine.isLargelyFailed)
-        XCTAssertFalse(flatten(window([FakeNode("AXButton", title: "only")])).isLargelyFailed)
-        XCTAssertFalse(flatten(nil).isLargelyFailed)
+        let noChildren = FakeNode("AXGroup")
+        noChildren.failsChildren = true
+        let noValue = FakeNode("AXStaticText")
+        noValue.failsValue = true
+        let unknown = FakeNode("AXGroup") { $0.isSubroleUnknown = true }
+        for node in [noChildren, noValue, unknown] {
+            XCTAssertFalse(flatten(window([button, node])).isComplete)
+        }
+        XCTAssertFalse(flatten(nil, focused: unknown).isComplete)
+
+        let two = window([button, FakeNode("AXButton", title: "Stop")])
+        let limits = [
+            TreeLimits(maxElements: 1), TreeLimits(maxVisited: 2), TreeLimits(maxDepth: 0), TreeLimits(maxChildren: 1),
+        ]
+        for limit in limits { XCTAssertFalse(flatten(two, limits: limit).isComplete, "\(limit)") }
+        XCTAssertTrue(flatten(two).isComplete)
     }
 
     func testCancellationStopsTheWalk() {
         let root = window([FakeNode("AXButton", title: "a")])
         let tree = ElementFlattener(now: { 0 }, isCancelled: { true }).flatten(window: root, focusedNode: nil)
         XCTAssertTrue(tree.elements.isEmpty)
-        XCTAssertTrue(tree.isLargelyFailed)
+        XCTAssertFalse(tree.isComplete)
         XCTAssertEqual(root.childReads, 0)
     }
 
@@ -415,7 +422,10 @@ final class FlattenerTests: XCTestCase {
         let main = window([FakeNode("AXButton", title: "Play")])
         let app = FakeNode("AXApplication", kids: [main, bar, context])
         let menus = ElementFlattener(now: { 0 }).openMenus(of: app, menuBar: bar)
-        XCTAssertEqual(flatten(main, extra: menus).elements.map(\.label), ["Copy", "Save", "Play"])
+        XCTAssertFalse(menus.isIncomplete)
+        XCTAssertEqual(flatten(main, extra: menus.nodes).elements.map(\.label), ["Copy", "Save", "Play"])
+        bar.failsChildren = true
+        XCTAssertTrue(ElementFlattener(now: { 0 }).openMenus(of: app, menuBar: bar).isIncomplete)
     }
 
     func testItemsOfAClosedSubmenuAreLeftOut() {
