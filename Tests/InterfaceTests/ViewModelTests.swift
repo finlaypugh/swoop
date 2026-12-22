@@ -1,4 +1,3 @@
-import SwoopDesign
 import SwoopShared
 import XCTest
 @testable import SwoopInterface

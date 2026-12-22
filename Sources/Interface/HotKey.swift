@@ -47,7 +47,7 @@ final class CarbonHotKey: HotKeyRegistering {
                 MainActor.assumeIsolated { owner.received(kind) }
                 return noErr
             },
-            events.count,
+            2,
             &events,
             Unmanaged.passUnretained(self).toOpaque(),
             &handler

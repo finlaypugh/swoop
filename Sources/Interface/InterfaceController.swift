@@ -91,7 +91,8 @@ public final class InterfaceController: AssistantPresenting {
         let center = NSWorkspace.shared.notificationCenter
         observers = [NSWorkspace.willSleepNotification, NSWorkspace.sessionDidResignActiveNotification].map { name in
             center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated { self?.cancelVoice() }
+                let owner = self
+                MainActor.assumeIsolated { owner?.cancelVoice() }
             }
         }
     }
