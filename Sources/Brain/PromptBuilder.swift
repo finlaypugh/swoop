@@ -63,7 +63,11 @@ enum PromptBuilder {
         var lines = [ScreenText.openingDelimiter]
         if let app = snapshot.app { lines.append("App: \"\(ScreenText.clean(app.name))\"") }
         if let title = snapshot.windowTitle { lines.append("Window: \"\(ScreenText.clean(title))\"") }
-        if !snapshot.isAccessibilityAvailable { lines.append("The element list is not available.") }
+        if !snapshot.isAccessibilityAvailable {
+            lines.append("The element list is not available.")
+        } else if !snapshot.isComplete {
+            lines.append("The element list is incomplete, so something on the screen may be missing from it.")
+        }
         if snapshot.isSecureInputActive { lines.append("Secure input is on, so typing is not possible.") }
         if let focused = snapshot.focused { lines.append("Focused: \(describe(focused))") }
         lines += snapshot.elements.prefix(maxElements).map { "- \(describe($0))" }

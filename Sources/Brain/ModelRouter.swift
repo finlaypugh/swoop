@@ -155,10 +155,9 @@ public struct ModelRouter: Sendable {
     private mutating func moveUp() {
         failures = 0
         // Start from the tier really in use, which may differ after a fallback. Never reaches Fable.
-        switch currentTier ?? autoTier {
-        case .haiku: autoTier = unavailable.contains(.sonnet) ? .opus : .sonnet
-        case .sonnet, .opus, .fable: autoTier = .opus
-        }
+        var next = (currentTier ?? autoTier).nextAutomaticTier
+        if let tier = next, unavailable.contains(tier) { next = tier.nextAutomaticTier }
+        autoTier = next ?? .opus
     }
 
     /// The tier itself if it works, or the nearest one that does. Fable is never a fallback.
