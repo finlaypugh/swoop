@@ -24,20 +24,24 @@ final class ConfirmationTests: XCTestCase {
 
     func testEarlyConfirmIsIgnoredButALaterOneWorks() {
         let gate = shownGate()
-        XCTAssertFalse(gate.accepts(.confirm, at: AnswerGate.confirmDelay - 0.01))
-        XCTAssertTrue(gate.accepts(.confirm, at: AnswerGate.confirmDelay))
+        XCTAssertFalse(gate.accepts(.confirm, at: -1), "made before the card was shown")
+        XCTAssertFalse(gate.accepts(.confirm, at: 0.4))
+        XCTAssertTrue(gate.accepts(.confirm, at: 0.6))
         XCTAssertFalse(AnswerGate().accepts(.confirm, at: 10), "not on screen yet")
     }
 
-    func testAppearingAgainDoesNotRestartTheDelay() {
+    func testShowingAgainRestartsTheDelayButKeepsTheAnswer() {
         let gate = shownGate()
-        gate.cardAppeared(at: 9.9)
-        XCTAssertTrue(gate.accepts(.confirm, at: 10))
+        gate.cardShown(at: 9.8)
+        XCTAssertFalse(gate.accepts(.confirm, at: 10))
+        XCTAssertTrue(gate.accepts(.confirm, at: 11))
+        gate.cardShown(at: 20)
+        XCTAssertFalse(gate.accepts(.confirm, at: 30))
     }
 
     private func shownGate() -> AnswerGate {
         let gate = AnswerGate()
-        gate.cardAppeared(at: 0)
+        gate.cardShown(at: 0)
         return gate
     }
 
@@ -55,14 +59,29 @@ final class ConfirmationTests: XCTestCase {
         XCTAssertNil(" \n\t\u{200B}".nilIfBlank)
         XCTAssertEqual(" Send ".nilIfBlank, "Send")
 
-        // A blank card is drawn with the fallback wording, so it is as big as one that spells it out.
-        let blank = NSHostingView(rootView: card(title: " ", detail: "", confirmTitle: "\n"))
-        let spelledOut = NSHostingView(rootView: card(
-            title: "Allow this action?",
-            detail: "Swoop did not say what this will do.",
-            confirmTitle: "Allow"
-        ))
-        XCTAssertEqual(blank.fittingSize, spelledOut.fittingSize)
+        for blank in ["", " \n", "\u{3164}", "\u{2800}\u{2800}", "\u{202E}\u{3164} "] {
+            let card = ConfirmationCard(
+                title: blank, detail: blank, confirmTitle: blank, cancelTitle: blank, isDestructive: true,
+                onConfirm: {}, onCancel: {}
+            )
+            XCTAssertEqual(card.wording.title, "Allow this action?")
+            XCTAssertEqual(card.wording.detail, "Swoop did not say what this will do.")
+            XCTAssertEqual(card.wording.confirmTitle, "Allow")
+            XCTAssertEqual(card.cancelTitle, "Cancel")
+        }
+    }
+
+    func testDirectionCharactersAreMarkedInAllText() {
+        for hidden in ["\u{061C}", "\u{200E}", "\u{200F}", "\u{202A}", "\u{202E}", "\u{2066}", "\u{2069}"] {
+            let text = "a\(hidden)b"
+            let card = ConfirmationCard(
+                title: text, detail: text, confirmTitle: text, cancelTitle: text, isDestructive: true,
+                onConfirm: {}, onCancel: {}
+            )
+            let shown = [card.wording.title, card.wording.detail, card.wording.confirmTitle, card.cancelTitle]
+            XCTAssertEqual(shown, Array(repeating: "a\u{FFFD}b", count: 4))
+        }
+        XCTAssertEqual("Café 日本 שלום 👩‍👧".markingDirectionControls, "Café 日本 שלום 👩‍👧")
     }
 
     // MARK: Keyboard
@@ -112,8 +131,7 @@ final class ConfirmationTests: XCTestCase {
     }
 
     func testClickingConfirmTwiceConfirmsOnce() {
-        let view = card()
-        let window = TestWindow(view, size: NSHostingView(rootView: view).fittingSize)
+        let window = fittedWindow(card())
         defer { window.close() }
         window.waitUntilConfirmWorks()
         clickConfirm(in: window)
@@ -125,9 +143,51 @@ final class ConfirmationTests: XCTestCase {
         XCTAssertEqual(cancelled, 0)
     }
 
+    func testAnEarlyClickIsIgnoredEvenWhenHandledLate() {
+        let start = ProcessInfo.processInfo.systemUptime
+        let window = fittedWindow(card())
+        defer { window.close() }
+        checkOnlyALateClickConfirms(in: window, shownAfter: start)
+    }
+
+    func testShowingTheWindowAgainRestartsTheDelay() {
+        let window = fittedWindow(card())
+        defer { window.close() }
+        window.waitUntilConfirmWorks()
+        let start = ProcessInfo.processInfo.systemUptime
+        window.becomeKey()
+        checkOnlyALateClickConfirms(in: window, shownAfter: start)
+    }
+
+    func testChangedTextRestartsTheDelay() {
+        let window = fittedWindow(card(requestID: 1))
+        defer { window.close() }
+        window.waitUntilConfirmWorks()
+        let start = ProcessInfo.processInfo.systemUptime
+        window.show(card(requestID: 1, detail: "Another one."))
+        checkOnlyALateClickConfirms(in: window, shownAfter: start)
+    }
+
+    /// The card was shown at `start` or later, so a click made 0.4 seconds after `start` is too early.
+    private func checkOnlyALateClickConfirms(
+        in window: TestWindow<ConfirmationCard>, shownAfter start: TimeInterval, line: UInt = #line
+    ) {
+        window.waitUntilConfirmWorks()
+        clickConfirm(in: window, at: start + 0.4)
+        window.settle()
+        XCTAssertEqual(confirmed, 0, line: line)
+        clickConfirm(in: window)
+        XCTAssertTrue(window.wait { self.confirmed == 1 }, window.state, line: line)
+        XCTAssertEqual(cancelled, 0, line: line)
+    }
+
+    private func fittedWindow(_ card: ConfirmationCard) -> TestWindow<ConfirmationCard> {
+        TestWindow(card, size: NSHostingView(rootView: card).fittingSize)
+    }
+
     /// The main action sits in the bottom right corner of the card.
-    private func clickConfirm<Content: View>(in window: TestWindow<Content>) {
-        window.click(fromRight: Spacing.large + 20, fromBottom: Spacing.large + 12)
+    private func clickConfirm(in window: TestWindow<ConfirmationCard>, at time: TimeInterval? = nil) {
+        window.click(fromRight: Spacing.large + 20, fromBottom: Spacing.large + 12, at: time)
     }
 
     func testEscapeCancelsOnce() {
@@ -141,14 +201,41 @@ final class ConfirmationTests: XCTestCase {
         XCTAssertEqual(confirmed, 0)
     }
 
-    /// The same view shows a second request: it must accept a new answer and must not confirm early.
+    /// The same view shows a second request: it accepts a new answer, but not an early Confirm.
     func testANewRequestStartsAgain() {
-        let window = TestWindow(card(requestID: 1))
+        let window = fittedWindow(card(requestID: 1))
         defer { window.close() }
         window.press(.escape)
         XCTAssertTrue(window.wait { self.cancelled == 1 }, window.state)
 
+        cancelled = 0
+        let start = ProcessInfo.processInfo.systemUptime
         window.show(card(requestID: 2))
+        checkOnlyALateClickConfirms(in: window, shownAfter: start)
+    }
+
+    func testARequestKeepsItsAnswerWhenItsTextChanges() {
+        let window = fittedWindow(card(requestID: 1))
+        defer { window.close() }
+        window.press(.escape)
+        XCTAssertTrue(window.wait { self.cancelled == 1 }, window.state)
+
+        window.show(card(requestID: 1, detail: "Another one."))
+        window.waitUntilConfirmWorks()
+        clickConfirm(in: window)
+        window.press(.escape)
+        window.settle()
+        XCTAssertEqual(confirmed, 0)
+        XCTAssertEqual(cancelled, 1)
+    }
+
+    func testWithoutAnIDNewTextIsANewRequest() {
+        let window = fittedWindow(card())
+        defer { window.close() }
+        window.press(.escape)
+        XCTAssertTrue(window.wait { self.cancelled == 1 }, window.state)
+
+        window.show(card(detail: "Another one."))
         window.settle()
         window.press(.escape)
         XCTAssertTrue(window.wait { self.cancelled == 2 }, window.state)

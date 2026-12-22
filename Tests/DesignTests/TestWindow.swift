@@ -36,9 +36,13 @@ final class TestWindow<Content: View> {
         window.makeKeyAndOrderFront(nil)
         host.layoutSubtreeIfNeeded()
         settle()
-        // Sends the "became key" notifications that the system only sends to the active app's window.
-        window.becomeKey()
+        becomeKey()
         settle()
+    }
+
+    /// Sends the "became key" notification that the system only sends to the active app's window.
+    func becomeKey() {
+        window.becomeKey()
     }
 
     /// The pressed keys that no view or shortcut handled, oldest first.
@@ -98,20 +102,30 @@ final class TestWindow<Content: View> {
         window.sendEvent(up)
     }
 
-    /// Clicks at a point measured from the bottom right corner of the content.
-    func click(fromRight x: CGFloat, fromBottom y: CGFloat) {
+    /// Clicks at a point measured from the bottom right corner of the content. The events go through the
+    /// app's own queue, so that they are its current event while they are handled.
+    /// - Parameter time: When the click was made, if not now.
+    func click(fromRight x: CGFloat, fromBottom y: CGFloat, at time: TimeInterval? = nil) {
         for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
-            guard let event = NSEvent.mouseEvent(
+            guard let made = NSEvent.mouseEvent(
                 with: type,
                 location: CGPoint(x: host.bounds.width - x, y: y),
                 modifierFlags: [],
-                timestamp: ProcessInfo.processInfo.systemUptime,
+                timestamp: time ?? ProcessInfo.processInfo.systemUptime,
                 windowNumber: window.windowNumber,
                 context: nil,
                 eventNumber: 0,
                 clickCount: 1,
                 pressure: type == .leftMouseDown ? 1 : 0
             ) else { preconditionFailure("could not make a click event") }
+            let app = NSApplication.shared
+            app.postEvent(made, atStart: true)
+            guard let event = app.nextEvent(
+                matching: NSEvent.EventTypeMask(rawValue: 1 << UInt64(type.rawValue)),
+                until: Date().addingTimeInterval(1),
+                inMode: .default,
+                dequeue: true
+            ) else { preconditionFailure("the click event did not arrive") }
             window.sendEvent(event)
             run(for: 0.02)
         }
