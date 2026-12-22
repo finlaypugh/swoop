@@ -58,7 +58,9 @@ public enum StepDecision: Equatable, Sendable {
 /// Two snapshots matter. `seen` is the one sent to the model for this reply (with `image`): element numbers and pixels
 /// only mean something there. `now` is taken right before the call: safety is judged on it. A click, or a scroll at a
 /// place, runs only if the same thing is still in the same place. Typing and keys go wherever the focus is now, but
-/// only in the app the model saw, unless this reply itself changed the app.
+/// only in the app the model saw, or in the one this reply itself opened.
+///
+/// Call `beginReply` when a new reply from the model starts.
 public final class StepGate {
     public private(set) var budget: TaskBudget
     /// The rules behind the last refusal or question, for logs, most important first. Empty when no rule was involved.
@@ -67,12 +69,14 @@ public final class StepGate {
 
     private let clock: () -> ContinuousClock.Instant
     private var pending: Pending?
-    /// The screen the current reply was based on, and whether a step of that reply may have changed the front app.
+    /// The screen the current reply was based on, and the app that reply opened last, if any.
     private var replySeen: ScreenSnapshot?
-    private var mayHaveSwitched = false
+    private var opened: String?
 
     /// How long a question can be answered.
     static let answerTime = Duration.seconds(180)
+    /// The same when neither the elements nor the window title can show that the screen has changed.
+    static let blindAnswerTime = Duration.seconds(10)
     private static let changed = "The screen has changed, so nothing was done."
 
     /// `clock` is only there for tests.
@@ -81,13 +85,21 @@ public final class StepGate {
         self.clock = clock
     }
 
+    /// Call when a new reply from the model starts, before checking its commands. What an earlier reply opened no longer
+    /// counts, and its open question is closed.
+    public func beginReply() {
+        replySeen = nil
+        opened = nil
+        pending = nil
+    }
+
     /// Checks a command from the model.
     public func check(
         _ command: ModelCommand, seen: ScreenSnapshot, image: ScreenImage?, now: ScreenSnapshot
     ) -> StepDecision {
         if seen != replySeen {
             replySeen = seen
-            mayHaveSwitched = false
+            opened = nil
         }
         guard case let .action(action, hint) = command else {
             pending = nil
@@ -139,8 +151,8 @@ public final class StepGate {
                     return refuse([], Self.changed)
                 }
                 (action, resolved) = current
-            } else if Self.usesKeyboard(action), seen.app != now.app, !mayHaveSwitched {
-                return refuse([], "Another app has come to the front, so nothing was typed.")
+            } else if Self.usesKeyboard(action), !isExpected(now, after: seen) {
+                return refuse([], "The app in front is not the one this was meant for, so nothing was typed.")
             }
         }
         let judgement = SafetyPolicy.judge(action, resolved: resolved, snapshot: now, riskHint: riskHint)
@@ -150,7 +162,7 @@ public final class StepGate {
         if scene.needsApp, now.knownApp == nil {
             return refuse(questions.map { $0.rule }, "Swoop cannot tell which app is in front.")
         }
-        guard let first = questions.first else { return run(action, resolved) }
+        guard let first = questions.first else { return run(action, resolved, isFromModel: seen != nil) }
 
         lastRules = Self.unique(questions.map { $0.rule })
         let point = Self.point(of: resolved)
@@ -158,15 +170,16 @@ public final class StepGate {
         let request = ConfirmationRequest(
             title: title + "?", detail: detail(questions, action), confirmLabel: Self.confirmLabel(first.rule)
         )
+        let isBlind = scene.needsApp && !now.isAccessibilityAvailable && ScreenText.clean(now.windowTitle ?? "").isEmpty
         pending = Pending(
             id: request.id, action: action, resolved: resolved, riskHint: riskHint, questions: questions, scene: scene,
-            expires: clock().advanced(by: Self.answerTime)
+            isFromModel: seen != nil, expires: clock().advanced(by: isBlind ? Self.blindAnswerTime : Self.answerTime)
         )
         return .needsConfirmation(request, point.map { StepMarker(point: $0, label: title) })
     }
 
     /// Call with the user's answer and a fresh snapshot. Runs the action only if the answer is yes, the question is the
-    /// latest one and at most three minutes old, nothing new is worrying about it, and the front app, the window and the
+    /// latest one and at most three minutes old (ten seconds when Swoop is blind to changes), nothing new is worrying about it, and the front app, the window and the
     /// target are still what they were when it was asked. Each question works once.
     public func confirm(_ id: UUID, approved: Bool, now: ScreenSnapshot) -> StepDecision {
         guard let asked = pending, asked.id == id else { return .refused(reason: "That question is no longer open.") }
@@ -176,30 +189,40 @@ public final class StepGate {
         guard clock() <= asked.expires else { return .refused(reason: "The question was open for too long, so nothing was done.") }
         guard let (action, resolved) = Self.refind(asked.action, asked.resolved, from: asked.scene, in: now, afterQuestion: true)
         else { return refuse([], Self.changed) }
-        // What is written in the boxes is what would be sent, so it must be what the user saw.
+        // What is written, chosen and charged is what the user agreed to, so it must be what they saw.
         let sends: Set<SafetyRule> = [.sending, .paying, .submitting]
-        if asked.scene.needsApp, asked.questions.contains(where: { sends.contains($0.rule) }),
-           asked.scene.written != Scene(action, resolved, now).written {
-            return refuse([], "The text on the screen has changed since the question, so nothing was done.")
+        let rules = Set(asked.questions.map { $0.rule })
+        if asked.scene.needsApp, !rules.isDisjoint(with: sends) {
+            let current = Scene(action, resolved, now)
+            if asked.scene.written != current.written || (rules.contains(.paying) && asked.scene.numbers != current.numbers) {
+                return refuse([], "The text on the screen has changed since the question, so nothing was done.")
+            }
         }
         let judgement = SafetyPolicy.judge(action, resolved: resolved, snapshot: now, riskHint: asked.riskHint)
         if let blocked = judgement.blocked { return refuse([blocked.rule], blocked.reason) }
         // The user agreed to what was asked, not to anything new.
         let new = judgement.questions.filter { !asked.questions.contains($0) }
         guard new.isEmpty else { return refuse(new.map { $0.rule }, Self.changed) }
-        return run(action, resolved)
+        return run(action, resolved, isFromModel: asked.isFromModel)
     }
 
-    private func run(_ action: Action, _ resolved: ResolvedAction) -> StepDecision {
-        switch action {
-        case .click, .openApp, .quitApp:
-            mayHaveSwitched = true
-        case let .key(stroke):
-            if stroke.modifiers.contains(.command) { mayHaveSwitched = true }
-        case .type, .scroll, .wait:
-            break
-        }
+    private func run(_ action: Action, _ resolved: ResolvedAction, isFromModel: Bool) -> StepDecision {
+        if isFromModel, case let .openApp(name) = action { opened = name }
         return .run(resolved)
+    }
+
+    /// True when the front app is the one this reply opened or, if it opened none, the one the model saw. After anything
+    /// else that brings another app forward, the model has to look again.
+    private func isExpected(_ now: ScreenSnapshot, after seen: ScreenSnapshot) -> Bool {
+        guard let opened else { return now.app == seen.app }
+        guard let app = now.app else { return false }
+        if app.bundleID.lowercased() == opened.lowercased() { return true }
+        let name = opened.lowercased().hasSuffix(".app") ? String(opened.dropLast(4)) : opened
+        func bare(_ text: String) -> String { ScreenText.clean(text).lowercased().filter { !$0.isWhitespace } }
+        // "Chrome" opens "Google Chrome".
+        let words = Set(ScreenText.clean(app.name).lowercased().split(separator: " "))
+        let wanted = Set(ScreenText.clean(name).lowercased().split(separator: " "))
+        return !wanted.isEmpty && (bare(app.name) == bare(name) || wanted.isSubset(of: words))
     }
 
     private func refuse(_ rules: [SafetyRule], _ reason: String) -> StepDecision {
@@ -253,8 +276,8 @@ public final class StepGate {
         case .tab: notes.append("The text ends with a tab, which moves to another box.")
         case .plain, .goesOn: break
         }
-        // Emoji use joiners and variation selectors; anything else unseen is worth a warning.
-        if text.unicodeScalars.contains(where: { $0.properties.generalCategory == .format && $0 != "\u{200D}" }) {
+        // Other unseen characters are refused; these are allowed but show nothing.
+        if text.unicodeScalars.contains(where: { $0 == "\u{200C}" || $0 == "\u{2800}" }) {
             notes.append("The text has characters in it that cannot be seen.")
         }
         return notes.joined(separator: " ") + "\n\nText: " + text
@@ -277,6 +300,7 @@ public final class StepGate {
         let riskHint: RiskKind?
         let questions: [Concern]
         let scene: Scene
+        let isFromModel: Bool
         let expires: ContinuousClock.Instant
     }
 
@@ -288,8 +312,10 @@ public final class StepGate {
         let target: UIElement?
         /// What a click would press, or what has the keyboard focus.
         let elements: [UIElement]
-        /// What is written in the text boxes.
-        let written: [String?]
+        /// What is written in the text boxes and headings, how each option is set, and every price.
+        let written: [String]
+        /// Every other text with a number in it, such as an amount without a currency sign. Clock times are left out.
+        let numbers: [String]
         /// False for actions that do not depend on what is in front, such as quitting an app by name.
         let needsApp: Bool
 
@@ -297,8 +323,21 @@ public final class StepGate {
             app = snapshot.app
             windowTitle = snapshot.windowTitle
             isAccessibilityAvailable = snapshot.isAccessibilityAvailable
-            written = (snapshot.elements + (snapshot.focused.map { [$0] } ?? []))
-                .filter { Roles.textEntry.contains($0.role) }.map { $0.value }
+            var written: [String] = []
+            var numbers: [String] = []
+            for element in snapshot.elements + (snapshot.focused.map { [$0] } ?? []) {
+                let text = element.label + "\n" + (element.value ?? "")
+                if Roles.textEntry.contains(element.role) {
+                    written.append(element.value ?? "")
+                } else if Roles.choice.contains(element.role) || element.role == "AXHeading"
+                    || text.unicodeScalars.contains(where: { $0.properties.generalCategory == .currencySymbol }) {
+                    written.append(text)
+                } else if !text.contains(":"), text.contains(where: { $0.isNumber }) {
+                    numbers.append(text)
+                }
+            }
+            self.written = written
+            self.numbers = numbers
             switch resolved {
             case let .click(point, _, _), let .scroll(_, _, point?):
                 let target = action.target?.element(in: snapshot)
@@ -307,7 +346,11 @@ public final class StepGate {
                 needsApp = true
             case .type, .key:
                 target = nil
-                elements = snapshot.focused.map { [$0] } ?? []
+                // Space presses the control that has the focus, and whatever is on it.
+                elements = snapshot.focused.map { focused -> [UIElement] in
+                    guard case .key = resolved, Roles.pressable.contains(focused.role) else { return [focused] }
+                    return SafetyPolicy.touched(at: focused.frame.center, target: focused, snapshot: snapshot)
+                } ?? []
                 needsApp = true
             case .scroll(_, _, nil), .openApp, .quitApp, .wait:
                 target = nil

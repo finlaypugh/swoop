@@ -3,7 +3,8 @@ import Foundation
 /// Text from the screen reduced to plain lowercase words, so that look-alike letters, invisible characters, odd
 /// spacing and capitals cannot hide a risky word.
 ///
-/// Anything that cannot be read as A-Z, digits, punctuation or a well-known symbol makes the text unreadable. The
+/// Anything that cannot be read as A-Z, digits, punctuation or a well-known symbol makes the text unreadable. So does
+/// any Greek, Cyrillic or Armenian letter, even one that is also read as the A-Z letter it looks like. The
 /// safety checks ask about unreadable text on whatever they press or type into.
 struct PlainText {
     /// Different ways of splitting the text into words, each word as its `skeleton`.
@@ -31,13 +32,15 @@ struct PlainText {
         for scalar in start.decomposedStringWithCompatibilityMapping.unicodeScalars {
             let category = scalar.properties.generalCategory
             if category == .currencySymbol { price = true }
-            if scalar == "'" || scalar == "\u{2019}" || scalar == "\u{02BC}" { continue }
-            if scalar.isASCII {
+            if Self.apostrophes.contains(scalar) {
+                clean += "'"
+            } else if scalar.isASCII {
                 clean.unicodeScalars.append(category == .control ? " " : scalar)
             } else if [.nonspacingMark, .enclosingMark, .format].contains(category) {
                 continue
             } else if let letter = LookAlikes.latin(for: scalar) {
                 clean += letter
+                if LookAlikes.isOtherAlphabet(scalar) { readable = false }
             } else {
                 if !Self.isPlainSign(scalar, category) { readable = false }
                 clean += " "
@@ -45,11 +48,14 @@ struct PlainText {
         }
 
         // Digits and signs may stand for letters ("S3nd", "$end") or simply sit next to a word ("Buy!", "Send2").
+        // An apostrophe may sit inside a word ("Don't") or join two ("S'abonner").
+        let apart = clean
+        clean = apart.replacingOccurrences(of: "'", with: "")
         let signsAsLetters = clean.replacingOccurrences(of: "$", with: "s").replacingOccurrences(of: "@", with: "a")
             .replacingOccurrences(of: "!", with: "l").replacingOccurrences(of: "|", with: "l")
         let withoutDigits = String(clean.map { $0.isNumber ? " " : $0 })
         var split: [[String]] = []
-        for text in [clean, signsAsLetters, withoutDigits] {
+        for text in [clean, signsAsLetters, withoutDigits, apart] {
             for words in [Self.words(text, splitCapitals: false), Self.words(text, splitCapitals: true)] {
                 for reading in [words, Self.joinSpacedLetters(words)] where !split.contains(reading) {
                     split.append(reading)
@@ -65,7 +71,11 @@ struct PlainText {
 
     /// The word with letters and digits that are easily mixed up made the same: i, l and 1, o and 0, rn and m.
     /// Both sides of every comparison go through this, so any mixture of tricks in one word is seen through.
+    /// Plain numbers stay numbers: "5311" is not "sell" and "800K" is not "book".
     static func skeleton(_ word: String) -> String {
+        let digits = word.filter { $0.isNumber }.count
+        let isShortened = digits >= 3 && digits == word.count - 1 && (word.last.map { "kmbKMB".contains($0) } ?? false)
+        if digits == word.count || isShortened { return word.lowercased() }
         var result = ""
         for character in word.lowercased() {
             switch character {
@@ -91,6 +101,11 @@ struct PlainText {
     /// True when the whole text is one of the words.
     func isWord(in words: WordSet) -> Bool {
         squashed.contains { words.skeletons.contains($0) }
+    }
+
+    /// True when any reading starts with one of the words.
+    func startsWithWord(in words: WordSet) -> Bool {
+        readings.contains { reading in reading.first.map { words.skeletons.contains($0) } ?? false }
     }
 
     /// True when any single word holds these letters, as "newpassword2" holds "passw".
@@ -123,6 +138,8 @@ struct PlainText {
             return plainSymbols.contains(scalar)
         }
     }
+
+    private static let apostrophes: Set<Unicode.Scalar> = ["'", "\u{2018}", "\u{2019}", "\u{02BC}"]
 
     private static let plainSymbols = Set(
         ("\u{2190}\u{2191}\u{2192}\u{2193}\u{2194}\u{2318}\u{2303}\u{2325}\u{21E7}\u{00D7}\u{00F7}\u{2212}\u{00B1}\u{2264}\u{2265}"
@@ -205,6 +222,9 @@ enum LookAlikes {
         }
         return nil
     }
+
+    /// Greek, Cyrillic and Armenian letters. A word may be made of nothing but look-alikes and still be a real word there.
+    static func isOtherAlphabet(_ scalar: Unicode.Scalar) -> Bool { (0x0370...0x058F).contains(scalar.value) }
 
     private static let table: [Unicode.Scalar: String] = {
         // Each pair: look-alikes, then the letters they stand for, in the same order.

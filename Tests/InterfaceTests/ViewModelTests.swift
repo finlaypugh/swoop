@@ -60,11 +60,11 @@ final class ViewModelTests: XCTestCase {
         XCTAssertTrue(rig.ui.isShowingConfirmation)
         XCTAssertEqual(rig.windows.confirmation, request)
 
-        rig.model.answer(UUID(), approved: true)
+        rig.model.answer(exampleRequest(), approved: true)
         XCTAssertEqual(rig.delegate.calls, [])
 
-        rig.model.answer(request.id, approved: true)
-        rig.model.answer(request.id, approved: true)
+        rig.model.answer(request, approved: true)
+        rig.model.answer(request, approved: true)
         rig.ui.show(status: .awaitingConfirmation(request))
         XCTAssertEqual(rig.delegate.calls, ["confirm true"])
         XCTAssertNil(rig.windows.confirmation)

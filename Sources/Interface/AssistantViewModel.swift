@@ -130,7 +130,7 @@ public final class AssistantViewModel {
 
     /// Refuses the question on screen, if there is one.
     func refuseConfirmation() {
-        if let request = pendingConfirmation { answer(request.id, approved: false) }
+        if let request = pendingConfirmation { answer(request, approved: false) }
     }
 
     // MARK: Notices
@@ -159,8 +159,9 @@ public final class AssistantViewModel {
         case .off:
             (isListening, isFinishing, heard) = (false, false, "")
         case .listening(let words):
+            // Only at the start: a notice that arrives while listening must stay to be seen.
+            if !isListening { passingNotice = nil }
             (isListening, isFinishing, heard) = (true, false, words)
-            passingNotice = nil
         case .finishing:
             (isListening, isFinishing) = (false, true)
         }
@@ -241,16 +242,17 @@ public final class AssistantViewModel {
         host?.dismissCommandBar()
     }
 
-    /// Answers the confirmation on screen. Stale and repeated answers are ignored.
-    func answer(_ id: ConfirmationRequest.ID, approved: Bool) {
-        guard let request = pendingConfirmation, request.id == id else { return }
+    /// Answers the confirmation on screen. Stale and repeated answers are ignored, and so is an answer to other
+    /// wording under the same id.
+    func answer(_ request: ConfirmationRequest, approved: Bool) {
+        guard request == pendingConfirmation else { return }
         // The card goes first and the command bar gives up the keyboard, so the target app has it back
         // before anything runs.
         setConfirmation(nil)
         host?.releaseKeyboard()
         guard let delegate = readyDelegate() else { return }
         answered = request
-        delegate.confirm(id, approved: approved)
+        delegate.confirm(request.id, approved: approved)
     }
 
     func stop() {

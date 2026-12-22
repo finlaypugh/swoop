@@ -191,7 +191,55 @@ final class VoiceSafetyTests: XCTestCase {
         XCTAssertEqual(rig.windows.announced, ["Example result"])
     }
 
+    func testANoticeWhileListeningIsKeptAndReadOutAfterwards() async {
+        let rig = Rig()
+        rig.ui.showAvailableModels([.haiku, .opus])
+        rig.model.setModelChoice(.fixed(.opus))
+        rig.speech.isFinal = false
+        await rig.hold()
+        rig.ui.showAvailableModels([.haiku])
+        rig.ui.show(status: .finished("Example result"))
+        rig.model.notify("Example notice")
+        rig.speech.partial("open the")
+        XCTAssertEqual(rig.model.notice, "Example notice")
+        XCTAssertEqual(rig.windows.announced, [])
+        await rig.letGo()
+        XCTAssertEqual(rig.windows.announced.count, 2)
+        let held = rig.windows.announced.first ?? ""
+        for part in ["Opus", "Example result", "Example notice"] { XCTAssertTrue(held.contains(part), part) }
+        XCTAssertEqual(rig.windows.announced.last, VoiceSession.unfinishedNotice)
+    }
+
     // MARK: Apple Speech, without a microphone
+
+    func testWordsDroppedAfterAPauseAreKeptAndNotFinal() async {
+        for (before, after) in [("don't delete the drafts", "archive them"), ("don't", "delete the drafts")] {
+            let transcript = Transcript()
+            let start = ContinuousClock.now
+            _ = transcript.apply(.recognised(text: before, isFinal: false, failed: false), at: start)
+            let event = transcript.apply(
+                .recognised(text: after, isFinal: false, failed: false), at: start + .seconds(3)
+            )
+            XCTAssertEqual(event, .partial(before + " " + after))
+            _ = transcript.apply(.recognised(text: after, isFinal: true, failed: false), at: start + .seconds(4))
+            let result = await transcript.result(timeout: .milliseconds(10))
+            XCTAssertEqual(result, SpokenText(text: before + " " + after, isFinal: false))
+        }
+    }
+
+    func testTellingANewStartFromACorrection() {
+        func startsAgain(_ old: String, _ new: String, afterPause: Bool = false) -> Bool {
+            Transcript.startsAgain(new, after: old, afterPause: afterPause)
+        }
+        XCTAssertTrue(startsAgain("don't delete the drafts", "archive"))
+        XCTAssertTrue(startsAgain("don't delete", "archive them"))
+        XCTAssertTrue(startsAgain("delete a and keep the others", "delete b", afterPause: true))
+        XCTAssertFalse(startsAgain("", "open"))
+        XCTAssertFalse(startsAgain("oh", "open"))
+        XCTAssertFalse(startsAgain("open the", "Open the example"))
+        XCTAssertFalse(startsAgain("open the example", "Open the example app.", afterPause: true))
+        XCTAssertFalse(startsAgain("open the example up", "Open the example app", afterPause: true))
+    }
 
     func testRecognitionMustStayOnThisMac() {
         XCTAssertTrue(AppleSpeechRecognizer.makeRequest().requiresOnDeviceRecognition)

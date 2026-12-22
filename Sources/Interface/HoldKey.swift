@@ -29,7 +29,8 @@ public struct HoldKey: Equatable, Sendable {
 /// Tells the talk key apart from other keyboard input, so that using it does not count as interrupting a task.
 ///
 /// Give it every keyboard event from the user, in order, for as long as Swoop runs. After a press of the talk
-/// key, its key-up belongs to it, and so do the modifier changes until all its modifiers are up.
+/// key, its repeats and key-up belong to it, even if some modifiers were let go first, and so do the modifier
+/// changes until all its modifiers are up.
 ///
 /// Modifiers pressed before the key do count as input, on purpose: nobody can know yet what they are for, and
 /// a held modifier would change what Swoop types. The talk key starts nothing during a task anyway.
@@ -53,6 +54,7 @@ public struct HoldKeyFilter: Sendable {
     public mutating func isHoldKey(_ event: Event) -> Bool {
         switch event {
         case .keyDown(let keyCode, let modifiers):
+            if isKeyDown, keyCode == holdKey.keyCode, modifiers.isSubset(of: holdKey.modifiers) { return true }
             guard holdKey.matches(keyCode: keyCode, modifiers: modifiers) else { return false }
             isKeyDown = true
             hasModifiersDown = true

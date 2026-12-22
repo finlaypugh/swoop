@@ -16,7 +16,9 @@ public enum ActionDescriber {
         case let .type(text):
             return describeTyping(text, snapshot)
         case let .key(stroke):
-            return "Press \(keyName(stroke))"
+            let press = "Press \(keyName(stroke))"
+            guard stroke.key == "space", let focused = snapshot.focused, Roles.pressable.contains(focused.role) else { return press }
+            return "\(press) on \(quoted(focused.label))"
         case let .scroll(direction, _, _):
             return "Scroll \(direction.rawValue)"
         case let .openApp(name):
@@ -38,8 +40,14 @@ public enum ActionDescriber {
     private static func name(of target: ClickTarget, _ snapshot: ScreenSnapshot, _ point: ScreenPoint?) -> String {
         switch target {
         case .element:
-            let label = ScreenText.clean(target.element(in: snapshot)?.label ?? "", limit: longestLabel)
-            return label.isEmpty ? "an item with no label" : "\u{201C}\(label)\u{201D}"
+            let chosen = target.element(in: snapshot)
+            let name = quoted(chosen?.label ?? "")
+            // A button on top of the chosen row is what the click really presses.
+            guard let point, let chosen, !Roles.pressable.contains(chosen.role),
+                  let button = SafetyPolicy.touched(at: point, target: chosen, snapshot: snapshot).first(where: {
+                      Roles.pressable.contains($0.role) && $0.frame.contains(point)
+                  }) else { return name }
+            return "\(quoted(button.label)) on \(name)"
         case let .imagePoint(_, _, label):
             let said = "\u{201C}\(ScreenText.clean(label, limit: longestLabel))\u{201D}"
             guard let point, let found = SafetyPolicy.touched(at: point, target: nil, snapshot: snapshot)
@@ -50,6 +58,11 @@ public enum ActionDescriber {
             let seen = "\u{201C}\(ScreenText.clean(found.label, limit: longestLabel))\u{201D}"
             return seen == said ? seen : "\(seen) (the model calls it \(said))"
         }
+    }
+
+    private static func quoted(_ label: String) -> String {
+        let label = ScreenText.clean(label, limit: longestLabel)
+        return label.isEmpty ? "an item with no label" : "\u{201C}\(label)\u{201D}"
     }
 
     private static func keyName(_ stroke: KeyStroke) -> String {
