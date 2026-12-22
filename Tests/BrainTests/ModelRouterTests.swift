@@ -13,6 +13,7 @@ final class ModelRouterTests: XCTestCase {
             (Array(repeating: "word", count: 31).joined(separator: " "), .sonnet),
             ("open the research folder", .haiku),
             ("open Mail and research trains", .opus),
+            ("help figure out this form", .opus),
             ("figure out why this will not print", .opus),
             ("compare these two tables", .opus),
         ]
@@ -80,6 +81,7 @@ final class ModelRouterTests: XCTestCase {
             ("open Safari and use fable please", .fable, "open Safari"),
             ("open Safari with the opus model.", .opus, "open Safari"),
             ("use opus for this document: fix typos", .opus, "for this document: fix typos"),
+            ("use opus figure out why this fails", .opus, "figure out why this fails"),
             ("use opus 4.5 to clean up", .opus, "clean up"),
             ("write a poem, use the haiku model", .haiku, "write a poem"),
             ("write a letter, use sonnet", .sonnet, "write a letter"),

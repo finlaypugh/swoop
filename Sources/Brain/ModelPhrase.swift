@@ -33,7 +33,9 @@ public enum ModelPhrase {
     /// Words that can start a request straight after a model name. Any other word means the name was not a model.
     private static let verbs = "(?:for|open|close|quit|click|press|tap|type|write|enter|fill|scroll|go|find|search|look"
         + "|play|pause|make|create|add|set|change|rename|move|copy|paste|delete|remove|select|send|reply|show|tell"
-        + "|check|read|fix|help|clean|tidy|sort|turn|start|stop|save|print|summari[sz]e|explain|what|why|how|where)"
+        + "|check|read|fix|help|clean|tidy|sort|turn|start|stop|save|print|summari[sz]e|explain"
+        + "|figure|work\\s+out|debug|troubleshoot|investigate|analy[sz]e|compare|research|plan|reorgani[sz]e|think"
+        + "|what|why|how|where)"
 
     private static let auto = regex(
         opening + "(?:use|switch\\s+to)\\s+auto(?:matic)?(?:\\s+(?:model|mode))?(?:\\s+please)?\\s*[.!]?\\s*$"

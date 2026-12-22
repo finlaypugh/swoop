@@ -172,7 +172,7 @@ public struct ModelRouter: Sendable {
             return regex?.numberOfMatches(in: request, range: NSRange(request.startIndex..., in: request)) ?? 0
         }
         // Only as the verb of a request: "research this", not "open the research folder".
-        let hard = "(?:^\\s*|[,.;:!?]\\s*|\\b(?:and|then|please|to|you|me)\\s+)"
+        let hard = "(?:^\\s*|[,.;:!?]\\s*|\\b(?:and|then|please|to|you|me|help)\\s+)"
             + "(?:figure\\s+out|work\\s+out|debug|troubleshoot|investigate|analy[sz]e|compare|research"
             + "|plan\\s+(?:a|an|my|the|out)|reorgani[sz]e|think\\s+hard)\\b"
         if count(hard) > 0 { return .opus }
