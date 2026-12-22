@@ -41,28 +41,29 @@ final class LineQueue: @unchecked Sendable {
 
     /// Ends the queue with an error and drops unread lines.
     func fail(_ error: Error) {
-        stop(error, evenIfEnded: false)
+        cut(error, evenIfEnded: false)?()
     }
 
     /// Ends the queue now and drops unread lines, even if the reply was complete.
-    /// True if the reader had not been given everything.
-    @discardableResult
-    func cancel() -> Bool {
-        stop(CancellationError(), evenIfEnded: true)
+    func cancel() {
+        cut(CancellationError(), evenIfEnded: true)?()
     }
 
-    @discardableResult
-    private func stop(_ error: Error, evenIfEnded: Bool) -> Bool {
-        let (changed, waiting): (Bool, CheckedContinuation<String?, Error>?) = lock.withLock {
-            guard ending == nil || (evenIfEnded && !lines.isEmpty) else { return (false, nil) }
+    /// Ends the queue and drops unread lines, without waking the reader. Returns the work that wakes it, to be run after
+    /// every lock is released. Nil if the reader had already been given everything, or a failure came too late.
+    func cut(_ error: Error, evenIfEnded: Bool) -> (@Sendable () -> Void)? {
+        lock.withLock {
+            guard ending == nil || (evenIfEnded && !lines.isEmpty) else { return nil }
             lines.removeAll()
             ending = .failure(error)
-            defer { waiter = nil }
-            return (true, waiter)
+            let waiting = waiter
+            waiter = nil
+            return { waiting?.resume(throwing: error) }
         }
-        waiting?.resume(throwing: error)
-        return changed
     }
+
+    /// True while the reader is waiting for a line.
+    var isAwaited: Bool { lock.withLock { waiter != nil } }
 
     /// The next line, or nil at the end.
     func next() async throws -> String? {

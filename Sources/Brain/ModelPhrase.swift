@@ -29,7 +29,7 @@ public enum ModelPhrase {
 
     /// A model name, with a version number if one was said.
     private static let name = "(?:the\\s+|claude\\s+)*(haiku|sonnet|opus|fable)(?![\\w'\u{2019}-])(?:\\s+\\d+(?:\\.\\d+)*)?"
-    private static let opening = "^\\s*(?:(?:hey|ok|okay)\\s+swoop[,.!]?\\s+|please\\s+)*"
+    private static let opening = "^\\s*(?:(?:(?:hey|ok|okay)\\s+)?swoop[,.!]?\\s+|please\\s+)*"
     /// Words that can start a request straight after a model name. Any other word means the name was not a model.
     private static let verbs = "(?:for|open|close|quit|click|press|tap|type|write|enter|fill|scroll|go|find|search|look"
         + "|play|pause|make|create|add|set|change|rename|move|copy|paste|delete|remove|select|send|reply|show|tell"
@@ -54,6 +54,11 @@ public enum ModelPhrase {
     private static let literary = regex(
         "\\b(?:poems?|poetry|verses?|rhymes?|stor(?:y|ies)|lyrics?|limericks?|literary)\\b"
     )
+
+    /// True for "use opus for this": the model is meant for one task only.
+    static func isForOneTask(_ text: String) -> Bool {
+        text.range(of: "\\bfor\\s+(?:this|that)\\b", options: [.regularExpression, .caseInsensitive]) != nil
+    }
 
     private static func regex(_ pattern: String) -> NSRegularExpression? {
         try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive])

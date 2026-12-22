@@ -16,7 +16,7 @@ final class StreamParserTests: XCTestCase {
         XCTAssertEqual(parser.feed(Data(Fixture.delta("md\":\"done\"}").utf8)), [])
         XCTAssertEqual(parser.feed(Data(Fixture.blockStop.utf8)), [], "it may be cut off")
         XCTAssertEqual(parser.feed(Data(Fixture.stop("end_turn").utf8)), [.line("{\"cmd\":\"done\"}")])
-        XCTAssertEqual(parser.feed(Data(Fixture.result().utf8)), [.finished])
+        XCTAssertEqual(parser.feed(Data(Fixture.result("{\"cmd\":\"done\"}").utf8)), [.finished])
     }
 
     func testManyLinesInOneDelta() {
@@ -123,6 +123,15 @@ final class StreamParserTests: XCTestCase {
     func testResultThatDiffersFromTheStreamFails() {
         let begun = Fixture.start + Fixture.blockStart + Fixture.delta("a\nb") + Fixture.blockStop
         XCTAssertEqual(parse(begun + Fixture.result("a\nb\nc")), [.line("a"), .failed(.replyRestarted)])
+        XCTAssertEqual(parse(begun + Fixture.result("")), [.line("a"), .failed(.replyRestarted)])
+    }
+
+    func testAnOldLimitNoticeDoesNotLabelALaterError() {
+        let limit = Fixture.json(["type": "rate_limit_event", "rate_limit_info": ["status": "rejected"]])
+        XCTAssertEqual(
+            parse(limit + Fixture.reply("a") + Fixture.errorResult("no")),
+            [.line("a"), .finished, .failed(.failed(status: nil))]
+        )
     }
 
     func testTwoBlocksAreTwoLines() {
@@ -151,7 +160,11 @@ final class StreamParserTests: XCTestCase {
             XCTAssertEqual(parse(Fixture.json(object) + Fixture.reply("a")), [.failed(.unsafeStart)])
         }
         let missingKey = Fixture.json(["type": "system", "subtype": "init", "tools": [String](), "mcp_servers": [String]()])
-        XCTAssertEqual(parse(missingKey + Fixture.reply("a")), [.line("a"), .finished])
+        XCTAssertEqual(parse(missingKey + Fixture.reply("a")), [.failed(.unsafeStart)])
+        let nullKey = Fixture.json([
+            "type": "system", "subtype": "init", "tools": [String](), "mcp_servers": [String](), "apiKeySource": NSNull(),
+        ])
+        XCTAssertEqual(parse(nullKey + Fixture.reply("a")), [.failed(.unsafeStart)])
     }
 
     func testAPIKeyStopsTheReplyAndASignInDoesNot() {
@@ -195,7 +208,8 @@ final class StreamParserTests: XCTestCase {
             ("nope", 429, .rateLimited),
             ("Your credit balance is too low", nil, .billingProblem),
             ("Prompt is too long", nil, .contextFull),
-            ("overloaded", 529, .failed(status: 529)),
+            ("nope", 529, .overloaded),
+            ("Connection error.", nil, .offline),
             ("something else", nil, .failed(status: nil)),
         ]
         for (text, status, expected) in cases {
@@ -224,7 +238,7 @@ final class StreamParserTests: XCTestCase {
             .processExited(code: 2), .timedOut, .brokenStream, .unsafeStart, .apiKeyInUse, .toolUse, .oversizeLine,
             .replyRestarted, .replyCutShort, .emptyReply, .refused, .contextFull, .missingSummary, .badImage,
             .modelUnavailable(.opus), .notSignedIn, .usageLimit(resetsAt: nil), .usageLimit(resetsAt: Date()),
-            .rateLimited, .billingProblem, .fableNotConfirmed, .failed(status: nil), .failed(status: 500),
+            .endedAtOnce(code: 126), .endedAtOnce(code: 127), .overloaded, .offline, .rateLimited, .billingProblem, .fableNotConfirmed, .failed(status: nil), .failed(status: 500),
         ]
         XCTAssertEqual(Set(errors.map(\.localizedDescription)).count, errors.count)
         for text in ["marker-1", "opus may not exist marker-1", "usage limit marker-1", "run /login marker-1"] {

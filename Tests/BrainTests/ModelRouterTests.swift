@@ -82,6 +82,8 @@ final class ModelRouterTests: XCTestCase {
             ("open Safari with the opus model.", .opus, "open Safari"),
             ("use opus for this document: fix typos", .opus, "for this document: fix typos"),
             ("use opus figure out why this fails", .opus, "figure out why this fails"),
+            ("Swoop, use opus", .opus, ""),
+            ("swoop use opus to open Mail", .opus, "open Mail"),
             ("use opus 4.5 to clean up", .opus, "clean up"),
             ("write a poem, use the haiku model", .haiku, "write a poem"),
             ("write a letter, use sonnet", .sonnet, "write a letter"),
@@ -181,6 +183,16 @@ final class ModelRouterTests: XCTestCase {
         router.withdrawFable()
         XCTAssertNil(router.fableApproval)
         XCTAssertEqual(router.startTask("use fable to click play").decision, .confirmFable)
+    }
+
+    func testModelNamedForThisHoldsForOneTask() {
+        var router = ModelRouter()
+        XCTAssertEqual(
+            router.startTask("use opus for this"), TaskRoute(decision: .choiceChanged(.fixed(.opus)), text: "")
+        )
+        XCTAssertEqual(router.choice, .auto)
+        XCTAssertEqual(router.startTask("click play").decision, .use(.opus))
+        XCTAssertEqual(router.startTask("click play").decision, .use(.haiku))
     }
 
     func testReplacedPinnedTierIsReported() {

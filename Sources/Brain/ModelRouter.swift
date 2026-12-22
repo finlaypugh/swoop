@@ -12,7 +12,8 @@ public enum RouteDecision: Equatable, Sendable {
     case use(ModelTier)
     /// Ask the user first: Fable may bill extra. Then call `answerFable(approved:)`.
     case confirmFable
-    /// The user only changed the model, so there is nothing to send.
+    /// The user only changed the model, so there is nothing to send. After "use opus for this" it holds for the next task
+    /// only, and `ModelRouter.choice` stays as it was.
     case choiceChanged(ModelChoice)
     /// No model works on the account.
     case noneAvailable
@@ -41,6 +42,8 @@ public struct ModelRouter: Sendable {
     public private(set) var fableApproval: FableApproval?
 
     private var taskChoice: ModelChoice?
+    /// A model named for the next task alone.
+    private var nextTaskChoice: ModelChoice?
     private var autoTier: ModelTier = .haiku
     private var failures = 0
     private var failingTier: ModelTier?
@@ -55,6 +58,7 @@ public struct ModelRouter: Sendable {
     public mutating func setChoice(_ choice: ModelChoice) {
         self.choice = choice
         taskChoice = nil
+        nextTaskChoice = nil
         isAskingAboutFable = false
         if case .fixed(let tier) = choice { unavailable.remove(tier) }
     }
@@ -68,11 +72,17 @@ public struct ModelRouter: Sendable {
         if let spoken = ModelPhrase.parse(text) {
             request = spoken.remaining
             if request.isEmpty {
-                setChoice(spoken.choice)
+                if ModelPhrase.isForOneTask(text) {
+                    nextTaskChoice = spoken.choice
+                } else {
+                    setChoice(spoken.choice)
+                }
                 return TaskRoute(decision: .choiceChanged(spoken.choice), text: "")
             }
             taskChoice = spoken.choice
         }
+        taskChoice = taskChoice ?? nextTaskChoice
+        nextTaskChoice = nil
         autoTier = Self.startingTier(for: request)
         return TaskRoute(decision: decide(), text: request)
     }

@@ -49,7 +49,7 @@ enum StreamEvent: Equatable {
 /// Nothing is handed on until the program's start message has shown that it has no tools, no MCP servers and no API key.
 struct StreamParser {
     /// Longest reply line, in bytes. Core refuses longer ones too.
-    static let maxReplyLine = 65_000
+    static let maxReplyLine = 65_536
     /// Longest line of stream-json, in bytes.
     static let maxStreamLine = 4 * 1024 * 1024
     /// Longest whole reply, in bytes.
@@ -65,6 +65,9 @@ struct StreamParser {
         var linesSent = 0
         var endedWell = false
         var reportedError = ""
+        /// The program said during this reply that the usage limit was reached.
+        var isLimitReached = false
+        var resetsAt: Date?
     }
 
     let tier: ModelTier
@@ -72,8 +75,8 @@ struct StreamParser {
     private var stream: LineBuffer
     private var reply: Reply
     private var isStartChecked = false
-    private var isLimitReached = false
-    private var resetsAt: Date?
+    /// True when the start message showed that the program is not safe to use, or it never came.
+    private(set) var wasStartRefused = false
     private var isDead = false
 
     init(
@@ -94,8 +97,9 @@ struct StreamParser {
         let (lines, overflow) = stream.append(data)
         for line in lines {
             events += read(line)
-            if case .failed? = events.last {
+            if case .failed(let error)? = events.last {
                 isDead = true
+                wasStartRefused = !isStartChecked && [.unsafeStart, .apiKeyInUse, .toolUse].contains(error)
                 return events
             }
         }
@@ -138,24 +142,22 @@ struct StreamParser {
 
     private mutating func readSystem(_ object: [String: Any]) -> [StreamEvent] {
         guard object["subtype"] as? String == "init" else { return [] }
+        isStartChecked = false
         guard let tools = object["tools"] as? [Any], let servers = object["mcp_servers"] as? [Any] else {
             return [.failed(.unsafeStart)]
         }
         guard tools.isEmpty, servers.isEmpty else { return [.failed(.toolUse)] }
         // "none" and "oauth" mean the user's own sign-in. Anything else is a key that is billed.
-        if let source = object["apiKeySource"], !(source is NSNull) {
-            guard let name = source as? String, name == "none" || name == "oauth" else {
-                return [.failed(.apiKeyInUse)]
-            }
-        }
+        guard let source = object["apiKeySource"], !(source is NSNull) else { return [.failed(.unsafeStart)] }
+        guard let name = source as? String, name == "none" || name == "oauth" else { return [.failed(.apiKeyInUse)] }
         isStartChecked = true
         return []
     }
 
     private mutating func readLimit(_ info: [String: Any]) {
-        isLimitReached = info["status"] as? String == "rejected"
+        reply.isLimitReached = info["status"] as? String == "rejected"
         let seconds = info["resetsAt"] as? Double ?? 0
-        resetsAt = seconds > 0 ? Date(timeIntervalSince1970: seconds) : nil
+        reply.resetsAt = seconds > 0 ? Date(timeIntervalSince1970: seconds) : nil
     }
 
     /// A message may hold plain text or a list of blocks. A list with anything unreadable in it could hide a tool call.
@@ -247,7 +249,8 @@ struct StreamParser {
     /// The result repeats the last block of text, which is where the streamed text must end.
     private func matchesStreamed(_ result: String) -> Bool {
         let streamed = String(decoding: reply.streamed, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-        return streamed.hasSuffix(result.trimmingCharacters(in: .whitespacesAndNewlines)) || result.isEmpty
+        let result = result.trimmingCharacters(in: .whitespacesAndNewlines)
+        return result.isEmpty ? streamed.isEmpty : streamed.hasSuffix(result)
     }
 
     private mutating func startReply() {
@@ -300,8 +303,14 @@ struct StreamParser {
         }
         if has("prompt is too long", "context window", "context limit") { return .contextFull }
         if code == "billing_error" || status == 402 || has("credit balance", "usage credits") { return .billingProblem }
-        if isLimitReached || has("usage limit", "hit your limit", "limit reached") { return .usageLimit(resetsAt: resetsAt) }
+        if reply.isLimitReached || has("usage limit", "hit your limit", "limit reached") {
+            return .usageLimit(resetsAt: reply.resetsAt)
+        }
         if code == "rate_limit" || status == 429 || has("rate limit") { return .rateLimited }
+        if status == 529 || has("overloaded") { return .overloaded }
+        if has("connection error", "unable to connect", "could not connect", "enotfound", "econnrefused", "fetch failed") {
+            return .offline
+        }
         return .failed(status: status)
     }
 }

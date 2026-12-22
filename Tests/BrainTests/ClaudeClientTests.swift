@@ -123,6 +123,7 @@ final class ClaudeClientTests: XCTestCase {
         await client.cancel()
         let reply = await collect(stream)
         XCTAssertTrue(reply.error is CancellationError)
+        XCTAssertEqual(reply.lines, [])
         gate.signal()
         client.settle()
     }
@@ -176,11 +177,75 @@ final class ClaudeClientTests: XCTestCase {
     func testDroppingTheStreamUnreadStopsTheProcess() async {
         let launcher = FakeLauncher()
         let client = ClaudeClient(launcher: launcher)
-        _ = client.send(request())
+        var stream: AsyncThrowingStream<String, Error>? = client.send(request())
+        XCTAssertNotNil(stream)
         client.settle()
-        let sent = launcher.processes.first { !$0.messages.isEmpty }
-        XCTAssertTrue(sent?.isTerminated ?? true)
-        XCTAssertLessThanOrEqual(launcher.processes.filter { !$0.isTerminated }.count, 1, "only a spare is left")
+        XCTAssertEqual(launcher.processes[0].messages.count, 1)
+        XCTAssertFalse(launcher.processes[0].isTerminated)
+        stream = nil
+        client.settle()
+        XCTAssertTrue(launcher.processes[0].isTerminated)
+    }
+
+    func testCancelledReaderCanTellThatTheReplyWasCut() async {
+        let client = ClaudeClient(launcher: FakeLauncher([[Fixture.reply("a")]]))
+        let stream = client.send(request())
+        client.settle()
+        let reply = await limited {
+            let reader = Task { () -> Reply in
+                while !Task.isCancelled { await Task.yield() }
+                let reply = await drain(stream)
+                return (reply.lines + (Task.isCancelled ? ["cancelled"] : []), nil)
+            }
+            reader.cancel()
+            return await reader.value
+        }
+        XCTAssertEqual(reply.lines, ["cancelled"])
+    }
+
+    func testQueueCancelWakesAReaderThatIsWaiting() async {
+        let queue = LineQueue()
+        let stream = queue.stream(onAbandon: {})
+        let reader = Task { await collect(stream) }
+        for _ in 0..<1_000_000 where !queue.isAwaited { await Task.yield() }
+        XCTAssertTrue(queue.isAwaited)
+        queue.cancel()
+        let reply = await reader.value
+        XCTAssertTrue(reply.error is CancellationError)
+    }
+
+    /// A reader that sends again the moment it is woken must get a new process, not the one being stopped.
+    func testSendingAgainStraightAfterATimeoutIsAnswered() async {
+        for round in 0..<20 {
+            let launcher = FakeLauncher([[Fixture.start + Fixture.delta("a")], [Fixture.reply("b")]])
+            let timer = FakeTimer()
+            let client = ClaudeClient(launcher: launcher, delay: { _, work in timer.add(work) })
+            let stream = client.send(request())
+            client.settle()
+            let again = request("again")
+            let reader = Task { () -> [Reply] in
+                let first = await collect(stream)
+                return [first, await collect(client.send(again))]
+            }
+            for _ in 1...ClaudeClient.silenceChecks { timer.fire() }
+            let replies = await reader.value
+            XCTAssertEqual(replies[0].error as? BrainError, .timedOut, "round \(round)")
+            XCTAssertEqual(replies[1].lines, ["b"], "round \(round)")
+        }
+    }
+
+    func testNewTaskRacingARequestNeverLeavesItWaiting() async {
+        for round in 0..<50 {
+            let launcher = FakeLauncher([[Fixture.reply("a")], [Fixture.reply("b")]])
+            let client = ClaudeClient(launcher: launcher)
+            _ = await collect(client.send(request()))
+            client.settle()
+            let ending = Task { await client.newTask() }
+            let reply = await collect(client.send(request()))
+            await ending.value
+            // Sent first, it is cancelled. Sent second, it is answered.
+            XCTAssertTrue(reply.lines == ["b"] || reply.error is CancellationError, "round \(round)")
+        }
     }
 
     func testSecondSendReplacesTheFirst() async {
@@ -226,7 +291,10 @@ final class ClaudeClientTests: XCTestCase {
     }
 
     func testFailureDropsLinesThatWereWaiting() async {
-        for bad in [Fixture.stop("tool_use"), Fixture.stop("refusal"), "not json\n"] {
+        let cases: [(String, BrainError)] = [
+            (Fixture.stop("tool_use"), .toolUse), (Fixture.stop("refusal"), .refused), ("not json\n", .brokenStream),
+        ]
+        for (bad, expected) in cases {
             let launcher = FakeLauncher([[Fixture.start + Fixture.delta("a\nb\n")]])
             let client = ClaudeClient(launcher: launcher)
             let stream = client.send(request())
@@ -234,7 +302,7 @@ final class ClaudeClientTests: XCTestCase {
             launcher.processes[0].output(bad)
             let reply = await collect(stream)
             XCTAssertEqual(reply.lines, [])
-            XCTAssertTrue(reply.error is BrainError)
+            XCTAssertEqual(reply.error as? BrainError, expected)
         }
     }
 
@@ -259,6 +327,59 @@ final class ClaudeClientTests: XCTestCase {
         let reply = await collect(stream)
         XCTAssertEqual(reply.lines, ["a"])
         XCTAssertEqual(launcher.processes[1].text(0), "hello")
+    }
+
+    func testRequestIsNotSentMoreThanTwice() async {
+        let launcher = FakeLauncher(Array(repeating: [FakeProcess.exits], count: 10))
+        let client = ClaudeClient(launcher: launcher)
+        client.prepare()
+        let reply = await collect(client.send(request()))
+        XCTAssertEqual(reply.error as? BrainError, .endedAtOnce(code: 4))
+        client.settle()
+        XCTAssertEqual(launcher.processes.map(\.messages.count).reduce(0, +), 2)
+    }
+
+    func testUnsafeStartIsRememberedUntilPrepared() async {
+        let starts: [(String, BrainError)] = [
+            (Fixture.setUp(key: "ANTHROPIC_API_KEY"), .apiKeyInUse), (Fixture.setUp(tools: ["Bash"]), .toolUse),
+            (Fixture.messageStart, .unsafeStart),
+        ]
+        for (start, expected) in starts {
+            let launcher = FakeLauncher([[start], [Fixture.reply("a")]])
+            let client = ClaudeClient(launcher: launcher)
+            for _ in 1...2 {
+                let reply = await collect(client.send(request()))
+                XCTAssertEqual(reply.error as? BrainError, expected)
+            }
+            client.settle()
+            XCTAssertEqual(launcher.processes.map(\.messages.count).reduce(0, +), 1, "the second was not sent")
+            client.prepare()
+            let reply = await collect(client.send(request()))
+            XCTAssertEqual(reply.lines, ["a"])
+        }
+    }
+
+    func testFailedReplyThatHandedOnNothingNeedsNoSummary() async {
+        let launcher = FakeLauncher([[Fixture.start + Fixture.delta("a\n") + "not json\n"], [Fixture.reply("b")]])
+        let client = ClaudeClient(launcher: launcher)
+        let failed = await collect(client.send(request()))
+        XCTAssertEqual(failed.error as? BrainError, .brokenStream)
+        let reply = await collect(client.send(request()))
+        XCTAssertEqual(reply.lines, ["b"])
+    }
+
+    func testReplyThatNeverEndsIsGivenUp() async {
+        let launcher = FakeLauncher()
+        let timer = FakeTimer()
+        let client = ClaudeClient(launcher: launcher, delay: { _, work in timer.add(work) })
+        let stream = client.send(request())
+        client.settle()
+        for _ in 1...ClaudeClient.longestReplyChecks {
+            launcher.processes[0].output(Fixture.json(["type": "system", "subtype": "made_up_retry"]))
+            timer.fire()
+        }
+        let reply = await collect(stream)
+        XCTAssertEqual(reply.error as? BrainError, .timedOut)
     }
 
     func testProcessThatEndsAtOnceIsReportedWithItsCode() async {

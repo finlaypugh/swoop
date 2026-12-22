@@ -58,6 +58,9 @@ enum Fixture {
 
 /// A process that answers from a script, on the client's own queue or on another thread.
 final class FakeProcess: BrainProcess, @unchecked Sendable {
+    /// A reply that makes the process end without output.
+    static let exits = "exits"
+
     let tier: ModelTier
     private let lock = NSLock()
     private var replies: [String]
@@ -92,6 +95,7 @@ final class FakeProcess: BrainProcess, @unchecked Sendable {
             return replies.isEmpty ? nil : replies.removeFirst()
         }
         guard let reply else { return }
+        if reply == Self.exits { return exit(code: 4) }
         if let thread {
             thread.async { self.output(reply) }
         } else {

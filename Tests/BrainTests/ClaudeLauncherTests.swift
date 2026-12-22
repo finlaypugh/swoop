@@ -151,27 +151,43 @@ final class ClaudeLauncherTests: XCTestCase {
         XCTAssertEqual(reply.error as? BrainError, .endedAtOnce(code: 7))
     }
 
-    /// Starts a script directly and gives back its exit code through an expectation.
-    private func start(_ script: String, onOutput: @escaping @Sendable (Data) -> Void = { _ in }) throws
+    private final class ExitCode: @unchecked Sendable {
+        private let lock = NSLock()
+        private var stored: Int32?
+        var value: Int32? {
+            get { lock.withLock { stored } }
+            set { lock.withLock { stored = newValue } }
+        }
+    }
+
+    /// Starts a script directly and reports its exit through an expectation.
+    private func start(_ script: String, onOutput: @escaping @Sendable (Data) -> Void = { _ in }, code: ExitCode = ExitCode()) throws
         -> (process: LocalProcess, exited: XCTestExpectation) {
         let exited = expectation(description: "exit reported once")
         let process = try LocalProcess(
             program: try program("direct/claude", script), arguments: [], environment: ["PATH": "/usr/bin:/bin"],
-            folder: folder, onOutput: onOutput, onExit: { _ in exited.fulfill() }
+            folder: folder, onOutput: onOutput, onExit: {
+                code.value = $0
+                exited.fulfill()
+            }
         )
         return (process, exited)
     }
 
     func testStoppingARealProcess() async throws {
-        let (process, exited) = try start("cat > /dev/null")
+        let ready = expectation(description: "ready")
+        let code = ExitCode()
+        // Does not read its input, so only the signal can end it.
+        let (process, exited) = try start("echo ready\nexec sleep 60", onOutput: { _ in ready.fulfill() }, code: code)
+        await fulfillment(of: [ready], timeout: 20)
         process.terminate()
-        process.waitForExit(seconds: 10)
         await fulfillment(of: [exited], timeout: 20)
+        XCTAssertEqual(code.value, SIGTERM, "asked to stop, not forced")
     }
 
     func testProcessThatIgnoresTheRequestIsForcedToEnd() async throws {
         let ready = expectation(description: "ready")
-        let (process, exited) = try start("trap '' TERM\necho ready\nwhile :; do :; done") { _ in ready.fulfill() }
+        let (process, exited) = try start("trap '' TERM\necho ready\nwhile :; do :; done", onOutput: { _ in ready.fulfill() })
         await fulfillment(of: [ready], timeout: 20)
         process.terminate()
         process.waitForExit(seconds: 0.1)
@@ -189,7 +205,7 @@ final class ClaudeLauncherTests: XCTestCase {
 
     func testClosedInputIsReportedWhileTheProcessLives() async throws {
         let ready = expectation(description: "ready")
-        let (process, exited) = try start("exec 0<&-\necho ready\nexec sleep 60") { _ in ready.fulfill() }
+        let (process, exited) = try start("exec 0<&-\necho ready\nexec sleep 60", onOutput: { _ in ready.fulfill() })
         await fulfillment(of: [ready], timeout: 20)
         process.write(Data("hello\n".utf8))
         await fulfillment(of: [exited], timeout: 20)

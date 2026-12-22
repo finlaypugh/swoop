@@ -58,6 +58,10 @@ public enum BrainError: Error, Equatable, Sendable {
     case usageLimit(resetsAt: Date?)
     /// Too many requests in a short time.
     case rateLimited
+    /// The service is too busy.
+    case overloaded
+    /// The service could not be reached.
+    case offline
     /// There is a problem with payment.
     case billingProblem
     /// Fable was requested without the user's approval.
@@ -76,6 +80,8 @@ extension BrainError: LocalizedError {
         case .badClaudePath(.notExecutable): return "The file set as claude cannot be run."
         case .folderUnavailable: return "Could not make an empty folder to run claude in."
         case .launchFailed: return "Could not start the claude program."
+        case .endedAtOnce(code: 126?): return "The claude program is not allowed to run (code 126)."
+        case .endedAtOnce(code: 127?): return "Something the claude program needs, such as node, was not found (code 127)."
         case .endedAtOnce(let code): return "The claude program ended at once\(Self.note(code)). It may need updating."
         case .processExited(let code): return "The claude program stopped unexpectedly\(Self.note(code))."
         case .timedOut: return "The claude program stopped answering."
@@ -97,6 +103,8 @@ extension BrainError: LocalizedError {
             guard let date else { return "The usage limit was reached. Try again later." }
             return "The usage limit was reached. It resets \(date.formatted(date: .abbreviated, time: .shortened))."
         case .rateLimited: return "Too many requests at once. Try again in a moment."
+        case .overloaded: return "Claude is very busy. Try again in a moment."
+        case .offline: return "Could not reach Claude. Check your internet connection."
         case .billingProblem: return "Claude reported a billing problem. Check your account."
         case .fableNotConfirmed: return "Fable needs your approval before its first use."
         case .failed(let status):

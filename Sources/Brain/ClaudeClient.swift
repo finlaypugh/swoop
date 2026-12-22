@@ -17,6 +17,9 @@ public final class ClaudeClient: ModelClient, @unchecked Sendable {
     static let silenceLimit = 60.0
     /// How many times to check for silence within the limit.
     static let silenceChecks = 4
+    /// How many of those checks a whole reply may last: five minutes. Output such as retry notices ends the silence, but
+    /// must not keep the user waiting for ever.
+    static let longestReplyChecks = 20
 
     /// One process and what has been read from it. Guarded by `state`.
     private final class Slot: @unchecked Sendable {
@@ -43,7 +46,10 @@ public final class ClaudeClient: ModelClient, @unchecked Sendable {
         var isDone = false
         /// True while the request may be sent again if its process turns out to be dead.
         var canRetry = false
+        /// A request is sent again once at most.
+        var wasRetried = false
         var quietChecks = 0
+        var checks = 0
 
         init(request: ModelRequest, isFableApproved: Bool) {
             self.request = request
@@ -65,6 +71,8 @@ public final class ClaudeClient: ModelClient, @unchecked Sendable {
     private var isTaskUnderWay = false
     private var unavailable: Set<ModelTier> = []
     private var spareTier: ModelTier = .haiku
+    /// Why the program cannot be used safely, once a start message has shown it. Every request is refused until `prepare`.
+    private var startProblem: BrainError?
     private var isShutDown = false
     /// Processes asked to stop that have not reported their exit yet.
     private var stopping: [ObjectIdentifier: BrainProcess] = [:]
@@ -94,6 +102,12 @@ public final class ClaudeClient: ModelClient, @unchecked Sendable {
 
     /// Sends a request. A reply still in progress is cancelled first. Errors are `BrainError` or `CancellationError`.
     /// Fable needs `send(_:fableApproval:)`.
+    ///
+    /// Swift ends the stream without an error when the reading task is cancelled, so check `Task.isCancelled` after the
+    /// loop before treating the reply as complete.
+    ///
+    /// `claude` shows how it started only after a first message. If tools or an API key are on, nothing of the reply is
+    /// handed on, but that first request has already gone out. Later ones are refused until `prepare`.
     public func send(_ request: ModelRequest) -> AsyncThrowingStream<String, Error> {
         send(request, fableApproval: nil)
     }
@@ -106,10 +120,16 @@ public final class ClaudeClient: ModelClient, @unchecked Sendable {
 
     /// Forgets the current task. The next request goes to a clean process.
     public func newTask() async {
-        stopReply()
+        let (cut, process): (Cut?, BrainProcess?) = state.withLock {
+            isTaskUnderWay = false
+            let cut = turn.flatMap { self.cut($0, with: CancellationError(), evenIfEnded: true) }
+            let running = current
+            return (cut, running.flatMap { discard($0) })
+        }
+        cut?.wake()
         worker.async {
-            self.state.withLock { self.isTaskUnderWay = false }
-            self.retire(self.state.withLock { self.current })
+            cut?.process?.terminate()
+            process?.terminate()
             self.warmSpare()
         }
     }
@@ -125,29 +145,34 @@ public final class ClaudeClient: ModelClient, @unchecked Sendable {
     /// A Fable request without it is refused.
     public func send(_ request: ModelRequest, fableApproval: FableApproval?) -> AsyncThrowingStream<String, Error> {
         let turn = Turn(request: request, isFableApproved: fableApproval != nil)
-        let previous: Turn? = state.withLock {
+        let cut: Cut? = state.withLock {
             defer { self.turn = turn }
-            return self.turn
+            return self.turn.flatMap { self.cut($0, with: CancellationError(), evenIfEnded: true) }
         }
-        let wasCut = previous?.queue.cancel() ?? false
+        cut?.wake()
         worker.async {
-            if wasCut { self.retireProcess(of: previous) }
+            cut?.process?.terminate()
             self.begin(turn)
             self.warmSpare()
         }
         checkSilence(of: turn)
         let queue = turn.queue
         return queue.stream { [weak self] in
-            if queue.cancel() { self?.cleanUp(after: turn) }
+            if let self {
+                self.stop(turn, with: CancellationError(), evenIfEnded: true)
+            } else {
+                queue.cancel()
+            }
         }
     }
 
-    /// Starts the warm spare. Call at launch, and with the pinned tier when the user pins one. Models hidden earlier are
-    /// tried again. Fable is never kept warm.
+    /// Starts the warm spare. Call at launch, and with the pinned tier when the user pins one. Models hidden earlier, and
+    /// a program refused for an unsafe start, are tried again. Fable is never kept warm.
     public func prepare(tier: ModelTier = .haiku) {
         worker.async {
             let unwanted: Slot? = self.state.withLock {
                 self.unavailable = []
+                self.startProblem = nil
                 guard tier != .fable else { return nil }
                 self.spareTier = tier
                 return self.spare?.tier == tier ? nil : self.spare
@@ -177,26 +202,35 @@ public final class ClaudeClient: ModelClient, @unchecked Sendable {
 
     // MARK: Stopping
 
-    private func stopReply() {
-        guard let turn = state.withLock({ self.turn }), turn.queue.cancel() else { return }
-        cleanUp(after: turn)
+    /// What is left to do for a turn that was cut short: wake its reader, then stop its process.
+    private struct Cut: Sendable {
+        let wake: @Sendable () -> Void
+        let process: BrainProcess?
     }
 
-    private func cleanUp(after turn: Turn) {
+    /// Cuts a turn short. Nil if its reader had already been given everything. Callers hold `state`, so that no new
+    /// request can reach the process between the end of the reply and the end of the process.
+    private func cut(_ turn: Turn, with error: Error, evenIfEnded: Bool) -> Cut? {
+        guard let wake = turn.queue.cut(error, evenIfEnded: evenIfEnded) else { return nil }
+        turn.isDone = true
+        return Cut(wake: wake, process: turn.slot.flatMap { discard($0) })
+    }
+
+    private func stop(_ turn: Turn, with error: Error, evenIfEnded: Bool) {
+        guard let cut = state.withLock({ self.cut(turn, with: error, evenIfEnded: evenIfEnded) }) else { return }
+        cut.wake()
         worker.async {
-            self.retireProcess(of: turn)
+            cut.process?.terminate()
             self.warmSpare()
         }
     }
 
-    // MARK: On `worker`
-
-    private func retireProcess(of turn: Turn?) {
-        retire(state.withLock {
-            turn?.isDone = true
-            return turn?.slot
-        })
+    private func stopReply() {
+        guard let turn = state.withLock({ self.turn }) else { return }
+        stop(turn, with: CancellationError(), evenIfEnded: true)
     }
+
+    // MARK: On `worker`
 
     private func begin(_ turn: Turn) {
         guard !turn.queue.hasEnded else { return }
@@ -214,11 +248,12 @@ public final class ClaudeClient: ModelClient, @unchecked Sendable {
             if isShutDown { throw BrainError.launchFailed }
             if tier == .fable && !turn.isFableApproved { throw BrainError.fableNotConfirmed }
             if unavailable.contains(tier) { throw BrainError.modelUnavailable(tier) }
+            if let startProblem { throw startProblem }
             return current
         }
         if let existing, existing.tier == tier {
             let message = try PromptBuilder.message(for: turn.request, includeSummary: false)
-            if attach(turn, to: existing, message: message, canRetry: true) { return }
+            if try attach(turn, to: existing, message: message, canRetry: true) { return }
         }
 
         // From here on the process is new to the task.
@@ -231,21 +266,27 @@ public final class ClaudeClient: ModelClient, @unchecked Sendable {
             spare = nil
             return ready
         }
-        if let warm, attach(turn, to: warm, message: message, canRetry: true) { return }
+        if let warm, try attach(turn, to: warm, message: message, canRetry: true) { return }
         let slot = try launch(tier)
-        guard attach(turn, to: slot, message: message, canRetry: false) else {
+        guard try attach(turn, to: slot, message: message, canRetry: false) else {
             throw BrainError.endedAtOnce(code: state.withLock { slot.exitCode })
         }
     }
 
-    /// Gives the turn to a process and sends the message. False if the process has gone.
-    private func attach(_ turn: Turn, to slot: Slot, message: Data, canRetry: Bool) -> Bool {
-        let process: BrainProcess? = state.withLock {
-            guard !slot.isDead else { return nil }
+    /// Gives the turn to a process and sends the message. False if the process has gone. Throws if the turn was stopped
+    /// in the meantime.
+    private func attach(_ turn: Turn, to slot: Slot, message: Data, canRetry: Bool) throws -> Bool {
+        let (wasStopped, process): (Bool, BrainProcess?) = state.withLock {
+            guard !turn.isDone else { return (true, nil) }
+            guard !slot.isDead else { return (false, nil) }
             current = slot
             turn.slot = slot
-            turn.canRetry = canRetry
-            return slot.process
+            turn.canRetry = canRetry && !turn.wasRetried
+            return (false, slot.process)
+        }
+        if wasStopped {
+            retire(slot)
+            throw CancellationError()
         }
         process?.write(message)
         return process != nil
@@ -281,7 +322,15 @@ public final class ClaudeClient: ModelClient, @unchecked Sendable {
 
     private func retire(_ slot: Slot?) {
         guard let slot else { return }
-        state.withLock { discard(slot) }?.terminate()
+        let (process, wake): (BrainProcess?, (@Sendable () -> Void)?) = state.withLock {
+            let process = discard(slot)
+            // Should not happen, but a reader must never be left waiting for a process that was stopped.
+            guard let live = turn, live.slot === slot, !live.isDone else { return (process, nil) }
+            live.isDone = true
+            return (process, live.queue.cut(BrainError.processExited(code: nil), evenIfEnded: false))
+        }
+        wake?()
+        process?.terminate()
     }
 
     /// Marks a slot dead and forgets it. Returns the process to stop. Callers hold `state`.
@@ -317,13 +366,14 @@ public final class ClaudeClient: ModelClient, @unchecked Sendable {
                     failure = error
                     active?.isDone = true
                     if let process = discard(slot) { toStop.append(process) }
+                    if slot.parser.wasStartRefused { startProblem = error }
                     if case .modelUnavailable(let tier) = error {
                         unavailable.insert(tier)
                         if let idle = spare, idle.tier == tier, let process = discard(idle) { toStop.append(process) }
                     }
                 }
             }
-            if active != nil && !lines.isEmpty { isTaskUnderWay = true }
+            if active != nil && !lines.isEmpty && (failure == nil || isFinished) { isTaskUnderWay = true }
             return active
         }
         if let queue = reader?.queue {
@@ -351,6 +401,7 @@ public final class ClaudeClient: ModelClient, @unchecked Sendable {
             guard let active = turn, active.slot === slot, !active.isDone else { return nil }
             if active.canRetry {
                 active.canRetry = false
+                active.wasRetried = true
                 active.slot = nil
                 retry = active
                 return nil
@@ -368,17 +419,18 @@ public final class ClaudeClient: ModelClient, @unchecked Sendable {
         }
     }
 
-    /// Gives up on a reply when nothing has arrived for `silenceLimit` seconds.
+    /// Gives up on a reply when nothing has arrived for `silenceLimit` seconds, or when it takes far too long in all.
     private func checkSilence(of turn: Turn) {
         delay(Self.silenceLimit / Double(Self.silenceChecks)) { [weak self, weak turn] in
             guard let self, let turn, !turn.queue.hasEnded else { return }
-            let isQuiet: Bool = self.state.withLock {
+            let isOver: Bool = self.state.withLock {
                 turn.quietChecks += 1
-                return !turn.isDone && turn.quietChecks >= Self.silenceChecks
+                turn.checks += 1
+                return !turn.isDone
+                    && (turn.quietChecks >= Self.silenceChecks || turn.checks >= Self.longestReplyChecks)
             }
-            if isQuiet {
-                turn.queue.fail(BrainError.timedOut)
-                self.cleanUp(after: turn)
+            if isOver {
+                self.stop(turn, with: BrainError.timedOut, evenIfEnded: false)
             } else {
                 self.checkSilence(of: turn)
             }
