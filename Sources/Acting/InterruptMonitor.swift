@@ -1,140 +1,206 @@
-import AppKit
 import ApplicationServices
+import Foundation
 import SwoopShared
+import os
 
 /// Errors from starting the interrupt monitor.
 public enum InterruptMonitorError: Error, Equatable, LocalizedError {
     /// Without Accessibility permission, keys in other apps are invisible, so Escape would not work.
     case notTrusted
+    /// macOS says that Swoop may not listen to the keyboard.
+    case keysHidden
     case unavailable
 
     public var errorDescription: String? {
         switch self {
         case .notTrusted: return "Swoop needs Accessibility permission to watch for double Escape."
+        case .keysHidden: return "Swoop needs Input Monitoring permission to watch for double Escape."
         case .unavailable: return "Swoop could not start watching the mouse and keyboard."
         }
     }
 }
 
-/// Watches the mouse and keyboard, in other apps and in Swoop's own windows.
-/// It closes the gate itself before telling the handler.
-public final class InterruptMonitor: InterruptMonitoring, @unchecked Sendable {
+/// Where the monitor gets its events. The callbacks may come on any thread.
+protocol InputSource: Sendable {
+    /// `onCheck` is called at least a few times a second, and at once when the source finds that it has died.
+    func start(
+        onEvent: @escaping @Sendable (InterruptEvent) -> Void, onCheck: @escaping @Sendable () -> Void
+    ) throws
+    var isAlive: Bool { get }
+    /// Must not wait for a callback to end.
+    func stop()
+}
+
+/// Tells the user's input to Swoop's own windows apart.
+protocol OwnWindowChecking: Sendable {
+    /// False when in doubt, so that the input counts.
+    func received(_ event: InterruptEvent) -> Bool
+    /// Asks for a fresh look at the windows. Does not wait for it.
+    func refresh()
+}
+
+/// Watches the mouse and keyboard everywhere, on its own thread, so that it works while the app is busy.
+///
+/// It closes the gate itself before telling the handler. The handler is called on another thread than the main one, and
+/// may call this monitor. Not seen: media keys and trackpad gestures other than scrolling. While secure keyboard entry
+/// is on macOS hides all keys, Escape included, which is why `InputPerformer` does nothing then.
+public final class InterruptMonitor: InterruptMonitoring, Sendable {
+    private struct Run: Sendable {
+        let id: Int
+        var source: (any InputSource)?
+    }
+
+    private struct State: Sendable {
+        var classifier = InterruptClassifier()
+        var handler: (@Sendable (UserInterrupt) -> Void)?
+        var run: Run?
+    }
+
     private let gate: StopGate
     private let shouldIgnore: @Sendable (InterruptEvent) -> Bool
     private let isTrusted: @Sendable () -> Bool
+    private let ownWindows: (any OwnWindowChecking)?
+    private let makeSource: @Sendable () -> any InputSource
+    private let state = OSAllocatedUnfairLock(initialState: State())
+    /// Makes each `start` and `stop` one step. Never taken by a callback.
+    private let lifecycle = NSLock()
 
-    // Guarded by `lock`.
-    private let lock = NSLock()
-    private var classifier = InterruptClassifier()
-    private var handler: (@Sendable (UserInterrupt) -> Void)?
-    private var monitors: [Any] = []
+    /// `shouldIgnore` leaves out the app's own hotkey. It is never asked to decide about Escape.
+    public convenience init(
+        gate: StopGate,
+        ignoring shouldIgnore: @escaping @Sendable (InterruptEvent) -> Bool = { _ in false }
+    ) {
+        self.init(
+            gate: gate, ignoring: shouldIgnore, isTrusted: { AXIsProcessTrusted() }, ownWindows: SwoopWindows.shared)
+    }
 
-    public init(
+    init(
         gate: StopGate,
         ignoring shouldIgnore: @escaping @Sendable (InterruptEvent) -> Bool = { _ in false },
-        isTrusted: @escaping @Sendable () -> Bool = { AXIsProcessTrusted() }
+        isTrusted: @escaping @Sendable () -> Bool,
+        ownWindows: (any OwnWindowChecking)? = nil,
+        makeSource: @escaping @Sendable () -> any InputSource = { EventTapSource() }
     ) {
         self.gate = gate
         self.shouldIgnore = shouldIgnore
         self.isTrusted = isTrusted
+        self.ownWindows = ownWindows
+        self.makeSource = makeSource
     }
 
+    deinit {
+        end(state.withLock { $0.run })
+    }
+
+    /// Starting again replaces the earlier handler and closes the gate.
     public func start(handler: @escaping @Sendable (UserInterrupt) -> Void) throws {
+        lifecycle.lock()
+        defer { lifecycle.unlock() }
+        finish()
         if !isTrusted() { throw InterruptMonitorError.notTrusted }
-        stop()
-        setHandler(handler)
-        let installed = onMain { self.install() }
-        if !installed {
-            stop()
-            throw InterruptMonitorError.unavailable
+
+        let id = gate.monitoringBegan(isAlive: { [weak self] in self?.check() ?? false })
+        state.withLock {
+            $0.classifier = InterruptClassifier()
+            $0.handler = handler
+            $0.run = Run(id: id, source: nil)
         }
+        let source = makeSource()
+        do {
+            try source.start(
+                onEvent: { [weak self] in self?.receive($0, from: id) },
+                onCheck: { [weak self] in _ = self?.check(id) })
+            guard source.isAlive else { throw InterruptMonitorError.unavailable }
+        } catch {
+            source.stop()
+            finish()
+            throw error
+        }
+        state.withLock { $0.run?.source = source }
+        ownWindows?.refresh()
     }
 
     public func stop() {
-        onMain {
-            self.lock.lock()
-            let old = self.monitors
-            self.monitors = []
-            self.handler = nil
-            self.classifier = InterruptClassifier()
-            self.lock.unlock()
-            for monitor in old { NSEvent.removeMonitor(monitor) }
+        lifecycle.lock()
+        defer { lifecycle.unlock() }
+        finish()
+    }
+
+    private func finish() {
+        let run = state.withLock { state -> Run? in
+            defer {
+                state.run = nil
+                state.handler = nil
+            }
+            return state.run
         }
+        end(run)
+    }
+
+    private func end(_ run: Run?) {
+        guard let run else { return }
+        gate.monitoringEnded(run.id)
+        run.source?.stop()
+    }
+
+    private func check() -> Bool {
+        guard let id = state.withLock({ $0.run?.id }) else { return false }
+        return check(id)
+    }
+
+    /// True while double Escape can be seen. The first time it cannot, closes the gate and reports it.
+    private func check(_ id: Int) -> Bool {
+        let source = state.withLock { state -> (any InputSource)? in
+            guard let run = state.run, run.id == id else { return nil }
+            return run.source
+        }
+        guard let source else { return false }
+        if source.isAlive && isTrusted() {
+            ownWindows?.refresh()
+            return true
+        }
+        let lost = state.withLock { state -> State? in
+            guard state.run?.id == id else { return nil }
+            defer {
+                state.run = nil
+                state.handler = nil
+            }
+            return state
+        }
+        if let lost {
+            end(lost.run)
+            lost.handler?(.monitoringLost)
+        }
+        return false
     }
 
     func setHandler(_ handler: @escaping @Sendable (UserInterrupt) -> Void) {
-        lock.lock()
-        self.handler = handler
-        lock.unlock()
+        state.withLock { $0.handler = handler }
+    }
+
+    /// Events of a source that was replaced are dropped, or one Escape could count twice.
+    private func receive(_ event: InterruptEvent, from id: Int) {
+        if state.withLock({ $0.run?.id }) == id { receive(event) }
     }
 
     func receive(_ event: InterruptEvent) {
-        lock.lock()
-        let result = classifier.classify(event, ignoring: shouldIgnore)
-        let handler = self.handler
-        lock.unlock()
+        // The app's and the window callbacks run outside the lock, so they may call this monitor.
+        let ignored = event.tag != SwoopEventTag.value && shouldIgnore(event)
+        let result = state.withLock { $0.classifier.classify(event, ignoring: { _ in ignored }) }
         guard let result else { return }
         switch result {
-        case .stop: gate.stop()
-        case .userInput: gate.pause()
+        case .stop, .monitoringLost:
+            gate.stop()
+        case .userInput:
+            if case .mouseMoved = event.kind, gate.state != .open { return }
+            if let ownWindows, ownWindows.received(event) {
+                state.withLock { $0.classifier.usedOwnWindow(at: event.time) }
+                return
+            }
+            // Report a pause once, and never after a stop. A single Escape while paused is still passed on.
+            let changed = gate.pause()
+            guard changed || (event.isEscape && gate.state == .paused) else { return }
         }
-        handler?(result)
-    }
-
-    private func onMain<T: Sendable>(_ work: @Sendable () -> T) -> T {
-        if Thread.isMainThread { return work() }
-        return DispatchQueue.main.sync(execute: work)
-    }
-
-    private func install() -> Bool {
-        let mask: NSEvent.EventTypeMask = [
-            .keyDown, .flagsChanged, .leftMouseDown, .rightMouseDown, .otherMouseDown,
-            .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged, .scrollWheel,
-        ]
-        let global = NSEvent.addGlobalMonitorForEvents(matching: mask) { [weak self] event in
-            self?.observe(event)
-        }
-        let local = NSEvent.addLocalMonitorForEvents(matching: mask) { [weak self] event in
-            self?.observe(event)
-            return event
-        }
-        lock.lock()
-        monitors = [global, local].compactMap { $0 }
-        let count = monitors.count
-        lock.unlock()
-        return count == 2
-    }
-
-    private func observe(_ event: NSEvent) {
-        let location = NSEvent.mouseLocation
-        if let converted = Self.convert(event, mouseX: location.x, mouseY: location.y) {
-            receive(converted)
-        }
-    }
-
-    static func convert(_ event: NSEvent, mouseX: Double, mouseY: Double) -> InterruptEvent? {
-        var held: Set<KeyModifier> = []
-        if event.modifierFlags.contains(.command) { held.insert(.command) }
-        if event.modifierFlags.contains(.shift) { held.insert(.shift) }
-        if event.modifierFlags.contains(.option) { held.insert(.option) }
-        if event.modifierFlags.contains(.control) { held.insert(.control) }
-
-        let kind: InterruptEvent.Kind
-        switch event.type {
-        case .keyDown:
-            kind = .keyDown(code: event.keyCode, modifiers: held, isRepeat: event.isARepeat)
-        case .flagsChanged:
-            kind = .modifiersChanged(code: event.keyCode, modifiers: held)
-        case .leftMouseDown, .rightMouseDown, .otherMouseDown:
-            kind = .mouseDown
-        case .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged:
-            kind = .mouseMoved(x: mouseX, y: mouseY)
-        case .scrollWheel:
-            kind = .scroll
-        default:
-            return nil
-        }
-        let tag = event.cgEvent?.getIntegerValueField(.eventSourceUserData) ?? 0
-        return InterruptEvent(kind: kind, time: event.timestamp, tag: tag)
+        state.withLock { $0.handler }?(result)
     }
 }

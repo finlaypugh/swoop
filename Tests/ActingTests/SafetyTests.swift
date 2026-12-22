@@ -1,4 +1,4 @@
-import AppKit
+import CoreGraphics
 import XCTest
 import os
 import SwoopShared
@@ -62,6 +62,15 @@ final class SafetyTests: XCTestCase {
             XCTAssertEqual(seen.withLock { $0 }, [.userInput])
             await assertEverythingRefused(rig, with: .paused)
         }
+
+        // Moving the mouse counts too, however the events are spread.
+        let rig = Rig()
+        let (monitor, seen) = monitor(for: rig)
+        monitor.receive(InterruptEvent(kind: .mouseMoved(x: 0, y: 0), time: 1))
+        monitor.receive(InterruptEvent(kind: .mouseMoved(x: 3, y: 0), time: 1.1))
+        monitor.receive(InterruptEvent(kind: .mouseMoved(x: 6, y: 0), time: 1.2))
+        XCTAssertEqual(seen.withLock { $0 }, [.userInput])
+        await assertEverythingRefused(rig, with: .paused)
     }
 
     func testRule_userInput_harmlessActionPasses() async throws {
@@ -98,8 +107,7 @@ final class SafetyTests: XCTestCase {
 
     func testTagSurvivesConversionFromAnEvent() throws {
         let made = try XCTUnwrap(CGEventPoster.makeCGEvent(.key(code: 53, down: true, modifiers: [])))
-        let event = try XCTUnwrap(NSEvent(cgEvent: made))
-        let converted = try XCTUnwrap(InterruptMonitor.convert(event, mouseX: 0, mouseY: 0))
+        let converted = try XCTUnwrap(EventTapSource.convert(made, type: made.type, time: 0))
         XCTAssertEqual(converted.tag, SwoopEventTag.value)
         var classifier = InterruptClassifier()
         XCTAssertNil(classifier.classify(converted))
@@ -125,7 +133,8 @@ final class SafetyTests: XCTestCase {
 
     func testRule_secureInput_isBlockedOrAsks() async {
         let rig = Rig(secure: { true })
-        for action: ResolvedAction in [
+        // Everything, because double Escape cannot be seen while secure input is on.
+        for action: ResolvedAction in everyAction + [
             .type(text: "abc"), .type(text: "\n"), .key(KeyStroke(key: "return")),
             .key(KeyStroke(key: "v", modifiers: [.command])),
         ] {
@@ -133,6 +142,7 @@ final class SafetyTests: XCTestCase {
             XCTAssertEqual(error as? ActingError, .secureInputActive)
         }
         XCTAssertEqual(rig.poster.events, [])
+        XCTAssertEqual(rig.apps.calls, [])
 
         // Turning on part way through typing stops the rest.
         let flag = OSAllocatedUnfairLock(initialState: false)
@@ -143,9 +153,9 @@ final class SafetyTests: XCTestCase {
     }
 
     func testRule_secureInput_harmlessActionPasses() async throws {
-        let secure = Rig(secure: { true })
-        try await secure.performer.perform(.scroll(direction: .up, amount: 1, at: nil))
-        XCTAssertEqual(secure.poster.events.count, 1)
+        let scrolling = Rig(secure: { false })
+        try await scrolling.performer.perform(.scroll(direction: .up, amount: 1, at: nil))
+        XCTAssertEqual(scrolling.poster.events.count, 1)
         let normal = Rig()
         try await normal.performer.perform(.type(text: "a"))
         XCTAssertEqual(normal.poster.events.count, 2)

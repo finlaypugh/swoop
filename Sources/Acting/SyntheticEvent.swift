@@ -3,13 +3,13 @@ import Foundation
 import SwoopShared
 
 /// Marks every event Swoop posts, so its own input is never mistaken for the user's.
-public enum SwoopEventTag {
+enum SwoopEventTag {
     /// Value stored in `eventSourceUserData` ("SWOOP" in ASCII).
-    public static let value: Int64 = 0x53_574F_4F50
+    static let value: Int64 = 0x53_574F_4F50
 }
 
 /// One low-level input event, before it becomes a CGEvent.
-public enum SyntheticEvent: Equatable, Sendable {
+enum SyntheticEvent: Equatable, Sendable {
     case mouseMoved(to: ScreenPoint)
     case mouseDown(button: MouseButton, at: ScreenPoint, clickState: Int)
     case mouseUp(button: MouseButton, at: ScreenPoint, clickState: Int)
@@ -21,45 +21,61 @@ public enum SyntheticEvent: Equatable, Sendable {
     case scroll(vertical: Int, horizontal: Int)
 }
 
-/// Sends events to the system. Tests record them instead.
-public protocol EventPosting: Sendable {
-    func post(_ event: SyntheticEvent) throws
+/// An event that is ready to go. Posting it cannot fail, so whoever holds the release of a button or key can always
+/// send it.
+struct PreparedEvent {
+    let post: () -> Void
 }
 
-/// Posts real CGEvents, each tagged with `SwoopEventTag.value`.
-public struct CGEventPoster: EventPosting {
-    public init() {}
+/// Sends events to the system. Tests record them instead.
+protocol EventPosting: Sendable {
+    /// Throws when macOS would silently drop everything.
+    func checkAccess() throws
+    func prepare(_ event: SyntheticEvent) throws -> PreparedEvent
+}
 
-    public func post(_ event: SyntheticEvent) throws {
-        guard let cgEvent = Self.makeCGEvent(event) else { throw ActingError.eventUnavailable }
-        cgEvent.post(tap: .cghidEventTap)
+/// Posts real CGEvents, each tagged with `SwoopEventTag.value`. Internal, because it skips every safeguard.
+struct CGEventPoster: EventPosting {
+    func checkAccess() throws {
+        if !CGPreflightPostEventAccess() { throw ActingError.inputNotAllowed }
     }
 
-    /// Builds the tagged CGEvent without posting it.
+    func prepare(_ event: SyntheticEvent) throws -> PreparedEvent {
+        guard let cgEvent = Self.makeCGEvent(event) else { throw ActingError.eventUnavailable }
+        return PreparedEvent { cgEvent.post(tap: .cghidEventTap) }
+    }
+
+    /// Builds the tagged CGEvent without posting it. Never falls back to the default source, which would mix in keys
+    /// the user is holding.
     static func makeCGEvent(_ event: SyntheticEvent) -> CGEvent? {
-        // A private source and explicit flags keep keys the user is holding out of Swoop's events.
-        let source = CGEventSource(stateID: .privateState)
+        guard let source = CGEventSource(stateID: .privateState) else { return nil }
+        // Without this, macOS may hold back the user's own input, Escape included, for a moment after each event.
+        source.localEventsSuppressionInterval = 0
+        let everything: CGEventFilterMask = [
+            .permitLocalMouseEvents, .permitLocalKeyboardEvents, .permitSystemDefinedEvents,
+        ]
+        source.setLocalEventsFilterDuringSuppressionState(everything, state: .eventSuppressionStateSuppressionInterval)
+        source.setLocalEventsFilterDuringSuppressionState(everything, state: .eventSuppressionStateRemoteMouseDrag)
+
         let result: CGEvent?
         var flags: CGEventFlags = []
         switch event {
         case .mouseMoved(let point):
-            result = CGEvent(
-                mouseEventSource: source, mouseType: .mouseMoved,
-                mouseCursorPosition: CGPoint(x: point.x, y: point.y), mouseButton: .left)
+            result = mouse(.mouseMoved, .left, at: point, source: source)
         case .mouseDown(let button, let point, let clickState):
-            result = CGEvent(
-                mouseEventSource: source, mouseType: button == .left ? .leftMouseDown : .rightMouseDown,
-                mouseCursorPosition: CGPoint(x: point.x, y: point.y), mouseButton: button == .left ? .left : .right)
+            let left = button == .left
+            result = mouse(left ? .leftMouseDown : .rightMouseDown, left ? .left : .right, at: point, source: source)
             result?.setIntegerValueField(.mouseEventClickState, value: Int64(clickState))
         case .mouseUp(let button, let point, let clickState):
-            result = CGEvent(
-                mouseEventSource: source, mouseType: button == .left ? .leftMouseUp : .rightMouseUp,
-                mouseCursorPosition: CGPoint(x: point.x, y: point.y), mouseButton: button == .left ? .left : .right)
+            let left = button == .left
+            result = mouse(left ? .leftMouseUp : .rightMouseUp, left ? .left : .right, at: point, source: source)
             result?.setIntegerValueField(.mouseEventClickState, value: Int64(clickState))
         case .key(let code, let down, let modifiers):
             result = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: down)
-            flags = Self.flags(for: modifiers)
+            flags = FixedKeyCodes.ownFlags(of: code)
+            for modifier in modifiers { flags.insert(modifier.eventFlag) }
         case .text(let string, let down):
+            // Key code 0 is "a". Apps read the text instead, but a virtual machine or remote desktop may read the code.
             result = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: down)
             let units = Array(string.utf16)
             result?.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units)
@@ -73,12 +89,23 @@ public struct CGEventPoster: EventPosting {
         return result
     }
 
-    private static func flags(for modifiers: Set<KeyModifier>) -> CGEventFlags {
-        var flags: CGEventFlags = []
-        if modifiers.contains(.command) { flags.insert(.maskCommand) }
-        if modifiers.contains(.shift) { flags.insert(.maskShift) }
-        if modifiers.contains(.option) { flags.insert(.maskAlternate) }
-        if modifiers.contains(.control) { flags.insert(.maskControl) }
-        return flags
+    private static func mouse(
+        _ type: CGEventType, _ button: CGMouseButton, at point: ScreenPoint, source: CGEventSource
+    ) -> CGEvent? {
+        CGEvent(
+            mouseEventSource: source, mouseType: type,
+            mouseCursorPosition: CGPoint(x: point.x, y: point.y), mouseButton: button)
+    }
+}
+
+extension KeyModifier {
+    /// The flag macOS puts on events while this modifier is held.
+    var eventFlag: CGEventFlags {
+        switch self {
+        case .command: return .maskCommand
+        case .shift: return .maskShift
+        case .option: return .maskAlternate
+        case .control: return .maskControl
+        }
     }
 }

@@ -75,19 +75,71 @@ final class PerformerTests: XCTestCase {
         XCTAssertEqual(rig.apps.calls, ["open Notes", "quit Notes"])
     }
 
-    func testInvalidNumbersAreRefused() async {
-        let rig = Rig()
+    func testLimits() async {
         let bad = ScreenPoint(x: .nan, y: 0)
-        for action: ResolvedAction in [
-            .click(at: bad, button: .left, count: 1),
-            .click(at: point, button: .left, count: 3),
-            .scroll(direction: .up, amount: 1, at: bad),
-            .wait(seconds: .infinity),
-        ] {
-            let error = await rig.performInTask(action)
-            XCTAssertNotNil(error as? ActingError)
+        let longest = TaskLimits.maxTypedCharacters
+        let refused: [(ResolvedAction, String)] = [
+            (.click(at: bad, button: .left, count: 1), "the position is not a number"),
+            (.scroll(direction: .up, amount: 1, at: bad), "the position is not a number"),
+            (.click(at: offScreen, button: .left, count: 1), "the position is not on a display"),
+            (.scroll(direction: .up, amount: 1, at: offScreen), "the position is not on a display"),
+            (.click(at: point, button: .left, count: 0), "only single and double clicks"),
+            (.click(at: point, button: .left, count: 3), "only single and double clicks"),
+            (.scroll(direction: .up, amount: 0, at: nil), "the scroll distance is out of range"),
+            (.scroll(direction: .up, amount: -5, at: nil), "the scroll distance is out of range"),
+            (.scroll(direction: .up, amount: 21, at: nil), "the scroll distance is out of range"),
+            (.wait(seconds: -0.1), "the wait is out of range"),
+            (.wait(seconds: 10.1), "the wait is out of range"),
+            (.wait(seconds: .nan), "the wait is out of range"),
+            (.wait(seconds: .infinity), "the wait is out of range"),
+            (.type(text: String(repeating: "a", count: longest + 1)), "the text is too long"),
+        ]
+        let rig = Rig()
+        for (action, why) in refused {
+            await assertThrows(.invalidAction(why), rig, action)
         }
         XCTAssertEqual(rig.poster.events, [])
+
+        let accepted: [(ResolvedAction, Int)] = [
+            (.click(at: point, button: .left, count: 1), 3),
+            (.click(at: point, button: .left, count: 2), 5),
+            (.scroll(direction: .up, amount: 1, at: nil), 1),
+            (.scroll(direction: .up, amount: 20, at: nil), 20),
+            (.wait(seconds: 0), 0),
+            (.wait(seconds: 10), 0),
+            (.type(text: String(repeating: "a", count: longest)), 2 * longest),
+        ]
+        for (action, events) in accepted {
+            let rig = Rig()
+            let error = await rig.performInTask(action)
+            XCTAssertNil(error)
+            XCTAssertEqual(rig.poster.events.count, events)
+        }
+    }
+
+    func testTextThatIsRefused() async {
+        let rig = Rig()
+        for text in ["a\tb", "a\nb", "a\r\nb", "\n\n", "\t\n"] {
+            await assertThrows(
+                .invalidAction("text after a line break or tab must be a new action"), rig, .type(text: text))
+        }
+        for text in ["\u{F700}", "\u{F8FF}", "a\u{2028}", "a\u{2029}", "\u{202E}a", "a\u{2066}", "\u{85}", "\u{0B}"] {
+            await assertThrows(.invalidAction("the text holds control characters"), rig, .type(text: text))
+        }
+        let pile = "e" + String(repeating: "\u{301}", count: 20)
+        await assertThrows(.invalidAction("the text holds a character that is too long"), rig, .type(text: pile))
+        XCTAssertEqual(rig.poster.events, [])
+    }
+
+    func testTextMayEndWithOneLineBreakOrTab() async throws {
+        let cases: [(String, UInt16)] = [("\r\n", 36), ("\r", 36), ("\n", 36), ("\t", 48)]
+        for (text, code) in cases {
+            let rig = Rig()
+            try await rig.performer.perform(.type(text: text))
+            XCTAssertEqual(rig.poster.events, [
+                .key(code: code, down: true, modifiers: []), .key(code: code, down: false, modifiers: []),
+            ])
+        }
     }
 
     func testCancelAfterMouseDownReleasesButton() async {
@@ -129,32 +181,34 @@ final class PerformerTests: XCTestCase {
                 try await performer.perform(action)
             }
             let result = await task.result
-            XCTAssertThrowsError(try result.get())
+            XCTAssertThrowsError(try result.get()) { XCTAssertTrue($0 is CancellationError) }
         }
         XCTAssertEqual(rig.poster.events, [])
         XCTAssertEqual(rig.apps.calls, [])
     }
 
     func testStaleActionStaysDeadAfterReset() async {
-        let gate = StopGate()
-        let poster = RecordingPoster(onPost: { _ in
+        let gate = openGate()
+        let rig = Rig(gate: gate, onPost: { _ in
             gate.stop()
             gate.reset()
         })
-        let performer = InputPerformer(
-            gate: gate, poster: poster, apps: RecordingApps(), layout: FakeLayout(),
-            isSecureInputActive: { false }, sleep: { _ in })
-        do {
-            try await performer.perform(.type(text: "abc"))
-            XCTFail("expected a stop")
-        } catch {
-            XCTAssertEqual(error as? ActingError, .stopped)
-        }
-        XCTAssertEqual(poster.events, [.text("a", down: true), .text("a", down: false)])
+        await assertThrows(.stopped, rig, .type(text: "abc"))
+        XCTAssertEqual(rig.poster.events, [.text("a", down: true), .text("a", down: false)])
+    }
+
+    func testPauseAndResumeDuringAnActionIsNotCalledAStop() async {
+        let gate = openGate()
+        let rig = Rig(gate: gate, onPost: { _ in
+            gate.pause()
+            gate.reset()
+        })
+        await assertThrows(.superseded, rig, .type(text: "abc"))
+        XCTAssertEqual(rig.poster.events.count, 2)
     }
 
     func testPauseNeverDowngradesStop() {
-        let gate = StopGate()
+        let gate = openGate()
         gate.stop()
         gate.pause()
         XCTAssertEqual(gate.state, .stopped)
@@ -166,37 +220,6 @@ final class PerformerTests: XCTestCase {
         let summaries = everyAction.map { InputPerformer.summary(of: $0) }
         XCTAssertTrue(summaries.allSatisfy { $0.hasPrefix("Would ") })
         XCTAssertEqual(summaries[3], "Would press command+s")
-    }
-
-    func testAppNames() {
-        XCTAssertEqual(AppLocator.cleanName(" Notes.app "), "Notes")
-        XCTAssertNil(AppLocator.cleanName("../Notes"))
-        XCTAssertNil(AppLocator.cleanName("/usr/bin/true"))
-        XCTAssertNil(AppLocator.cleanName(""))
-        let found = AppLocator.find("notes", in: ["/one", "/two"]) { $0 == "/two" ? ["Notes.app"] : ["Other.app"] }
-        XCTAssertEqual(found, "/two/Notes.app")
-        XCTAssertNil(AppLocator.find("Mail", in: ["/one"]) { _ in [] })
-    }
-
-    func testEveryCGEventIsTagged() throws {
-        let events: [SyntheticEvent] = [
-            .mouseMoved(to: point),
-            .mouseDown(button: .right, at: point, clickState: 1),
-            .mouseUp(button: .left, at: point, clickState: 2),
-            .key(code: 1, down: true, modifiers: [.command]),
-            .text("a", down: false),
-            .scroll(vertical: 3, horizontal: 0),
-        ]
-        for event in events {
-            let made = try XCTUnwrap(CGEventPoster.makeCGEvent(event))
-            XCTAssertEqual(made.getIntegerValueField(.eventSourceUserData), SwoopEventTag.value)
-        }
-        let key = try XCTUnwrap(CGEventPoster.makeCGEvent(events[3]))
-        XCTAssertTrue(key.flags.contains(.maskCommand))
-    }
-
-    func testSystemLayoutReadsTheCurrentKeyboard() async {
-        let code = await SystemKeyLayout().keyCode(for: "a", command: true)
-        XCTAssertNotNil(code)
+        XCTAssertEqual(summaries[4], "Would scroll down 2 at (10.0, 20.0)")
     }
 }
