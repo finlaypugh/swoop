@@ -374,6 +374,7 @@ final class TaskCoordinator: AssistantControlling {
             taskSummary: run.rounds > 1 || !run.steps.isEmpty
                 ? TaskSummary.make(request: run.request, steps: run.steps) : nil)
 
+        run.gate.beginReply()
         var reader = ReplyReader()
         var commands = 0
         let pauses = run.pauses
