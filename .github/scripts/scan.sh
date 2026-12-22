@@ -6,6 +6,12 @@ set -euo pipefail
 export LC_ALL=C
 cd "$(git rev-parse --show-toplevel)"
 
+shallow=$(git rev-parse --is-shallow-repository)
+if [ "$shallow" != false ]; then
+  echo "::error title=Secret scan::this clone does not hold the whole history; run \"git fetch --unshallow\" first"
+  echo "Secret scan FAILED"; exit 1
+fi
+
 fail=0
 report() { echo "::error title=Secret scan::$1"; fail=1; }
 broken() { echo "::error title=Secret scan::the scan itself failed: $1"; echo "Secret scan FAILED"; exit 1; }

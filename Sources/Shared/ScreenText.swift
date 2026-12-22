@@ -14,12 +14,13 @@ public enum ScreenText {
     public static let maxLength = 200
 
     /// Returns the text on one line, at most `limit` scalars long, with no angle brackets, double quotes, control
-    /// characters or invisible characters.
+    /// characters or characters that cannot be seen.
     public static func clean(_ text: String, limit: Int = maxLength) -> String {
         var output = String.UnicodeScalarView()
         var count = 0
         var needsSpace = false
         for scalar in text.unicodeScalars {
+            if isInvisible(scalar) { continue }
             var next = scalar
             switch scalar {
             case "<", "\u{FF1C}", "\u{FE64}":
@@ -54,12 +55,31 @@ public enum ScreenText {
         return String(output)
     }
 
-    /// Breaks anything that looks like one of the delimiters in text that sits outside the screen block, such as the
-    /// user's own request. Other text is unchanged.
+    /// Characters that show nothing: variation selectors, Hangul fillers, zero-width characters and the like, and the
+    /// blank Braille cell, which Unicode does not list with them.
+    private static func isInvisible(_ scalar: Unicode.Scalar) -> Bool {
+        scalar.properties.isDefaultIgnorableCodePoint || scalar == "\u{2800}"
+    }
+
+    /// Breaks the delimiters in text that sits outside the screen block, such as the user's own request: also when they
+    /// are spaced out, hold invisible characters or attributes, or miss their closing bracket. Other text, such as
+    /// "<screenshot>" or "x < screen width", is unchanged.
     public static func withoutDelimiters(_ text: String) -> String {
-        let name = "screen".map { String($0) }.joined(separator: "\\p{Cf}*")
+        let hidden = "\\p{Cf}\\p{Default_Ignorable_Code_Point}\u{2800}"
+        let open = "[<\u{FF1C}\u{FE64}]"
+        let close = "[>\u{FF1E}\u{FE65}]"
+        let slash = "[/\u{FF0F}]"
+        let name = "screen".map { String($0) }.joined(separator: "[\(hidden)]*") + "(?![\\p{L}\\p{N}_-])"
+        let shapes = [
+            // A closing delimiter, finished or not.
+            "[\\s\(hidden)]*\(slash)[\\s/\u{FF0F}\(hidden)]*\(name)",
+            // An opening one, however it is spaced.
+            "[\\s\(hidden)]*\(name)[\\s/\(hidden)]*\(close)",
+            // An opening one with attributes, or cut off at the end of the text.
+            "[\(hidden)]*\(name)(?:\\s[^<>]*\(close)|[\\s/\(hidden)]*$)",
+        ]
         return text.replacingOccurrences(
-            of: "[<\u{FF1C}\u{FE64}](?=[\\s/\u{FF0F}\\p{Cf}]*\(name))",
+            of: "\(open)(?=\(shapes.joined(separator: "|")))",
             with: "\u{2039}",
             options: [.regularExpression, .caseInsensitive]
         )

@@ -3,19 +3,17 @@ import SwiftUI
 /// Asks before a risky action.
 ///
 /// The main action has no keyboard shortcut. It runs from a click, from an assistive technology pressing it,
-/// or from moving focus to it and pressing Space. Escape cancels, and Cancel asks for the keyboard focus
-/// first. Only the first answer to a request counts.
+/// or from moving the focus to it and pressing Space. Escape cancels. The card itself takes the keyboard focus
+/// first, so a stray Return, Enter or Space answers nothing. Only the first answer to a request counts.
 ///
 /// What the card cannot do by itself, so the caller must:
 /// - Show it in a window of its own that can become key. Return is ignored only while the focus is inside the
 ///   card, so another button with `.defaultAction` in the same window could still fire.
 /// - Send no synthetic clicks or keys while it is showing. The card cannot tell them from the user's.
 ///
-/// Buttons may only take the focus when "Keyboard navigation" is on in System Settings. Without it, Escape
+/// Buttons can only take the focus when "Keyboard navigation" is on in System Settings. Without it, Escape
 /// still cancels and approving takes a click.
 public struct ConfirmationCard: View {
-    enum Field { case cancel, confirm }
-
     /// Everything that makes this a different question. A new value starts again with fresh focus and answer.
     private struct Identity: Hashable {
         let requestID: AnyHashable?
@@ -27,9 +25,6 @@ public struct ConfirmationCard: View {
     /// Deliberately none: a stray Return must never approve a risky action.
     static let confirmShortcut: KeyboardShortcut? = nil
     static let cancelShortcut: KeyboardShortcut? = .cancelAction
-
-    /// Where the focus starts. Only tests change it.
-    var initialFocus = Field.cancel
 
     private let requestID: AnyHashable?
     private let title: String
@@ -74,7 +69,6 @@ public struct ConfirmationCard: View {
 
     public var body: some View {
         ConfirmationContent(
-            initialFocus: initialFocus,
             title: title,
             detail: detail,
             confirmTitle: confirmTitle,
@@ -130,9 +124,8 @@ private struct ConfirmationContent: View {
     /// What the keypad's Enter key types.
     private static let keypadEnter = KeyEquivalent("\u{3}")
 
-    @FocusState private var focus: ConfirmationCard.Field?
+    @FocusState private var isCardFocused: Bool
     @State private var gate = AnswerGate()
-    let initialFocus: ConfirmationCard.Field
     let title: String
     let detail: String
     let confirmTitle: String
@@ -151,10 +144,14 @@ private struct ConfirmationContent: View {
         }
         .accessibilityAddTraits(.isModal)
         .accessibilityAction(.escape) { answer(.cancel) }
-        .defaultFocus($focus, initialFocus)
+        // The edit interaction takes the focus whatever the Mac's keyboard navigation setting is.
+        .focusable(interactions: .edit)
+        .focusEffectDisabled()
+        .focused($isCardFocused)
+        .defaultFocus($isCardFocused, true)
         .onAppear {
             gate.cardAppeared(at: ProcessInfo.processInfo.systemUptime)
-            focus = initialFocus
+            isCardFocused = true
         }
         .onKeyPress(keys: [.return, Self.keypadEnter]) { _ in .handled }
     }
@@ -198,11 +195,9 @@ private struct ConfirmationContent: View {
             Button(cancelTitle, role: .cancel) { answer(.cancel) }
                 .buttonStyle(.swoopSecondary)
                 .keyboardShortcut(ConfirmationCard.cancelShortcut)
-                .focused($focus, equals: .cancel)
             Button(confirmTitle, role: isDestructive ? .destructive : nil) { answer(.confirm) }
                 .buttonStyle(.swoopPrimary)
                 .keyboardShortcut(ConfirmationCard.confirmShortcut)
-                .focused($focus, equals: .confirm)
         }
         .lineLimit(1)
         .frame(maxWidth: .infinity, alignment: .trailing)
