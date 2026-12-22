@@ -1,58 +1,6 @@
 import Foundation
 import SwoopShared
 
-/// Makes text taken from the screen safe to place between the screen delimiters.
-enum ScreenText {
-    /// Longest screen string sent, in Unicode scalars.
-    static let maxLength = 200
-
-    /// Returns the text on one line, with no angle brackets, double quotes, control or invisible characters.
-    static func clean(_ text: String, limit: Int = maxLength) -> String {
-        var output = String.UnicodeScalarView()
-        var count = 0
-        var needsSpace = false
-        for scalar in text.unicodeScalars {
-            var next = scalar
-            switch scalar {
-            case "<", "\u{FF1C}", "\u{FE64}": next = "\u{2039}"
-            case ">", "\u{FF1E}", "\u{FE65}": next = "\u{203A}"
-            case "\"": next = "'"
-            default:
-                switch scalar.properties.generalCategory {
-                case .control, .lineSeparator, .paragraphSeparator, .spaceSeparator:
-                    needsSpace = count > 0
-                    continue
-                case .format, .privateUse, .unassigned:
-                    continue
-                default:
-                    break
-                }
-            }
-            if count >= limit {
-                output.append("\u{2026}")
-                break
-            }
-            if needsSpace {
-                output.append(" ")
-                count += 1
-                needsSpace = false
-            }
-            output.append(next)
-            count += 1
-        }
-        return String(output)
-    }
-
-    /// Breaks any screen delimiter in text that sits outside the screen block. Other text is unchanged.
-    static func withoutDelimiters(_ text: String) -> String {
-        text.replacingOccurrences(
-            of: "<(?=[\\s/\\p{Cf}]*screen)",
-            with: "\u{2039}",
-            options: [.regularExpression, .caseInsensitive]
-        )
-    }
-}
-
 /// A short summary of a task, given to a new model when Swoop switches tier.
 public enum TaskSummary {
     /// Longest summary, in Unicode scalars.
@@ -112,7 +60,7 @@ enum PromptBuilder {
 
     /// The screen as text: one element per line, between the delimiters.
     static func render(_ snapshot: ScreenSnapshot) -> String {
-        var lines = ["<screen>"]
+        var lines = [ScreenText.openingDelimiter]
         if let app = snapshot.app { lines.append("App: \"\(ScreenText.clean(app.name))\"") }
         if let title = snapshot.windowTitle { lines.append("Window: \"\(ScreenText.clean(title))\"") }
         if !snapshot.isAccessibilityAvailable { lines.append("The element list is not available.") }
@@ -121,7 +69,7 @@ enum PromptBuilder {
         lines += snapshot.elements.prefix(maxElements).map { "- \(describe($0))" }
         let hidden = snapshot.elements.count - maxElements
         if hidden > 0 { lines.append("(\(hidden) more elements not listed)") }
-        lines.append("</screen>")
+        lines.append(ScreenText.closingDelimiter)
         return lines.joined(separator: "\n")
     }
 
