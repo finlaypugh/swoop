@@ -15,15 +15,10 @@ final class TestWindow<Content: View> {
     private let window: KeyWindow
     private let host: NSHostingView<Content>
 
-    init(_ view: Content) {
-        _ = NSApplication.shared
-        // Lets buttons take the focus, for this process only, whatever the Mac's own setting is.
-        var arguments = UserDefaults.standard.volatileDomain(forName: UserDefaults.argumentDomain)
-        arguments["AppleKeyboardUIMode"] = 3
-        UserDefaults.standard.setVolatileDomain(arguments, forName: UserDefaults.argumentDomain)
-
+    init(_ view: Content, size: CGSize = CGSize(width: 500, height: 500)) {
+        KeyboardNavigation.turnOnForThisProcess()
         window = KeyWindow(
-            contentRect: NSRect(x: -5000, y: -5000, width: 500, height: 500),
+            contentRect: NSRect(origin: CGPoint(x: -5000, y: -5000), size: size),
             styleMask: [.borderless],
             backing: .buffered,
             defer: false
@@ -39,12 +34,27 @@ final class TestWindow<Content: View> {
     /// Extra detail for a failure message.
     var state: String {
         let responder = window.firstResponder.map { String(describing: type(of: $0)) } ?? "none"
-        return "first responder: \(responder), keyboard access: \(NSApplication.shared.isFullKeyboardAccessEnabled)"
+        let access = NSApplication.shared.isFullKeyboardAccessEnabled
+        return "first responder: \(responder), keyboard access: \(access), tree: \(Self.describe(host, depth: 0))"
+    }
+
+    private static func describe(_ element: Any, depth: Int) -> String {
+        guard depth < 12, let element = element as? NSAccessibilityProtocol else { return "?" }
+        let children = (element.accessibilityChildren() ?? []).map { describe($0, depth: depth + 1) }
+        let name = "\(element.accessibilityRole()?.rawValue ?? "-"):\(element.accessibilityLabel() ?? "-")"
+        return name + "@\(element.accessibilityFrame())" + "[" + children.joined(separator: ", ") + "]"
     }
 
     func show(_ view: Content) {
         host.rootView = view
         host.layoutSubtreeIfNeeded()
+    }
+
+    /// What the window's content looks like, at one or two pixels per point.
+    func bitmap() -> NSBitmapImageRep? {
+        guard let bitmap = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { return nil }
+        host.cacheDisplay(in: host.bounds, to: bitmap)
+        return bitmap
     }
 
     func close() {
@@ -99,6 +109,22 @@ final class TestWindow<Content: View> {
             keyCode: key.code
         )
     }
+}
+
+/// Makes buttons focusable whatever the Mac's own "Keyboard navigation" setting is. Only this test process
+/// sees the change; the setting itself is not touched.
+@MainActor
+private enum KeyboardNavigation {
+    static func turnOnForThisProcess() {
+        _ = once
+    }
+
+    private static let once: Void = {
+        _ = NSApplication.shared
+        let alwaysOn: @convention(block) (AnyObject) -> Bool = { _ in true }
+        let getter = #selector(getter: NSApplication.isFullKeyboardAccessEnabled)
+        class_replaceMethod(NSApplication.self, getter, imp_implementationWithBlock(alwaysOn), "B@:")
+    }()
 }
 
 enum TestKey {
