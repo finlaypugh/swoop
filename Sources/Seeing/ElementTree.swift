@@ -148,7 +148,8 @@ struct ElementFlattener {
             let candidate = element(
                 for: node, info: info, id: walk.tree.elements.count + 1, frame: frame,
                 isFocused: isFocused, inTerminal: inTerminal, walk: &walk)
-            // An empty web area is listed too: it tells `ImageNeed` that the page is missing.
+            // Web areas are listed even without text. An empty one tells `ImageNeed` that the page is missing, and the
+            // safety checks need the page's place to tell the browser's address box from fields in the page.
             let isInteresting = candidate.isSecure || isFocused || Self.controlRoles.contains(info.role)
                 || info.role == "AXWebArea" || !candidate.label.isEmpty || !(candidate.value ?? "").isEmpty
             // The window's title is reported on its own.
@@ -269,8 +270,10 @@ struct ElementFlattener {
             || (isInTerminal && (isTextEntry || isFocused) && !label.lowercased().contains("terminal"))
         if needsMarker { label = label.isEmpty ? "terminal" : "\(label) (terminal)" }
 
+        // The safety checks tell search fields apart by their role, but Accessibility only says so in the subrole.
+        let role = isTextEntry && info.subrole == "AXSearchField" ? "AXSearchField" : info.role
         return UIElement(
-            id: id, role: info.role, label: label, value: value, frame: frame,
+            id: id, role: role, label: label, value: value, frame: frame,
             isEnabled: info.isEnabled, isSecure: isSecure)
     }
 

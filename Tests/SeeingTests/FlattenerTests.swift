@@ -409,6 +409,37 @@ final class FlattenerTests: XCTestCase {
         XCTAssertEqual(ElementFlattener.clean(" \n ", limit: 4), "")
     }
 
+    // MARK: What the safety checks need to know a browser's address box
+
+    func testSearchFieldsAreReportedByRole() {
+        let search = FakeNode("AXTextField", title: "Find", value: "tea") { $0.subrole = "AXSearchField" }
+        let secret = FakeNode("AXTextField", title: "Password", value: "made-up") { $0.subrole = "AXSearchField" }
+        let button = FakeNode("AXButton", title: "Go") { $0.subrole = "AXSearchField" }
+        let tree = flatten(window([search, secret, button]), focused: search)
+        XCTAssertEqual(tree.elements.map(\.role), ["AXSearchField", "AXSearchField", "AXButton"])
+        XCTAssertEqual(tree.elements.map(\.value), ["tea", nil, nil])
+        XCTAssertEqual(tree.elements.map(\.isSecure), [false, true, false])
+        XCTAssertEqual(tree.focused?.role, "AXSearchField")
+        XCTAssertEqual(flatten(nil, focused: search).focused?.role, "AXSearchField")
+    }
+
+    func testBrowserPageAndAddressBoxAreListedWithTheirPlaceAndValue() {
+        let address = FakeNode(
+            "AXTextField", value: "https://example.org/tea", frame: ScreenRect(x: 100, y: 10, width: 500, height: 30)
+        ) { $0.detail = "Address and search bar" }
+        let field = FakeNode("AXTextField", title: "Name", frame: ScreenRect(x: 20, y: 80, width: 100, height: 20))
+        // The page has no title and is longer than the window.
+        let page = FakeNode("AXWebArea", frame: ScreenRect(x: 0, y: 50, width: 800, height: 5000), kids: [field])
+        let tree = flatten(window([FakeNode("AXToolbar", kids: [address]), page]), focused: address)
+        XCTAssertEqual(tree.elements.map(\.role), ["AXTextField", "AXWebArea", "AXTextField"])
+        XCTAssertEqual(tree.focused, tree.elements[0])
+        XCTAssertEqual(tree.focused?.label, "Address and search bar")
+        XCTAssertEqual(tree.focused?.value, "https://example.org/tea")
+        XCTAssertEqual(tree.focused?.isSecure, false)
+        XCTAssertEqual(tree.elements[1].frame, ScreenRect(x: 0, y: 50, width: 800, height: 550))
+        XCTAssertTrue(tree.isComplete)
+    }
+
     // MARK: Menus
 
     func testOpenMenusAreFoundAndListedFirst() {
