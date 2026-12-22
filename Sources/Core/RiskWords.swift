@@ -43,7 +43,7 @@ enum RiskWords {
     }
 
     private static let passwordWords: WordSet = [
-        "passcode", "passphrase", "pwd", "kennwort", "contrasena", "contrasenya", "senha", "wachtwoord", "motdepasse",
+        "password", "passcode", "passphrase", "pwd", "kennwort", "contrasena", "contrasenya", "senha", "wachtwoord", "motdepasse",
     ]
 
     private static let privatePhrases = [

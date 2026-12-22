@@ -391,7 +391,7 @@ final class SafetyPolicyTests: XCTestCase {
         for label in ["\u{041F}\u{0430}\u{0440}\u{043E}\u{043B}\u{044C}", "\u{5BC6}\u{7801}", "", "Recovery key", "Seed phrase", "API key"] {
             assertAsks(.type(text: "x"), focused(Fixtures.element(2, "AXTextField", label)), .passwordField, label)
         }
-        for label in ["Passwort", "Kennwort", "Contrase\u{00F1}a", "Mot de passe", "Senha", "password2", "Passwords", "newpassword", "Wachtwoord"] {
+        for label in ["Passwort", "Kennwort", "Contrase\u{00F1}a", "Mot de passe", "Senha", "Pass word", "Pass-code", "password2", "Passwords", "newpassword", "Wachtwoord"] {
             assertRefused(.type(text: "x"), focused(Fixtures.element(2, "AXTextField", label)), .passwordField, label)
         }
         assertRuns(.type(text: "x"), focused(Fixtures.element(2, "AXTextArea", ""), Fixtures.editor))
