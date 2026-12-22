@@ -133,8 +133,10 @@ final class AppleSpeechRecognizer: SpeechRecognizing {
     func finish() async -> String {
         stopMicrophone()
         request?.endAudio()
-        let text = await transcript?.result(timeout: 2) ?? ""
-        cancel()
+        guard let current = transcript else { return "" }
+        let text = await current.result(timeout: 2)
+        // A newer recording may have started while waiting; leave that one alone.
+        if transcript === current { cancel() }
         return text
     }
 
