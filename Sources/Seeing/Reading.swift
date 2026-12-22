@@ -23,4 +23,10 @@ struct ChildList<Node> {
     var nodes: [Node] = []
     /// True when children are missing, because the read failed or there were too many.
     var isIncomplete = false
+
+    /// Keeps the first `limit` nodes. Read one more than that to find out whether there are more.
+    func cut(to limit: Int) -> ChildList {
+        guard nodes.count > limit else { return self }
+        return ChildList(nodes: Array(nodes.prefix(limit)), isIncomplete: true)
+    }
 }

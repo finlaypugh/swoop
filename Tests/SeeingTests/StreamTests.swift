@@ -17,6 +17,17 @@ private extension FrameBox {
     func show(width: Int = 4) {
         receive(.complete, pixels: makePixels(width: width), displayTime: uptime(), now: uptime())
     }
+
+    /// Goes on delivering new frames until the stream stops, as a real one does.
+    func keepShowing(width: Int) {
+        show(width: width)
+        Task {
+            while stopReason == nil {
+                show(width: width)
+                try await Task.sleep(nanoseconds: 5_000_000)
+            }
+        }
+    }
 }
 
 /// A made-up capture system. Stream number n shows frames of width n.
@@ -29,26 +40,43 @@ private final class FakeCapturer: ScreenCapturing, @unchecked Sendable {
     var excludesSwoop = [true]
     private var preparations = 0
     var isSwoopShown = false
+    /// Answers about Swoop's windows given before `isSwoopShown` counts.
+    var firstShownAnswers: [Bool] = []
+    var displayFrame = ScreenRect(x: 0, y: 0, width: 4, height: 4)
     var startDelay = 0.0
+    /// While one of these is set, the call does not return.
+    let holdsPrepare = Gate()
+    let holdsStart = Gate()
+    let holdsStop = Gate()
+    /// Runs before each stream comes up.
+    var beforeStart: (@Sendable () async -> Void)?
+    private var windows: [ScreenRect?] = []
     var startFailure: ScreenReadingError?
     /// Called with each new stream, once it is up.
     var onStart: @Sendable (FrameBox, Int) -> Void = { box, number in box.show(width: number) }
 
+    var preparedWindows: [ScreenRect?] { lock.withLock { windows } }
     var boxes: [FrameBox] { lock.withLock { madeBoxes } }
     var stops: [Int] { lock.withLock { stopped } }
 
     func prepare(for window: ScreenRect?) async throws -> any PreparedCapture {
+        await holdsPrepare.pass()
         let excludes = lock.withLock { () -> Bool in
             defer { preparations += 1 }
+            windows.append(window)
             return excludesSwoop[min(preparations, excludesSwoop.count - 1)]
         }
         return Prepared(owner: self, target: CaptureTarget(
-            displayID: 1, displayFrame: ScreenRect(x: 0, y: 0, width: 4, height: 4), excludesSwoop: excludes))
+            displayID: 1, displayFrame: displayFrame, excludesSwoop: excludes))
     }
 
-    func isSwoopOnScreen() -> Bool { isSwoopShown }
+    func isSwoopOnScreen() -> Bool {
+        lock.withLock { firstShownAnswers.isEmpty ? isSwoopShown : firstShownAnswers.removeFirst() }
+    }
 
     private func start(_ box: FrameBox) async throws -> any CaptureSession {
+        await holdsStart.pass()
+        await beforeStart?()
         if startDelay > 0 { try? await Task.sleep(nanoseconds: UInt64(startDelay * 1_000_000_000)) }
         if let startFailure { throw startFailure }
         let number = lock.withLock { () -> Int in
@@ -68,7 +96,29 @@ private final class FakeCapturer: ScreenCapturing, @unchecked Sendable {
     private struct Session: CaptureSession {
         let owner: FakeCapturer
         let number: Int
-        func stop() async { owner.lock.withLock { owner.stopped.append(number) } }
+        func stop() async {
+            owner.lock.withLock { owner.stopped.append(number) }
+            await owner.holdsStop.pass()
+        }
+    }
+}
+
+/// Holds up whoever comes to it while it is closed, whether cancelled or not.
+final class Gate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var isClosed = false
+    private var arrivals = 0
+
+    var arrivalCount: Int { lock.withLock { arrivals } }
+    func close() { lock.withLock { isClosed = true } }
+    func open() { lock.withLock { isClosed = false } }
+
+    func pass() async {
+        lock.withLock { arrivals += 1 }
+        while lock.withLock({ isClosed }) {
+            // Not `Task.sleep` alone, which returns at once in a cancelled task.
+            await Task.detached { try? await Task.sleep(nanoseconds: 2_000_000) }.value
+        }
     }
 }
 
@@ -97,7 +147,25 @@ final class StreamTests: XCTestCase {
         box.receive(.idle, pixels: nil, displayTime: nil, now: 12)
         XCTAssertNotNil(box.freshBuffer(since: 10, startedAt: 5))
         XCTAssertNil(box.freshBuffer(since: 13, startedAt: 5))
-        box.receive(.blank, pixels: nil, displayTime: nil, now: 14)
+    }
+
+    func testBlankedOrSuspendedScreenDropsTheFrame() {
+        for status in [SCFrameStatus.blank, .suspended] {
+            let box = FrameBox()
+            box.receive(.complete, pixels: makePixels(), displayTime: 11, now: 11)
+            XCTAssertNotNil(box.freshBuffer(since: 10, startedAt: 5))
+            box.receive(status, pixels: nil, displayTime: nil, now: 12)
+            XCTAssertNil(box.freshBuffer(since: 10, startedAt: 5))
+        }
+    }
+
+    func testMissingOrFutureDisplayTimeIsNotTrusted() {
+        let box = FrameBox()
+        box.receive(.complete, pixels: makePixels(), displayTime: nil, now: 11)
+        XCTAssertNotNil(box.freshBuffer(since: 10.7, startedAt: 5))
+        XCTAssertNil(box.freshBuffer(since: 10.9, startedAt: 5))
+        box.receive(.complete, pixels: makePixels(), displayTime: 20, now: 12)
+        XCTAssertNotNil(box.freshBuffer(since: 12, startedAt: 5))
         XCTAssertNil(box.freshBuffer(since: 13, startedAt: 5))
     }
 
@@ -128,10 +196,8 @@ final class StreamTests: XCTestCase {
         let capturer = FakeCapturer()
         let source = StreamFrameSource(capturer: capturer, limits: CaptureLimits(confirmation: 10))
         _ = try await source.frame(for: nil)
-        let second = Task { try await source.frame(for: nil) }
-        try await Task.sleep(nanoseconds: 50_000_000)
-        capturer.boxes[0].show(width: 9)
-        let width = try await second.value.image.width
+        capturer.boxes[0].keepShowing(width: 9)
+        let width = try await source.frame(for: nil).image.width
         XCTAssertEqual(width, 9)
         XCTAssertEqual(capturer.boxes.count, 1)
         await source.stop(endOfTask: true)
@@ -156,15 +222,7 @@ final class StreamTests: XCTestCase {
         let capturer = FakeCapturer()
         capturer.startDelay = 0.05
         let source = StreamFrameSource(capturer: capturer, limits: CaptureLimits(confirmation: 10))
-        // Keeps confirming, as a real stream does.
-        capturer.onStart = { box, _ in
-            Task {
-                while box.stopReason == nil {
-                    box.show()
-                    try await Task.sleep(nanoseconds: 5_000_000)
-                }
-            }
-        }
+        capturer.onStart = { box, number in box.keepShowing(width: number) }
         async let first = source.frame(for: nil)
         async let second = source.frame(for: nil)
         _ = try await (first, second)
@@ -175,14 +233,10 @@ final class StreamTests: XCTestCase {
     func testStopDuringStartUpEndsTheRequestAndTheStream() async {
         let capturer = FakeCapturer()
         let source = StreamFrameSource(capturer: capturer, limits: quick)
-        capturer.onStart = { box, _ in
-            box.show()
-            Task { await source.stop(endOfTask: true) }
-            // The stop is handled before the start returns.
-            Thread.sleep(forTimeInterval: 0.1)
-        }
+        capturer.beforeStart = { await source.stop(endOfTask: true) }
         await assertThrows(.noFrame) { try await source.frame(for: nil) }
-        XCTAssertEqual(capturer.stops, [1])
+        capturer.beforeStart = nil
+        await eventually { capturer.stops == [1] }
     }
 
     func testStopWhileWaitingForAFrameEndsTheRequest() async {
@@ -191,19 +245,72 @@ final class StreamTests: XCTestCase {
         let source = StreamFrameSource(capturer: capturer, limits: CaptureLimits(firstFrame: 60))
         let request = Task { try await source.frame(for: nil) }
         await eventually { capturer.boxes.count == 1 }
-        try? await Task.sleep(nanoseconds: 50_000_000)
         await source.stop(endOfTask: true)
         await assertThrows(.noFrame) { try await request.value }
-        XCTAssertEqual(capturer.stops, [1])
+        await eventually { capturer.stops == [1] }
         XCTAssertEqual(capturer.boxes.count, 1)
+    }
+
+    func testStopAndCancellationDoNotWaitForAHungSystem() async {
+        let capturer = FakeCapturer()
+        capturer.holdsPrepare.close()
+        let source = StreamFrameSource(capturer: capturer, limits: CaptureLimits(startUp: 120))
+        let begin = Date()
+        let first = Task { try await source.frame(for: nil) }
+        await eventually { capturer.holdsPrepare.arrivalCount == 1 }
+        let queued = Task { try await source.frame(for: nil) }
+        queued.cancel()
+        do {
+            _ = try await queued.value
+            XCTFail("expected an error")
+        } catch {
+            XCTAssertTrue(error is CancellationError)
+        }
+        await source.stop(endOfTask: true)
+        await assertThrows(.noFrame) { try await first.value }
+        XCTAssertLessThan(Date().timeIntervalSince(begin), 60)
+        XCTAssertTrue(capturer.boxes.isEmpty)
+        capturer.holdsPrepare.open()
+    }
+
+    func testHungPreparationAndHungStopAreGivenUp() async throws {
+        let capturer = FakeCapturer()
+        let source = StreamFrameSource(capturer: capturer, limits: CaptureLimits(startUp: 1))
+        capturer.holdsPrepare.close()
+        await assertThrows(.noFrame) { try await source.frame(for: nil) }
+        XCTAssertTrue(capturer.boxes.isEmpty)
+        capturer.holdsPrepare.open()
+
+        _ = try await source.frame(for: nil)
+        capturer.holdsStop.close()
+        await source.stop(endOfTask: true)
+        XCTAssertEqual(capturer.stops, [1])
+        capturer.holdsStop.open()
+    }
+
+    func testChangedDisplayGetsANewStreamForTheRequestedWindow() async throws {
+        let capturer = FakeCapturer()
+        capturer.onStart = { box, number in box.keepShowing(width: number) }
+        let source = StreamFrameSource(capturer: capturer, limits: CaptureLimits(confirmation: 10))
+        let window = ScreenRect(x: 1, y: 1, width: 2, height: 2)
+        _ = try await source.frame(for: window)
+        let larger = ScreenRect(x: 0, y: 0, width: 8, height: 8)
+        capturer.displayFrame = larger
+        let second = try await source.frame(for: nil)
+        XCTAssertEqual(second.displayFrame, larger)
+        XCTAssertEqual(second.image.width, 2)
+        XCTAssertEqual(capturer.stops, [1])
+        XCTAssertEqual(capturer.preparedWindows, [window, nil])
+        await source.stop(endOfTask: true)
     }
 
     func testStartUpThatHangsIsGivenUpAndItsLateStreamStopped() async {
         let capturer = FakeCapturer()
-        capturer.startDelay = 0.5
-        let source = StreamFrameSource(
-            capturer: capturer, limits: CaptureLimits(startUp: 0.05, firstFrame: 0.1, confirmation: 0.1))
+        capturer.holdsStart.close()
+        let source = StreamFrameSource(capturer: capturer, limits: CaptureLimits(startUp: 1))
         await assertThrows(.noFrame) { try await source.frame(for: nil) }
+        XCTAssertTrue(capturer.boxes.isEmpty)
+        capturer.holdsStart.open()
         await eventually { capturer.stops == [1] }
     }
 
@@ -245,7 +352,37 @@ final class StreamTests: XCTestCase {
         await source.stop(endOfTask: true)
     }
 
+    func testCaptureEndedByTheUserDuringARequestStaysOff() async {
+        let capturer = FakeCapturer()
+        capturer.onStart = { box, _ in box.markStopped(.stoppedByUser) }
+        let source = StreamFrameSource(capturer: capturer, limits: quick)
+        await assertThrows(.stoppedByUser) { try await source.frame(for: nil) }
+        await assertThrows(.stoppedByUser) { try await source.frame(for: nil) }
+        XCTAssertEqual(capturer.boxes.count, 1)
+    }
+
+    func testCaptureEndedByTheUserBeforeAnIdleStopStaysOff() async throws {
+        let capturer = FakeCapturer()
+        let source = StreamFrameSource(capturer: capturer, limits: quick)
+        _ = try await source.frame(for: nil)
+        capturer.boxes[0].markStopped(.stoppedByUser)
+        await source.stop(endOfTask: false)
+        await assertThrows(.stoppedByUser) { try await source.frame(for: nil) }
+        XCTAssertEqual(capturer.boxes.count, 1)
+    }
+
     // MARK: Swoop's own windows
+
+    func testSwoopWindowThatClosesDuringTheRequestIsLeftOutOfANewPicture() async throws {
+        let capturer = FakeCapturer()
+        capturer.excludesSwoop = [false, true]
+        capturer.firstShownAnswers = [true]
+        let source = StreamFrameSource(capturer: capturer, limits: quick)
+        let width = try await source.frame(for: nil).image.width
+        XCTAssertEqual(width, 2)
+        XCTAssertEqual(capturer.stops, [1])
+        await source.stop(endOfTask: true)
+    }
 
     func testPictureThatMayShowSwoopIsNeverReturned() async {
         let capturer = FakeCapturer()
@@ -273,6 +410,8 @@ final class StreamTests: XCTestCase {
     func testStreamThatShowsSwoopIsReplacedOnceSwoopIsListed() async throws {
         let capturer = FakeCapturer()
         capturer.excludesSwoop = [false, true]
+        // The first stream goes on confirming its frame, so only the rule can end it.
+        capturer.onStart = { box, number in box.keepShowing(width: number) }
         let source = StreamFrameSource(capturer: capturer, limits: CaptureLimits(confirmation: 10))
         _ = try await source.frame(for: nil)
         let width = try await source.frame(for: nil).image.width

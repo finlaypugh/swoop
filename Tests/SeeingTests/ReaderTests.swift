@@ -12,6 +12,8 @@ private final class FakeSystem: ScreenSystem, @unchecked Sendable {
     var contents = WindowContents(title: "Library")
     var window: ScreenRect?
     private(set) var reads = 0
+    private(set) var readProcesses: [Int32] = []
+    private(set) var deadlines: [Double] = []
     /// Runs during each read, on the thread that would block.
     var duringRead: (@Sendable (_ isCancelled: @Sendable () -> Bool) -> Void)?
     /// Runs before each answer about the front app.
@@ -26,6 +28,8 @@ private final class FakeSystem: ScreenSystem, @unchecked Sendable {
         processID: Int32, deadline: Double, isCancelled: @escaping @Sendable () -> Bool
     ) -> WindowContents {
         reads += 1
+        readProcesses.append(processID)
+        deadlines.append(deadline)
         duringRead?(isCancelled)
         return contents
     }
@@ -36,7 +40,7 @@ private final class FakeSystem: ScreenSystem, @unchecked Sendable {
 private final class FakeSource: FrameSource, @unchecked Sendable {
     private let lock = NSLock()
     private var starts = 0
-    private var stops = 0
+    private var stops: [Bool] = []
     private var windows: [ScreenRect?] = []
     var failure: ScreenReadingError?
     /// Runs while a frame is being made.
@@ -44,7 +48,11 @@ private final class FakeSource: FrameSource, @unchecked Sendable {
 
     var requestedWindows: [ScreenRect?] { lock.withLock { windows } }
     var frameCount: Int { lock.withLock { starts } }
-    var stopCount: Int { lock.withLock { stops } }
+    var stopCount: Int { stopKinds.count }
+    /// For each stop, whether it was the end of the task.
+    var stopKinds: [Bool] { lock.withLock { stops } }
+    /// Runs before a stop is done.
+    var duringStop: (@Sendable () async -> Void)?
 
     func frame(for window: ScreenRect?) async throws -> CapturedFrame {
         lock.withLock {
@@ -58,7 +66,8 @@ private final class FakeSource: FrameSource, @unchecked Sendable {
     }
 
     func stop(endOfTask: Bool) async {
-        lock.withLock { stops += 1 }
+        await duringStop?()
+        lock.withLock { stops.append(endOfTask) }
     }
 }
 
@@ -120,8 +129,9 @@ final class ReaderTests: XCTestCase {
         XCTAssertEqual(image.pixelWidth, 600)
         XCTAssertEqual(image.pixelHeight, 400)
         XCTAssertEqual(image.screenFrame, system.window)
+        XCTAssertEqual(source.requestedWindows, [system.window])
         await reader.stop()
-        XCTAssertEqual(source.stopCount, 1)
+        XCTAssertEqual(source.stopKinds, [true])
     }
 
     func testImageWithoutScreenRecordingStartsNoCapture() async {
@@ -146,7 +156,7 @@ final class ReaderTests: XCTestCase {
         // The watchdog may already be done, so wait for what it does.
         await eventually { source.stopCount == 1 }
         XCTAssertEqual(clock.now, 120)
-        XCTAssertEqual(source.stopCount, 1)
+        XCTAssertEqual(source.stopKinds, [false])
         let running = await keeper.isRunning
         XCTAssertFalse(running)
     }
@@ -267,6 +277,9 @@ final class ReaderTests: XCTestCase {
         }
         let snapshot = await ScreenReader(system: system, source: FakeSource()).snapshot()
         XCTAssertEqual(system.reads, 2)
+        XCTAssertEqual(system.readProcesses, [2, 3])
+        XCTAssertEqual(system.deadlines.count, 2)
+        XCTAssertEqual(system.deadlines.first, system.deadlines.last)
         XCTAssertEqual(snapshot.app?.name, "Notes")
         XCTAssertEqual(snapshot.windowTitle, "Library")
     }
@@ -345,6 +358,75 @@ final class ReaderTests: XCTestCase {
         XCTAssertEqual(source.stopCount, 2)
         let running = await keeper.isRunning
         XCTAssertFalse(running)
+    }
+
+    func testCaptureIsWatchedAgainAfterARestartAndAfterAFailure() async throws {
+        let clock = FakeClock()
+        let source = FakeSource()
+        let keeper = FrameKeeper(source: source, now: { clock.now }, sleep: { clock.advance($0) })
+        _ = try await keeper.frame(for: nil)
+        await eventually { source.stopCount == 1 }
+        _ = try await keeper.frame(for: nil)
+        await eventually { source.stopCount == 2 }
+        source.failure = .noFrame
+        _ = try? await keeper.frame(for: nil)
+        await eventually { source.stopCount == 3 }
+        XCTAssertEqual(source.stopKinds, [false, false, false])
+    }
+
+    func testOldRequestThatEndsLateLeavesTheNewerCaptureAlone() async throws {
+        let source = FakeSource()
+        let keeper = FrameKeeper(source: source, now: { 0 }, sleep: { _ in
+            try? await Task.sleep(nanoseconds: 3_600_000_000_000)
+        })
+        let gate = Gate()
+        gate.close()
+        source.duringFrame = { await gate.pass() }
+        let old = Task { try await keeper.frame(for: nil) }
+        await eventually { gate.arrivalCount == 1 }
+        await keeper.stop()
+        source.duringFrame = nil
+        _ = try await keeper.frame(for: nil)
+        gate.open()
+        do {
+            _ = try await old.value
+            XCTFail("expected an error")
+        } catch {
+            XCTAssertEqual(error as? ScreenReadingError, .noFrame)
+        }
+        XCTAssertEqual(source.stopCount, 1)
+        let running = await keeper.isRunning
+        XCTAssertTrue(running)
+        await keeper.stop()
+    }
+
+    func testRequestDuringAnIdleStopWaitsForIt() async throws {
+        let clock = FakeClock()
+        let source = FakeSource()
+        let keeper = FrameKeeper(source: source, now: { clock.now }, sleep: { _ in
+            try? await Task.sleep(nanoseconds: 3_600_000_000_000)
+        })
+        _ = try await keeper.frame(for: nil)
+        clock.advance(120)
+        let gate = Gate()
+        gate.close()
+        source.duringStop = { await gate.pass() }
+        let idle = Task { await keeper.stopIfIdle() }
+        await eventually { gate.arrivalCount == 1 }
+        // Notes how many stops were done when the new request reached the source.
+        let sawStop = Flag()
+        source.duringFrame = { [unowned source] in
+            if source.stopCount == 1 { sawStop.set() }
+        }
+        let request = Task { try await keeper.frame(for: nil) }
+        while await !keeper.isRunning { await Task.yield() }
+        gate.open()
+        _ = try await request.value
+        _ = await idle.value
+        XCTAssertTrue(sawStop.isSet)
+        source.duringFrame = nil
+        source.duringStop = nil
+        await keeper.stop()
     }
 
     func testCaptureIsNotIdleDuringARequest() async throws {

@@ -46,6 +46,8 @@ actor FrameKeeper {
     /// Changes with every `stop`. A request that holds an older one must not start or keep a capture.
     private(set) var ticket = 0
     private(set) var isRunning = false
+    /// An idle stop on its way to the source. A new request waits for it, so that it cannot hit the new capture.
+    private var idleStop: Task<Void, Never>?
     private(set) var watchdog: Task<Void, Never>?
 
     init(
@@ -69,6 +71,8 @@ actor FrameKeeper {
         idle.touch(at: now())
         let result: Result<CapturedFrame, Error>
         do {
+            await idleStop?.value
+            guard mine == ticket else { throw ScreenReadingError.noFrame }
             result = .success(try await source.frame(for: window))
         } catch {
             result = .failure(error)
@@ -99,7 +103,10 @@ actor FrameKeeper {
         isRunning = false
         watchdog?.cancel()
         watchdog = nil
-        await source.stop(endOfTask: false)
+        let stopping = Task { [source] in await source.stop(endOfTask: false) }
+        idleStop = stopping
+        await stopping.value
+        idleStop = nil
         return true
     }
 

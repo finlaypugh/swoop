@@ -1,4 +1,5 @@
 import ApplicationServices
+import Foundation
 import SwoopShared
 
 /// An `ElementNode` backed by a live accessibility element.
@@ -18,6 +19,7 @@ struct AXNode: ElementNode {
         kAXRoleAttribute, kAXSubroleAttribute, kAXTitleAttribute, kAXDescriptionAttribute,
         kAXRoleDescriptionAttribute, "AXPlaceholderValue", kAXHelpAttribute, kAXIdentifierAttribute,
         "AXDOMClassList", kAXPositionAttribute, kAXSizeAttribute, kAXEnabledAttribute, kAXSelectedAttribute,
+        "AXDOMIdentifier",
     ]
 
     func info() -> NodeInfo {
@@ -35,15 +37,17 @@ struct AXNode: ElementNode {
         info.role = values[0] as? String ?? ""
         info.subrole = values[1] as? String ?? ""
         // Without either of them a password field cannot be ruled out.
-        info.isSubroleUnknown = values[0...1].contains { value in
-            error(in: value).map { !meansAbsent($0) } ?? false
-        }
+        info.isSubroleUnknown = values[0...1].contains(where: isUnreadable)
+        // The texts that may name a password field: 2 to 8 and 13, but not the role description.
+        info.isNameUnknown = ([2, 3] + Array(5...8) + [13]).contains { isUnreadable(values[$0]) }
+        info.isIncomplete = values.contains(where: isUnreadable)
         info.title = values[2] as? String ?? ""
         info.detail = values[3] as? String ?? ""
         info.roleDescription = values[4] as? String ?? ""
         info.placeholder = values[5] as? String ?? ""
         info.help = values[6] as? String ?? ""
         info.hints = [values[7] as? String ?? ""] + (values[8] as? [String] ?? [])
+            + [values[13] as? String ?? ""]
         var origin = CGPoint.zero
         var size = CGSize.zero
         if read(values[9], .cgPoint, into: &origin), read(values[10], .cgSize, into: &size) {
@@ -55,12 +59,10 @@ struct AXNode: ElementNode {
         return info
     }
 
-    func value() -> Reading<String> {
+    func value(isText: Bool) -> Reading<String> {
         switch copy(kAXValueAttribute) {
         case .value(let raw):
-            if let text = raw as? String { return .value(text) }
-            if let number = raw as? NSNumber { return .value(number.stringValue) }
-            return .absent
+            return Self.text(from: raw, isText: isText)
         case .absent:
             return .absent
         case .failed:
@@ -68,11 +70,21 @@ struct AXNode: ElementNode {
         }
     }
 
+    /// A value of another type is normal for a tab group, for example, but in a text field it must not look empty.
+    static func text(from raw: AnyObject, isText: Bool) -> Reading<String> {
+        if let text = raw as? String { return .value(text) }
+        if let text = raw as? NSAttributedString { return .value(text.string) }
+        if let number = raw as? NSNumber { return .value(number.stringValue) }
+        return isText ? .failed : .absent
+    }
+
     func children(role: String, limit: Int) -> ChildList<AXNode> {
         if role == "AXTable" || role == "AXOutline" {
-            var rows = nodes(kAXVisibleRowsAttribute, from: 0, limit: limit)
+            var rows = nodes(kAXVisibleRowsAttribute, from: 0, limit: limit + 1).cut(to: limit)
             if !rows.nodes.isEmpty {
-                if let header = node("AXHeader").found { rows.nodes.insert(header, at: 0) }
+                let header = node("AXHeader")
+                if let found = header.found { rows.nodes.insert(found, at: 0) }
+                if header.isFailed { rows.isIncomplete = true }
                 return rows
             }
         }
@@ -80,7 +92,7 @@ struct AXNode: ElementNode {
         guard first.nodes.count >= limit else { return first }
 
         // A long list: prefer what is on screen, or else read both ends, since a chat is scrolled to the bottom.
-        let visible = nodes("AXVisibleChildren", from: 0, limit: limit)
+        let visible = nodes("AXVisibleChildren", from: 0, limit: limit + 1).cut(to: limit)
         if !visible.nodes.isEmpty { return visible }
         var count: CFIndex = 0
         guard AXUIElementGetAttributeValueCount(element, kAXChildrenAttribute as CFString, &count) == .success
@@ -141,6 +153,10 @@ struct AXNode: ElementNode {
     /// True for the errors that say "there is none" rather than "no answer".
     private static func meansAbsent(_ error: AXError) -> Bool {
         error == .noValue || error == .attributeUnsupported
+    }
+
+    private static func isUnreadable(_ value: AnyObject) -> Bool {
+        error(in: value).map { !meansAbsent($0) } ?? false
     }
 
     private static func error(in value: AnyObject) -> AXError? {

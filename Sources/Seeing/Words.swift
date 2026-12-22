@@ -1,3 +1,5 @@
+import Foundation
+
 /// Spots words that give away a terminal or a password field, in labels and in developer identifiers.
 enum Words {
     /// True when a text names a terminal. `inContainer` uses fewer words, to avoid marking unrelated text fields.
@@ -13,10 +15,27 @@ enum Words {
         }
     }
 
+    /// True when one of the words that Core's terminal rule knows stands alone in the label. An apostrophe or a hyphen
+    /// joins words here, since a marker too many does no harm.
+    static func sayTerminalPlainly(_ label: String) -> Bool {
+        let words = label.lowercased().split(whereSeparator: \.isWhitespace).map { word in
+            word.trimmingCharacters(in: CharacterSet(charactersIn: "()[],.:;"))
+        }
+        return words.contains { ["terminal", "xterm", "shell", "powershell", "console"].contains($0) }
+            || zip(words, words.dropFirst()).contains { $0 == "command" && $1 == "line" }
+    }
+
+    /// Words for a password in some other common languages. Fields named in any other language are not spotted.
+    private static let foreignPasswords = [
+        "passwort", "kennwort", "contraseña", "contrasena", "senha", "wachtwoord", "lösenord", "adgangskode", "hasło",
+        "пароль",
+    ]
+
     /// True when a text names a password, passcode, passphrase or PIN.
     static func namePassword(_ texts: [String]) -> Bool {
         texts.contains { text in
             let lower = text.lowercased()
+            if lower.contains("mot de passe") || foreignPasswords.contains(where: { lower.contains($0) }) { return true }
             guard ["pass", "pin", "pwd"].contains(where: { lower.contains($0) }) else { return false }
             let words = split(text, atCapitals: true) + split(text, atCapitals: false)
             return words.contains { word in

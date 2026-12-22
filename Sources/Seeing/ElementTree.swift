@@ -6,6 +6,10 @@ struct NodeInfo: Equatable, Sendable {
     var subrole = ""
     /// True when the role or subrole could not be read, so the node cannot be ruled out as a password field.
     var isSubroleUnknown = false
+    /// True when a text that might name a password field could not be read.
+    var isNameUnknown = false
+    /// True when any attribute could not be read.
+    var isIncomplete = false
     var title = ""
     var detail = ""
     var roleDescription = ""
@@ -22,8 +26,8 @@ struct NodeInfo: Equatable, Sendable {
 /// One node of an accessibility tree.
 protocol ElementNode {
     func info() -> NodeInfo
-    /// The node's value as text. Never called for secure nodes.
-    func value() -> Reading<String>
+    /// The node's value as text. Never called for secure nodes. `isText` says that the node is a text field.
+    func value(isText: Bool) -> Reading<String>
     func children(role: String, limit: Int) -> ChildList<Self>
     func parent() -> Reading<Self>
     func isSame(as other: Self) -> Bool
@@ -76,8 +80,9 @@ struct ElementFlattener {
     private struct Surroundings {
         var isSecure = false
         var isTerminal = false
+        var isComplete = true
         /// Some ancestor could not be read, so neither can be ruled out.
-        static let unknown = Surroundings(isSecure: true, isTerminal: true)
+        static let unknown = Surroundings(isSecure: true, isTerminal: true, isComplete: false)
     }
 
     /// Flattens the trees under `openMenus` (not clipped) and then `window` (only what lies inside its frame).
@@ -86,7 +91,10 @@ struct ElementFlattener {
     func flatten<Node: ElementNode>(window: Node?, extraRoots openMenus: [Node] = [], focusedNode: Node?) -> FlatTree {
         var walk = Walk<Node>(deadline: deadline ?? now() + limits.maxSeconds, focusedNode: focusedNode)
         // First, while there is time: what the safety checks need most.
-        if let focusedNode { walk.around = surroundings(of: focusedNode, deadline: walk.deadline) }
+        if let focusedNode {
+            walk.around = surroundings(of: focusedNode, deadline: walk.deadline)
+            walk.tree.isComplete = walk.around.isComplete
+        }
         for root in openMenus {
             visit(root, depth: 0, clip: nil, inTerminal: false, walk: &walk)
         }
@@ -95,7 +103,7 @@ struct ElementFlattener {
         }
         if walk.tree.focused == nil, let focusedNode {
             let info = focusedNode.info()
-            if info.isSubroleUnknown { walk.tree.isComplete = false }
+            if Self.isPartlyRead(info) { walk.tree.isComplete = false }
             walk.tree.focused = element(
                 for: focusedNode, info: info, id: 0, frame: info.frame ?? ScreenRect(x: 0, y: 0, width: 0, height: 0),
                 isFocused: true, inTerminal: false, walk: &walk)
@@ -111,9 +119,8 @@ struct ElementFlattener {
         var menus = ChildList<Node>(isIncomplete: children.isIncomplete || items.isIncomplete)
         for (node, isBarItem) in children.nodes.map({ ($0, false) }) + items.nodes.map({ ($0, true) }) {
             let info = isSpent(end) ? NodeInfo(isSubroleUnknown: true) : node.info()
-            if info.isSubroleUnknown {
-                menus.isIncomplete = true
-            } else if isBarItem, info.isSelected {
+            if Self.isPartlyRead(info) { menus.isIncomplete = true }
+            if isBarItem, info.isSelected {
                 let open = node.children(role: info.role, limit: 1)
                 menus.nodes += open.nodes
                 if open.isIncomplete { menus.isIncomplete = true }
@@ -142,7 +149,9 @@ struct ElementFlattener {
         walk.visited += 1
 
         let info = node.info()
-        if info.isSubroleUnknown { walk.tree.isComplete = false }
+        if Self.isPartlyRead(info) { walk.tree.isComplete = false }
+        // These lie over the window and may reach outside it, wherever they sit in the tree.
+        let clip = ["AXMenu", "AXPopover", "AXSheet"].contains(info.role) ? nil : clip
         let isFocused = walk.focusedNode.map { node.isSame(as: $0) } ?? false
         if let frame = visiblePart(of: info.frame, clip: clip) {
             let candidate = element(
@@ -187,12 +196,16 @@ struct ElementFlattener {
         return visible.width > 1 && visible.height > 1 ? visible : nil
     }
 
+    private static func isPartlyRead(_ info: NodeInfo) -> Bool {
+        info.isIncomplete || info.isSubroleUnknown || info.isNameUnknown
+    }
+
     static func isSecure(_ info: NodeInfo) -> Bool {
         if info.role == "AXSecureTextField" || info.subrole == "AXSecureTextField" { return true }
         if info.isSubroleUnknown && info.role.isEmpty { return true }
         guard textEntryRoles.contains(info.role) else { return false }
         // A web field stops being a secure one while its "show password" is on, so its name counts too.
-        return info.isSubroleUnknown
+        return info.isSubroleUnknown || info.isNameUnknown
             || Words.namePassword([info.title, info.detail, info.placeholder, info.help] + info.hints)
     }
 
@@ -215,6 +228,7 @@ struct ElementFlattener {
                 if isSpent(deadline) { return .unknown }
                 let info = ancestor.info()
                 if info.isSubroleUnknown { return .unknown }
+                if Self.isPartlyRead(info) { found.isComplete = false }
                 if info.role == "AXApplication" { return found }
                 if Self.isSecure(info) { found.isSecure = true }
                 if Self.marksTerminal(info) { found.isTerminal = true }
@@ -235,8 +249,8 @@ struct ElementFlattener {
         var isValueUnreadable = false
         // The value is only read once the node is known not to be secure.
         if !isSecure, !info.role.isEmpty, !info.isSubroleUnknown {
-            let reading = node.value()
-            value = reading.found.map { Self.clean($0, limit: limits.maxValue) }
+            let reading = node.value(isText: isTextEntry)
+            value = reading.found.map { Self.clean($0, limit: limits.maxValue, marksCut: true) }
             if value?.isEmpty == true { value = nil }
             isValueUnreadable = isTextEntry && reading.isFailed
             if reading.isFailed { walk.tree.isComplete = false }
@@ -266,9 +280,8 @@ struct ElementFlattener {
         }
         let isInTerminal = inTerminal || (isFocused && walk.around.isTerminal)
             || Words.nameTerminal(info.hints, inContainer: true)
-        let needsMarker = (isNamedTerminal && !Words.nameTerminal([label]))
-            || (isInTerminal && (isTextEntry || isFocused) && !label.lowercased().contains("terminal"))
-        if needsMarker { label = label.isEmpty ? "terminal" : "\(label) (terminal)" }
+        // The safety checks only know whole words, so "webterminal" needs the marker as well.
+        if isNamedTerminal || (isInTerminal && (isTextEntry || isFocused)), !Words.sayTerminalPlainly(label) { label = label.isEmpty ? "terminal" : "\(label) (terminal)" }
 
         // The safety checks tell search fields apart by their role, but Accessibility only says so in the subrole.
         let role = isTextEntry && info.subrole == "AXSearchField" ? "AXSearchField" : info.role
@@ -277,8 +290,8 @@ struct ElementFlattener {
             isEnabled: info.isEnabled, isSecure: isSecure)
     }
 
-    /// One line of text, cut to `limit` characters. Stops reading there, since a value can be a whole document.
-    static func clean(_ text: String, limit: Int) -> String {
+    /// One line of text, cut to `limit` characters, the last one a "…" when `marksCut` is set. Stops reading there, since a value can be a whole document.
+    static func clean(_ text: String, limit: Int, marksCut: Bool = false) -> String {
         var line = ""
         var count = 0
         var needsSpace = false
@@ -287,7 +300,13 @@ struct ElementFlattener {
                 needsSpace = count > 0
                 continue
             }
-            if count + (needsSpace ? 1 : 0) >= limit { break }
+            if count + (needsSpace ? 1 : 0) >= limit {
+                if marksCut {
+                    if count >= limit { line.removeLast() }
+                    line.append("…")
+                }
+                break
+            }
             if needsSpace {
                 line.append(" ")
                 count += 1

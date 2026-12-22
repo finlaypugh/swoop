@@ -57,6 +57,13 @@ enum Geometry {
         return main.map { onScreen.filter { $0.level == menuLevel }.map(\.frame).reduce($0, union) }
     }
 
+    /// True when the app shows a window of any kind other than a menu. Small ones, such as menu bar icons, do not count.
+    static func showsWindow(_ onScreen: [ListedWindow], menuLevel: Int) -> Bool {
+        onScreen.contains {
+            $0.level != menuLevel && $0.frame.width >= minimumWindowSide && $0.frame.height >= minimumWindowSide
+        }
+    }
+
     /// Index of the display showing most of the window, or nil when none of it is on any display.
     static func displayIndex(for window: ScreenRect?, displays: [ScreenRect]) -> Int? {
         guard let window else { return nil }

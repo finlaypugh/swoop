@@ -5,6 +5,8 @@ import SwoopShared
 
 /// Thin wrapper over the accessibility, window list and keyboard APIs.
 struct LiveScreenSystem: ScreenSystem {
+    private static var menuLevel: Int { Int(CGWindowLevelForKey(.popUpMenuWindow)) }
+
     var isAccessibilityAllowed: Bool { ScreenPermissions.hasAccessibility }
     var isScreenRecordingAllowed: Bool { ScreenPermissions.hasScreenRecording }
     var isSecureInputActive: Bool { IsSecureEventInputEnabled() }
@@ -35,7 +37,7 @@ struct LiveScreenSystem: ScreenSystem {
         let tree = flattener.flatten(window: window.found, extraRoots: menus.nodes, focusedNode: focused.found)
         // An app that does not support Accessibility says it has no window, whatever is on screen.
         let missesWindow = window.found == nil
-            && Geometry.frontWindow(reported: nil, onScreen: WindowList.onScreen(processID: processID), menuLevel: 0) != nil
+            && Geometry.showsWindow(WindowList.onScreen(processID: processID), menuLevel: Self.menuLevel)
         let title = window.found?.info().title ?? ""
         return WindowContents(
             title: title.isEmpty ? nil : title,
@@ -55,7 +57,7 @@ struct LiveScreenSystem: ScreenSystem {
         return Geometry.frontWindow(
             reported: reported,
             onScreen: WindowList.onScreen(processID: processID),
-            menuLevel: Int(CGWindowLevelForKey(.popUpMenuWindow))
+            menuLevel: Self.menuLevel
         )
     }
 

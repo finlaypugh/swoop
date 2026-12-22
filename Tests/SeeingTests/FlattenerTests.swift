@@ -35,7 +35,7 @@ final class FakeNode: ElementNode {
 
     func info() -> NodeInfo { details }
 
-    func value() -> Reading<String> {
+    func value(isText: Bool) -> Reading<String> {
         valueReads += 1
         if failsValue { return .failed }
         return text.map { .value($0) } ?? .absent
@@ -285,6 +285,8 @@ final class FlattenerTests: XCTestCase {
             field { $0.placeholder = "PIN" }, field { $0.hints = ["loginPasswordInput"] },
             field { $0.hints = ["", "new-password"] }, field { $0.hints = ["newpassword"] },
             field { $0.title = "Backup passphrase" }, field { $0.hints = ["PINCode"] },
+            field { $0.hints = ["user-pwd"] }, field { $0.hints = ["passwd"] }, field { $0.help = "Your password" },
+            field { $0.title = "Passwort" }, field { $0.title = "Mot de passe" }, field { $0.title = "Contraseña" },
         ]
         let plain = [
             field { $0.title = "Pinterest search" }, field { $0.title = "Shipping" },
@@ -297,7 +299,29 @@ final class FlattenerTests: XCTestCase {
         XCTAssertEqual(flatten(window([button])).elements.map(\.isSecure), [false])
     }
 
+    func testUnreadableNameMakesATextFieldSecure() {
+        let field = FakeNode("AXTextField", value: "made-up-secret") { $0.isNameUnknown = true }
+        let button = FakeNode("AXButton", title: "Go") { $0.isNameUnknown = true }
+        let tree = flatten(window([field, button]))
+        XCTAssertEqual(tree.elements.map(\.isSecure), [true, false])
+        XCTAssertEqual(field.valueReads, 0)
+        XCTAssertFalse(tree.isComplete)
+    }
+
     // MARK: Terminals
+
+    func testJoinedAndPluralWordsGetTheMarkerThatCoreKnows() {
+        for name in ["webterminal", "Terminals", "terminal's", "xterm-view"] {
+            let marked = "\(name) (terminal)"
+            XCTAssertEqual(flatten(window([FakeNode("AXTextArea", title: name)])).elements.map(\.label), [marked])
+            let inside = FakeNode("AXTextArea", title: name)
+            let panel = FakeNode("AXGroup", kids: [inside]) { $0.hints = ["xterm"] }
+            XCTAssertEqual(flatten(window([panel]), focused: inside).focused?.label, marked)
+        }
+        for name in ["Terminal", "my terminal: one", "Command Line", "PowerShell"] {
+            XCTAssertEqual(flatten(window([FakeNode("AXTextArea", title: name)])).elements.map(\.label), [name])
+        }
+    }
 
     func testContainerMarksItsTextFieldsWithoutFocus() {
         let byDetail = FakeNode("AXGroup", kids: [FakeNode("AXTextArea", title: "one")]) { $0.detail = "Terminal" }
@@ -356,7 +380,57 @@ final class FlattenerTests: XCTestCase {
         XCTAssertNil(snapshot.element(at: ScreenPoint(x: 0, y: 0)))
     }
 
+    func testMenusPopoversAndSheetsMayReachOutsideTheWindow() {
+        for role in ["AXMenu", "AXPopover", "AXSheet"] {
+            let field = FakeNode("AXTextField", frame: ScreenRect(x: 850, y: 700, width: 100, height: 20)) {
+                $0.subrole = "AXSecureTextField"
+            }
+            let over = FakeNode(role, frame: ScreenRect(x: 780, y: 150, width: 300, height: 600), kids: [field])
+            let area = FakeNode("AXScrollArea", frame: ScreenRect(x: 0, y: 100, width: 800, height: 100), kids: [over])
+            let tree = flatten(window([area]))
+            XCTAssertEqual(tree.elements.map(\.frame), [ScreenRect(x: 850, y: 700, width: 100, height: 20)], role)
+            XCTAssertEqual(tree.elements.map(\.isSecure), [true], role)
+        }
+    }
+
     // MARK: Failed and cut-off reads
+
+    func testUnreadableAttributeMakesTheListIncomplete() {
+        // Such as a password field whose position could not be read, which is not listed.
+        let lost = FakeNode("AXTextField", frame: nil) {
+            $0.subrole = "AXSecureTextField"
+            $0.isIncomplete = true
+        }
+        let tree = flatten(window([lost]))
+        XCTAssertTrue(tree.elements.isEmpty)
+        XCTAssertFalse(tree.isComplete)
+        XCTAssertFalse(flatten(nil, focused: lost).isComplete)
+
+        // An open menu that looks closed.
+        let item = FakeNode("AXMenuBarItem", title: "File") { $0.isIncomplete = true }
+        let bar = FakeNode("AXMenuBar", kids: [item])
+        let app = FakeNode("AXApplication")
+        XCTAssertTrue(ElementFlattener(now: { 0 }).openMenus(of: app, menuBar: bar).isIncomplete)
+    }
+
+    func testChildrenHiddenByUnknownSurroundingsMakeTheListIncomplete() {
+        let row = FakeNode("AXStaticText", value: "row")
+        let table = FakeNode("AXTable", kids: [row])
+        let root = window([table])
+        XCTAssertTrue(flatten(root, focused: table).isComplete)
+        table.failsParent = true
+        let tree = flatten(root, focused: table)
+        XCTAssertEqual(row.valueReads, 1)
+        XCTAssertFalse(tree.isComplete)
+    }
+
+    func testDeadlineOfTheWholeReadIsKept() {
+        let root = window([FakeNode("AXButton", title: "a")])
+        let late = ElementFlattener(now: { 10 }, deadline: 10).flatten(window: root, focusedNode: nil)
+        XCTAssertTrue(late.elements.isEmpty)
+        XCTAssertFalse(late.isComplete)
+        XCTAssertTrue(ElementFlattener(now: { 10 }, deadline: 11).flatten(window: root, focusedNode: nil).isComplete)
+    }
 
     func testAnyFailedOrCutOffReadMakesTheListIncomplete() {
         let button = FakeNode("AXButton", title: "Play")
@@ -407,6 +481,9 @@ final class FlattenerTests: XCTestCase {
         XCTAssertEqual(ElementFlattener.clean("abc def", limit: 3), "abc")
         XCTAssertEqual(ElementFlattener.clean("abc def", limit: 4), "abc")
         XCTAssertEqual(ElementFlattener.clean(" \n ", limit: 4), "")
+        XCTAssertEqual(ElementFlattener.clean("abcd", limit: 3, marksCut: true), "ab…")
+        XCTAssertEqual(ElementFlattener.clean("abc def", limit: 4, marksCut: true), "abc…")
+        XCTAssertEqual(ElementFlattener.clean("abc  ", limit: 3, marksCut: true), "abc")
     }
 
     // MARK: What the safety checks need to know a browser's address box

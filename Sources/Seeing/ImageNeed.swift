@@ -6,6 +6,8 @@ public enum ImageNeed {
     public static let sparseThreshold = 5
 
     /// Browsers and apps built on Chromium, which may show only their toolbar to Accessibility. Matched as prefixes.
+    /// While they do, their snapshots are never complete, so the safety checks ask before every click. That is
+    /// accepted: Swoop does not change settings of other apps to make them show the page.
     private static let chromiumApps = [
         "com.google.Chrome", "org.chromium.Chromium", "com.microsoft.edgemac", "com.brave.Browser",
         "com.operasoftware.Opera", "com.vivaldi.Vivaldi", "company.thebrowser.", "com.tinyspeck.slackmacgap",

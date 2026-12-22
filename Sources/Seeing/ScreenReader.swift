@@ -73,6 +73,7 @@ public actor ScreenReader: ScreenReading {
         }
         try Task.checkCancellation()
         let frame = try await keeper.frame(for: window, ticket: ticket)
+        guard stops == stopCount else { throw ScreenReadingError.noFrame }
         guard let plan = Geometry.plan(
             window: window,
             display: frame.displayFrame,

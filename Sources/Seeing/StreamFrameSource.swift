@@ -64,6 +64,9 @@ actor StreamFrameSource: FrameSource {
     private var isEndedByUser = false
     /// Finishes when the last request does. Requests take turns, so none can disturb the stream of another.
     private var lastRequest: Task<Void, Never>?
+    /// Requests in progress or waiting, so that a stop can end them at once.
+    private var requests: [Int: Task<CapturedFrame, Error>] = [:]
+    private var requestCount = 0
 
     init(capturer: any ScreenCapturing = LiveCapturer(), limits: CaptureLimits = CaptureLimits()) {
         self.capturer = capturer
@@ -75,24 +78,34 @@ actor StreamFrameSource: FrameSource {
         let stops = stopCount
         let previous = lastRequest
         let task = Task { () async throws -> CapturedFrame in
-            await previous?.value
+            // Can be cancelled while it waits. The limit is only a formality: every request ends by itself.
+            if let previous { try await withTimeLimit(seconds: 300) { await previous.value } }
             return try await self.take(window, requested: requested, stops: stops)
         }
         // Holds no picture, unlike `task`.
-        lastRequest = Task { _ = await task.result }
-        return try await withTaskCancellationHandler {
-            try await task.value
+        lastRequest = Task {
+            await previous?.value
+            _ = await task.result
+        }
+        requestCount += 1
+        let number = requestCount
+        requests[number] = task
+        let result = await withTaskCancellationHandler {
+            await task.result
         } onCancel: {
             task.cancel()
         }
+        requests[number] = nil
+        guard stops == stopCount else { throw ScreenReadingError.noFrame }
+        return try result.get()
     }
 
     func stop(endOfTask: Bool) async {
         stopCount += 1
         let old = running
-        if old?.box.stopReason == .stoppedByUser { isEndedByUser = true }
+        for request in requests.values { request.cancel() }
         if endOfTask { isEndedByUser = false }
-        if let old { await retire(old) }
+        if let old { await retire(old, stops: endOfTask ? nil : stopCount) }
     }
 
     private static func now() -> Double { ProcessInfo.processInfo.systemUptime }
@@ -121,11 +134,11 @@ actor StreamFrameSource: FrameSource {
             try checkWanted(stops)
             guard isFresh, let buffer = current.box.freshBuffer(since: requested, startedAt: current.startedAt) else {
                 let reason = current.box.stopReason ?? .noFrame
-                await retire(current)
+                await retire(current, stops: stops)
                 throw reason
             }
             if !current.target.excludesSwoop, wasSwoopOnScreen || capturer.isSwoopOnScreen() {
-                await retire(current)
+                await retire(current, stops: stops)
                 continue
             }
             let picture = CIImage(cvPixelBuffer: buffer)
@@ -146,7 +159,7 @@ actor StreamFrameSource: FrameSource {
     }
 
     private func start(_ prepared: any PreparedCapture, stops: Int) async throws -> Running {
-        if let running { await retire(running) }
+        if let running { await retire(running, stops: stops) }
         try checkWanted(stops)
         let box = FrameBox()
         let startedAt = Self.now()
@@ -157,15 +170,17 @@ actor StreamFrameSource: FrameSource {
         do {
             try checkWanted(stops)
         } catch {
-            await retire(started)
+            await retire(started, stops: stops)
             throw error
         }
         running = started
         return started
     }
 
-    /// Stops one stream. Leaves any other alone.
-    private func retire(_ old: Running) async {
+    /// Stops one stream. Leaves any other alone. Remembers that the user ended it, unless `stops` is out of date: then
+    /// the task it belonged to is over.
+    private func retire(_ old: Running, stops: Int?) async {
+        if old.box.stopReason == .stoppedByUser, stops == stopCount { isEndedByUser = true }
         if running?.box === old.box { running = nil }
         old.box.markStopped(.noFrame)
         let session = old.session

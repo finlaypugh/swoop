@@ -91,6 +91,30 @@ final class GeometryTests: XCTestCase {
         XCTAssertTrue((90...165).contains(brightness(row: 40)))
     }
 
+    func testCropBelowTheTopStartsThere() throws {
+        // The bottom right quarter, which is all mid-grey.
+        let plan = CropPlan(
+            source: PixelRect(x: 100, y: 50, width: 100, height: 50), outputWidth: 50, outputHeight: 25,
+            screenFrame: display)
+        let result = try ImageEncoder.encode(try XCTUnwrap(makeImage(width: 200, height: 100)), plan: plan)
+        let source = try XCTUnwrap(CGImageSourceCreateWithData(result.jpeg as CFData, nil))
+        let decoded = try XCTUnwrap(CGImageSourceCreateImageAtIndex(source, 0, nil))
+        let bytes = try XCTUnwrap(decoded.dataProvider?.data as Data?)
+        for row in [3, 21] {
+            let brightness = bytes[decoded.bytesPerRow * row + 25 * decoded.bitsPerPixel / 8 + 1]
+            XCTAssertTrue((90...165).contains(brightness), "\(brightness)")
+        }
+    }
+
+    func testAnyWindowButMenusAndSmallOnesCounts() {
+        let large = ScreenRect(x: 0, y: 0, width: 300, height: 200)
+        let icon = ScreenRect(x: 0, y: 0, width: 30, height: 24)
+        XCTAssertTrue(Geometry.showsWindow([ListedWindow(level: 8, frame: large)], menuLevel: 101))
+        XCTAssertFalse(Geometry.showsWindow(
+            [ListedWindow(level: 101, frame: large), ListedWindow(level: 25, frame: icon)], menuLevel: 101))
+        XCTAssertFalse(Geometry.showsWindow([], menuLevel: 101))
+    }
+
     func testCropOutsideTheImageFails() throws {
         let image = try XCTUnwrap(makeImage(width: 10, height: 10))
         let plan = CropPlan(
