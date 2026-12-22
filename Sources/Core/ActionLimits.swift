@@ -3,7 +3,8 @@ import SwoopShared
 
 /// Bounds on what a command may carry, on top of `TaskLimits`. Used by the command reader and again by the step gate.
 public enum ActionLimits {
-    public static let longestLine = 20_000
+    /// In bytes. The longest text allowed can be 5,000 emoji, each written as 12 characters.
+    public static let longestLine = 65_536
     public static let longestAppName = 100
     public static let longestLabel = 200
     public static let longestAnswer = 4_000
@@ -19,7 +20,12 @@ public enum ActionLimits {
             return isValidProse(text, longest: TaskLimits.maxTypedCharacters) ? action : nil
         case let .key(stroke):
             return KeyNames.canonical(stroke).map { .key($0) }
-        case let .openApp(name), let .quitApp(name):
+        case let .openApp(name):
+            // "com.apple.Terminal" ends like a script, but is an app.
+            let isScript = SafetyPolicy.hasScriptEnding(name) && !name.lowercased().hasSuffix(".app")
+                && name.lowercased() != "com.apple.terminal"
+            return isValidAppName(name) && !isScript ? action : nil
+        case let .quitApp(name):
             return isValidAppName(name) ? action : nil
         case .click, .scroll, .wait:
             return action
@@ -35,7 +41,12 @@ public enum ActionLimits {
         }
     }
 
-    /// Text that is not blank or too long and holds no control characters except line breaks and tabs.
+    /// Words for the user: like `isValidProse`, and with something in them to read.
+    static func isValidMessage(_ text: String, longest: Int) -> Bool {
+        isValidProse(text, longest: longest) && !ScreenText.clean(text, limit: 1).isEmpty
+    }
+
+    /// Text that is not empty or too long and holds no control characters except line breaks and tabs.
     static func isValidProse(_ text: String, longest: Int) -> Bool {
         let scalars = text.unicodeScalars
         guard !scalars.isEmpty, scalars.count <= longest else { return false }

@@ -7,11 +7,12 @@ public enum ActionDescriber {
     private static let longestTyped = 30
 
     /// For example: Click "Play". Long typed text is cut short, and never shown when a password field has the focus.
-    public static func describe(_ action: Action, snapshot: ScreenSnapshot) -> String {
+    /// With `point`, a click on a spot in the image is named after what Swoop itself found there.
+    public static func describe(_ action: Action, snapshot: ScreenSnapshot, point: ScreenPoint? = nil) -> String {
         switch action {
         case let .click(target, button, count):
             let verb = button == .right ? "Right-click" : (count > 1 ? "Double-click" : "Click")
-            return "\(verb) \(name(of: target, snapshot))"
+            return "\(verb) \(name(of: target, snapshot, point))"
         case let .type(text):
             return describeTyping(text, snapshot)
         case let .key(stroke):
@@ -34,14 +35,20 @@ public enum ActionDescriber {
         return length > longestTyped ? "\(shown) (\(length) characters)" : shown
     }
 
-    private static func name(of target: ClickTarget, _ snapshot: ScreenSnapshot) -> String {
+    private static func name(of target: ClickTarget, _ snapshot: ScreenSnapshot, _ point: ScreenPoint?) -> String {
         switch target {
         case .element:
             let label = ScreenText.clean(target.element(in: snapshot)?.label ?? "", limit: longestLabel)
             return label.isEmpty ? "an item with no label" : "\u{201C}\(label)\u{201D}"
         case let .imagePoint(_, _, label):
-            // Only the model says so, and the wording makes that clear.
-            return "the spot the model calls \u{201C}\(ScreenText.clean(label, limit: longestLabel))\u{201D}"
+            let said = "\u{201C}\(ScreenText.clean(label, limit: longestLabel))\u{201D}"
+            guard let point, let found = SafetyPolicy.touched(at: point, target: nil, snapshot: snapshot)
+                .first(where: { SafetyPolicy.names($0, at: point) }) else {
+                // Only the model says so, and the wording makes that clear.
+                return "the spot the model calls \(said)"
+            }
+            let seen = "\u{201C}\(ScreenText.clean(found.label, limit: longestLabel))\u{201D}"
+            return seen == said ? seen : "\(seen) (the model calls it \(said))"
         }
     }
 

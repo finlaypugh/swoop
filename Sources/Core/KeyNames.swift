@@ -11,8 +11,11 @@ enum KeyNames {
     ]
 
     /// The same key press with the key spelled the one way, or nil when it is not a key Swoop knows.
+    /// A capital letter on its own means shift and that letter; in "cmd+S" it is just how people write shortcuts.
     static func canonical(_ stroke: KeyStroke) -> KeyStroke? {
-        stroke.canonicalKey.map { KeyStroke(key: $0, modifiers: stroke.modifiers) }
+        guard let key = stroke.canonicalKey else { return nil }
+        let isCapital = stroke.key.count == 1 && stroke.key != stroke.key.lowercased()
+        return KeyStroke(key: key, modifiers: isCapital && stroke.modifiers.isEmpty ? [.shift] : stroke.modifiers)
     }
 
     /// Reads "cmd+shift+s". Strict: no spaces, no repeated modifiers, exactly one key, which comes last.

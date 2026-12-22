@@ -22,15 +22,14 @@ enum Roles {
 /// Which kind of app is in front. Judged by the app's own identity, never by text in its window.
 enum AppKinds {
     static func isSwoop(_ app: AppInfo) -> Bool {
-        let id = app.bundleID.lowercased()
-        return PlainText(app.name).squashed.contains("swoop") || id == "swoop" || id.hasSuffix(".swoop")
+        PlainText(app.name).isWord(in: ["swoop"]) || identifier(app) == "swoop" || identifier(app).hasSuffix(".swoop")
     }
 
     /// Terminals, launchers and script runners: anything where typed text can become a command.
     static func runsCommands(_ app: AppInfo) -> Bool {
         if hasPrefix(app, commandBundles) { return true }
         let name = PlainText(app.name)
-        return name.hasWord(in: commandNames) || name.squashed.contains { wholeCommandNames.contains($0) }
+        return name.hasWord(in: commandNames) || name.isWord(in: wholeCommandNames)
     }
 
     static func isBrowser(_ app: AppInfo) -> Bool { hasPrefix(app, browserBundles) }
@@ -38,8 +37,27 @@ enum AppKinds {
     static func isPlainEditor(_ app: AppInfo) -> Bool { hasPrefix(app, editorBundles) }
     static func isFinder(_ app: AppInfo) -> Bool { hasPrefix(app, ["com.apple.finder"]) }
 
+    static func isSystemSettings(_ app: AppInfo) -> Bool {
+        hasPrefix(app, ["com.apple.systempreferences", "com.apple.systemsettings"])
+            || PlainText(app.name).isWord(in: ["systemsettings", "systempreferences"])
+    }
+
+    /// Code editors with a terminal or command line inside, which may not say what it is.
+    static func hasBuiltInTerminal(_ app: AppInfo) -> Bool {
+        hasPrefix(app, builtInTerminalBundles) || PlainText(app.name).isWord(in: builtInTerminalNames)
+    }
+
+    /// Apps where a text box without a label is normal and not a worry.
+    static func mayHaveUnlabelledBoxes(_ app: AppInfo) -> Bool {
+        isPlainEditor(app) || isMessaging(app) || isFinder(app)
+    }
+
+    private static func identifier(_ app: AppInfo) -> String {
+        app.bundleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
     private static func hasPrefix(_ app: AppInfo, _ list: [String]) -> Bool {
-        let id = app.bundleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let id = identifier(app)
         return list.contains { id == $0 || id.hasPrefix($0 + ".") || id.hasPrefix($0 + "-") }
     }
 
@@ -49,15 +67,25 @@ enum AppKinds {
         "org.tabby", "com.raphaelamorim.rio", "com.termius", "com.panic.prompt", "org.xquartz.x11",
         "com.apple.scripteditor2", "com.apple.automator", "com.apple.shortcuts", "com.apple.spotlight",
         "com.runningwithcrayons.alfred", "com.runningwithcrayons.alfred-preferences", "com.raycast", "at.obdev.launchbar",
-        "com.blacktree.quicksilver",
+        "com.blacktree.quicksilver", "dev.commandline.waveterm", "com.vandyke.securecrt",
     ]
-    private static let commandNames: Set<String> = [
+    private static let builtInTerminalBundles = [
+        "com.microsoft.vscode", "com.microsoft.vscodeinsiders", "com.vscodium", "com.todesktop.230313mzl4w4u92",
+        "com.exafunction.windsurf", "com.jetbrains", "com.google.android.studio", "dev.zed.zed", "com.apple.dt.xcode",
+        "org.gnu.emacs", "org.vim.macvim", "com.panic.nova", "org.eclipse",
+    ]
+    private static let builtInTerminalNames: WordSet = [
+        "code", "visualstudiocode", "vscodium", "cursor", "windsurf", "zed", "xcode", "emacs", "macvim", "neovide", "nova",
+        "eclipse", "androidstudio", "intellijidea", "intellijideaultimate", "intellijideace", "pycharm", "webstorm",
+        "goland", "clion", "rider", "phpstorm", "rubymine", "rustrover", "datagrip",
+    ]
+    private static let commandNames: WordSet = [
         "terminal", "iterm", "iterm2", "kitty", "alacritty", "wezterm", "ghostty", "tabby", "termius", "xterm",
         "xquartz", "alfred", "raycast", "launchbar", "quicksilver", "spotlight",
     ]
-    private static let wholeCommandNames: Set<String> = [
+    private static let wholeCommandNames: WordSet = [
         "hyper", "warp", "rio", "scripteditor", "applescripteditor", "automator", "shortcuts", "prompt", "prompt3",
-        "warppreview",
+        "warppreview", "wave", "waveterm", "securecrt", "coolretroterm",
     ]
     private static let browserBundles = [
         "com.apple.safari", "com.apple.safaritechnologypreview", "com.google.chrome", "org.chromium.chromium",
@@ -78,6 +106,21 @@ enum AppKinds {
     ]
 }
 
+extension ScreenSnapshot {
+    /// The front app, or nil when neither its name nor its identifier is known.
+    var knownApp: AppInfo? {
+        app.flatMap { app in
+            [app.name, app.bundleID].allSatisfy { ScreenText.clean($0).isEmpty } ? nil : app
+        }
+    }
+
+    /// Like `hasSecureElement`, and also knows a password field by its role.
+    func hasPasswordField(at point: ScreenPoint) -> Bool {
+        hasSecureElement(at: point)
+            || (elements + (focused.map { [$0] } ?? [])).contains { $0.role == "AXSecureTextField" && $0.frame.contains(point) }
+    }
+}
+
 /// Facts about where the keyboard would type.
 struct KeyboardFocus {
     let app: AppInfo?
@@ -87,7 +130,7 @@ struct KeyboardFocus {
     let isCommandLine: Bool
 
     init(_ snapshot: ScreenSnapshot) {
-        app = snapshot.app
+        app = snapshot.knownApp
         let focused = snapshot.focused
         element = snapshot.isAccessibilityAvailable ? focused : nil
         isSecure = snapshot.isSecureInputActive || focused.map { Self.isSecure($0, snapshot) } ?? false
@@ -99,12 +142,12 @@ struct KeyboardFocus {
 
     private static func isSecure(_ focused: UIElement, _ snapshot: ScreenSnapshot) -> Bool {
         if focused.isSecure || focused.role == "AXSecureTextField" { return true }
-        if snapshot.hasSecureElement(at: focused.frame.center) { return true }
+        if snapshot.hasPasswordField(at: focused.frame.center) { return true }
         if snapshot.elements.contains(where: { ($0.isSecure || $0.role == "AXSecureTextField") && $0.frame == focused.frame }) {
             return true
         }
         // A password box that shows its text is an ordinary text field to the system.
-        return !Roles.pressable.contains(focused.role) && PlainText(focused.label).hasWord(in: passwordWords)
+        return !Roles.pressable.contains(focused.role) && RiskWords.namesPassword(PlainText(focused.label))
     }
 
     private static func isCommandLine(_ focused: UIElement, _ snapshot: ScreenSnapshot) -> Bool {
@@ -118,13 +161,12 @@ struct KeyboardFocus {
 
     private static func namesCommandLine(_ label: String) -> Bool {
         let text = PlainText(label)
-        return text.hasWord(in: commandLineWords) || text.hasPhrase(["command", "line"])
-            || text.hasPhrase(["command", "prompt"]) || text.hasPhrase(["command", "palette"])
+        return text.hasWord(in: commandLineWords) || text.hasPhrase("command", "line")
+            || text.hasPhrase("command", "prompt") || text.hasPhrase("command", "palette")
     }
 
     private static let windowRoles: Set<String> = ["AXWindow", "AXWebArea", "AXApplication"]
-    private static let passwordWords: Set<String> = ["password", "passcode", "passphrase", "passwd", "pwd"]
-    private static let commandLineWords: Set<String> = [
+    private static let commandLineWords: WordSet = [
         "terminal", "xterm", "shell", "console", "bash", "zsh", "tmux", "powershell", "repl", "ssh",
         "spotlight", "alfred", "raycast",
     ]

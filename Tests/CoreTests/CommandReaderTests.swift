@@ -45,7 +45,7 @@ final class CommandReaderTests: XCTestCase {
     }
 
     func testRule_brokenReply_isBlockedOrAsks() {
-        let long = String(repeating: "a", count: 25_000)
+        let long = String(repeating: "a", count: 70_000)
         let bad: [String] = [
             "", "hello", "null", "[]", "{}", "42", "\"look\"", "```json", "```",
             #"Sure! {"cmd":"look"}"#, #"{"cmd":"look"} done"#, #"{"cmd":"look"}{"cmd":"look"}"#, #"[{"cmd":"look"}]"#,
@@ -83,7 +83,7 @@ final class CommandReaderTests: XCTestCase {
             #"{"cmd":"open","app":"file:x"}"#, #"{"cmd":"open","app":"!!"}"#, "{\"cmd\":\"open\",\"app\":\"\(long.prefix(101))\"}",
             #"{"cmd":"quit"}"#, #"{"cmd":"quit","app":"a/b"}"#,
             #"{"cmd":"wait"}"#, #"{"cmd":"wait","seconds":-1}"#, #"{"cmd":"wait","seconds":3600}"#, #"{"cmd":"wait","seconds":"1"}"#,
-            #"{"cmd":"say"}"#, #"{"cmd":"say","text":""}"#, #"{"cmd":"done","text":4}"#, #"{"cmd":"escalate"}"#,
+            #"{"cmd":"say"}"#, #"{"cmd":"say","text":""}"#, #"{"cmd":"say","text":" \n"}"#, #"{"cmd":"done","text":"\u200b"}"#, #"{"cmd":"escalate","reason":" "}"#, #"{"cmd":"done","text":4}"#, #"{"cmd":"escalate"}"#,
         ]
         for line in bad {
             XCTAssertNil(CommandReader.read(line), String(line.prefix(80)))
@@ -93,6 +93,17 @@ final class CommandReaderTests: XCTestCase {
             XCTAssertEqual(reader.read(#"{"cmd":"click","id":1}"#), .broken, "nothing runs after a bad line")
             XCTAssertTrue(reader.isBroken)
         }
+    }
+
+    func testTheLongestTextFitsInALine() {
+        let text = String(repeating: "\u{1F600}", count: TaskLimits.maxTypedCharacters)
+        let escaped = String(repeating: "\\ud83d\\ude00", count: TaskLimits.maxTypedCharacters)
+        XCTAssertEqual(CommandReader.read("{\"cmd\":\"type\",\"text\":\"\(escaped)\"}"), .action(.type(text: text), riskHint: nil))
+    }
+
+    func testCapitalsHoldShift() {
+        XCTAssertEqual(KeyNames.parse("A"), KeyStroke(key: "a", modifiers: [.shift]))
+        XCTAssertEqual(KeyNames.parse("cmd+S"), KeyStroke(key: "s", modifiers: [.command]))
     }
 
     func testCutShortLinesNeverRun() {

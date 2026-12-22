@@ -44,7 +44,7 @@ extension XCTestCase {
     func gate(
         _ action: Action, _ snapshot: ScreenSnapshot, hint: RiskKind? = nil, image: ScreenImage? = nil
     ) -> (decision: StepDecision, rule: SafetyRule?) {
-        var gate = StepGate()
+        let gate = StepGate()
         let decision = gate.check(.action(action, riskHint: hint), seen: snapshot, image: image, now: snapshot)
         return (decision, gate.lastRule)
     }
@@ -54,8 +54,25 @@ extension XCTestCase {
         file: StaticString = #filePath, line: UInt = #line
     ) {
         let result = gate(action, snapshot, image: image)
-        guard case .run = result.decision else {
-            return XCTFail("\(note) should run, got \(result)", file: file, line: line)
+        XCTAssertEqual(result.decision, .run(expected(action, snapshot)), note, file: file, line: line)
+    }
+
+    /// The action exactly as it was asked for, at the middle of its element or at its spot in `Fixtures.image()`.
+    private func expected(_ action: Action, _ snapshot: ScreenSnapshot) -> ResolvedAction {
+        func place(_ target: ClickTarget) -> ScreenPoint {
+            switch target {
+            case let .element(id): return snapshot.element(id: id)?.frame.center ?? ScreenPoint(x: -1, y: -1)
+            case let .imagePoint(x, y, _): return ScreenPoint(x: x * 2, y: y * 2)
+            }
+        }
+        switch action {
+        case let .click(target, button, count): return .click(at: place(target), button: button, count: count)
+        case let .type(text): return .type(text: text)
+        case let .key(stroke): return .key(stroke)
+        case let .scroll(direction, amount, target): return .scroll(direction: direction, amount: amount, at: target.map { place($0) })
+        case let .openApp(name): return .openApp(name: name)
+        case let .quitApp(name): return .quitApp(name: name)
+        case let .wait(seconds): return .wait(seconds: seconds)
         }
     }
 

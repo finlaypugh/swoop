@@ -8,7 +8,7 @@ final class StepGateTests: XCTestCase {
     // MARK: Step limit
 
     func testRule_stepLimit_isBlockedOrAsks() {
-        var gate = StepGate()
+        let gate = StepGate()
         for step in 1...TaskLimits.maxSteps {
             // Model commands and instant actions share one count.
             let decision = step.isMultiple(of: 2)
@@ -23,7 +23,7 @@ final class StepGateTests: XCTestCase {
     }
 
     func testRule_stepLimit_harmlessActionPasses() {
-        var gate = StepGate(budget: TaskBudget(limit: 1))
+        let gate = StepGate(budget: TaskBudget(limit: 1))
         XCTAssertEqual(gate.check(.say("hi"), seen: Fixtures.screen(), image: nil, now: Fixtures.screen()), .notAnAction(.say("hi")))
         XCTAssertEqual(gate.check(instant: wait, now: Fixtures.screen()), .run(.wait(seconds: 0)))
     }
@@ -34,7 +34,7 @@ final class StepGateTests: XCTestCase {
     }
 
     func testRefusedStepsCount() {
-        var gate = StepGate(budget: TaskBudget(limit: 1))
+        let gate = StepGate(budget: TaskBudget(limit: 1))
         guard case .refused = gate.check(instant: .openApp(name: "a/b"), now: Fixtures.screen()) else {
             return XCTFail("should be refused")
         }
@@ -62,7 +62,7 @@ final class StepGateTests: XCTestCase {
         let play = Fixtures.element(1, "AXButton", "Play")
         let seen = Fixtures.screen(Fixtures.browser, [play])
         func decide(_ action: Action, _ now: ScreenSnapshot) -> StepDecision {
-            var gate = StepGate()
+            let gate = StepGate()
             return gate.check(.action(action, riskHint: nil), seen: seen, image: Fixtures.image(), now: now)
         }
         let point = Action.click(target: .imagePoint(x: 70, y: 55, label: "Play"), button: .left, count: 1)
@@ -83,7 +83,7 @@ final class StepGateTests: XCTestCase {
     }
 
     func testInstantCommandsCannotNameAPlace() {
-        var gate = StepGate()
+        let gate = StepGate()
         assertRefuses(gate.check(instant: clickOne(), now: screen(label: "Play")))
         XCTAssertEqual(gate.lastRule, .brokenReply)
     }
@@ -91,7 +91,7 @@ final class StepGateTests: XCTestCase {
     // MARK: Confirming
 
     private func ask(_ action: Action, _ snapshot: ScreenSnapshot) -> (gate: StepGate, id: UUID)? {
-        var gate = StepGate()
+        let gate = StepGate()
         guard case let .needsConfirmation(request, _) = gate.check(.action(action, riskHint: nil), seen: snapshot, image: Fixtures.image(), now: snapshot) else {
             XCTFail("should ask")
             return nil
@@ -101,7 +101,7 @@ final class StepGateTests: XCTestCase {
 
     private func answer(_ action: Action, asked: ScreenSnapshot, now: ScreenSnapshot, approved: Bool = true) -> StepDecision? {
         guard let question = ask(action, asked) else { return nil }
-        var gate = question.gate
+        let gate = question.gate
         let id = question.id
         let decision = gate.confirm(id, approved: approved, now: now)
         guard case .refused = gate.confirm(id, approved: true, now: asked) else {
@@ -129,19 +129,22 @@ final class StepGateTests: XCTestCase {
     func testNoAndUnknownQuestionsNeverRun() {
         let snapshot = screen(label: "Send")
         assertRefuses(answer(clickOne(), asked: snapshot, now: snapshot, approved: false))
-        var gate = StepGate()
+        let gate = StepGate()
         assertRefuses(gate.confirm(UUID(), approved: true, now: snapshot))
     }
 
     func testANewerStepCancelsTheQuestion() {
         let snapshot = screen(label: "Send")
         guard let question = ask(clickOne(), snapshot) else { return }
-        var gate = question.gate
+        let gate = question.gate
         _ = gate.check(instant: wait, now: snapshot)
         assertRefuses(gate.confirm(question.id, approved: true, now: snapshot))
-        var second = question.gate
+        let second = StepGate()
+        guard case let .needsConfirmation(asked, _) = second.check(.action(clickOne(), riskHint: nil), seen: snapshot, image: nil, now: snapshot) else {
+            return XCTFail("should ask")
+        }
         _ = second.check(.look, seen: snapshot, image: nil, now: snapshot)
-        assertRefuses(second.confirm(question.id, approved: true, now: snapshot))
+        assertRefuses(second.confirm(asked.id, approved: true, now: snapshot))
     }
 
     func testChangesAfterTheQuestionStopTheClick() {
@@ -167,7 +170,7 @@ final class StepGateTests: XCTestCase {
         XCTAssertEqual(answer(enter, asked: asked, now: asked), .run(.key(KeyStroke(key: "return"))))
         var edited = asked
         edited.focused = Fixtures.element(2, "AXTextField", "City", value: "ab")
-        XCTAssertEqual(answer(enter, asked: asked, now: edited), .run(.key(KeyStroke(key: "return"))))
+        assertRefuses(answer(enter, asked: asked, now: edited), "what would be sent has changed")
 
         var moved = asked
         moved.focused = Fixtures.element(3, "AXTextField", "Amount", y: 200)
@@ -181,11 +184,131 @@ final class StepGateTests: XCTestCase {
         var secure = asked
         secure.isSecureInputActive = true
         assertRefuses(answer(enter, asked: asked, now: secure), "a new kind of risk")
-        assertRefuses(answer(.type(text: "a\nb"), asked: asked, now: secure), "typing is now blocked")
-        assertRefuses(answer(enter, asked: Fixtures.screen(nil), now: Fixtures.screen(nil)), "app never known")
+        assertRefuses(answer(.type(text: "a\n"), asked: asked, now: secure), "typing is now blocked")
+        assertRefused(enter, Fixtures.screen(nil))
+    }
+
+    func testSafetyIsJudgedOnTheScreenAsItIsNow() {
+        let field = Fixtures.element(2, "AXTextField", "City")
+        let secret = Fixtures.element(2, "AXTextField", "City", secure: true)
+        let seen = Fixtures.screen(Fixtures.browser, [field], focus: field)
+        let gate = StepGate()
+        assertRefuses(gate.check(.action(.type(text: "x"), riskHint: nil), seen: seen, image: nil,
+                                 now: Fixtures.screen(Fixtures.browser, [secret], focus: secret)))
+        XCTAssertEqual(gate.lastRule, .passwordField)
+        // And a risk that is gone does not matter any more.
+        XCTAssertEqual(gate.check(.action(.type(text: "x"), riskHint: nil), seen: Fixtures.screen(Fixtures.browser, [secret], focus: secret),
+                                  image: nil, now: seen), .run(.type(text: "x")))
+        let more = Fixtures.element(3, "AXStaticText", "Send", x: 102, y: 102, width: 10, height: 10)
+        let play = Fixtures.element(1)
+        assertRefuses(gate.check(.action(clickOne(), riskHint: nil), seen: Fixtures.screen(Fixtures.browser, [play]), image: nil,
+                                 now: Fixtures.screen(Fixtures.browser, [play, more])))
+    }
+
+    func testTypingStaysInTheAppTheModelSaw() {
+        let seen = Fixtures.screen(Fixtures.browser)
+        let text = ModelCommand.action(.type(text: "x"), riskHint: nil)
+        let gate = StepGate()
+        assertRefuses(gate.check(text, seen: seen, image: nil, now: Fixtures.writing))
+        // This reply opened the other app itself.
+        _ = gate.check(.action(.openApp(name: "TextEdit"), riskHint: nil), seen: seen, image: nil, now: seen)
+        XCTAssertEqual(gate.check(text, seen: seen, image: nil, now: Fixtures.writing), .run(.type(text: "x")))
+        // The next reply did not.
+        XCTAssertEqual(gate.check(.look, seen: seen, image: nil, now: seen), .notAnAction(.look))
+        assertRefuses(gate.check(text, seen: seen, image: nil, now: Fixtures.writing))
+    }
+
+    func testAnAnswerFitsOnlyItsOwnQuestion() {
+        let snapshot = screen(label: "Send")
+        let gate = StepGate()
+        func question() -> UUID? {
+            guard case let .needsConfirmation(request, marker) = gate.check(.action(clickOne(), riskHint: nil), seen: snapshot, image: nil, now: snapshot)
+            else { return nil }
+            XCTAssertEqual(marker, StepMarker(point: ScreenPoint(x: 140, y: 110), label: "Click \u{201C}Send\u{201D}"))
+            return request.id
+        }
+        guard let first = question(), let second = question() else { return XCTFail("should ask") }
+        assertRefuses(gate.confirm(first, approved: true, now: snapshot))
+        guard case .run = gate.confirm(second, approved: true, now: snapshot) else { return XCTFail("the open question still works") }
+    }
+
+    func testAQuestionFromAHintAndOnTheLastStep() {
+        let snapshot = screen(label: "Play")
+        let gate = StepGate(budget: TaskBudget(limit: 1))
+        guard case let .needsConfirmation(request, _) = gate.check(.action(clickOne(), riskHint: .pay), seen: snapshot, image: nil, now: snapshot)
+        else { return XCTFail("should ask") }
+        XCTAssertEqual(gate.budget.remaining, 0)
+        XCTAssertEqual(gate.confirm(request.id, approved: true, now: snapshot), .run(.click(at: ScreenPoint(x: 140, y: 110), button: .left, count: 1)))
+    }
+
+    func testQuestionsExpire() {
+        let snapshot = screen(label: "Send")
+        var time = ContinuousClock.now
+        let gate = StepGate(clock: { time })
+        for (seconds, runs) in [(180, true), (181, false)] {
+            guard case let .needsConfirmation(request, _) = gate.check(.action(clickOne(), riskHint: nil), seen: snapshot, image: nil, now: snapshot)
+            else { return XCTFail("should ask") }
+            time = time.advanced(by: .seconds(seconds))
+            let decision = gate.confirm(request.id, approved: true, now: snapshot)
+            if runs {
+                guard case .run = decision else { return XCTFail("\(decision)") }
+            } else {
+                assertRefuses(decision)
+            }
+        }
+    }
+
+    func testMoreChangesAfterTheQuestion() {
+        let asked = screen(label: "Send")
+        var titled = asked
+        titled.windowTitle = "Another window"
+        assertRefuses(answer(clickOne(), asked: asked, now: titled), "other window")
+        func mail(_ body: String) -> ScreenSnapshot {
+            Fixtures.screen(Fixtures.mail, [Fixtures.element(1, "AXButton", "Send"), Fixtures.element(2, "AXTextArea", "Body", value: body, y: 300)])
+        }
+        assertRefuses(answer(clickOne(), asked: mail("a"), now: mail("b")), "other text")
+        var partial = asked
+        partial.isComplete = false
+        assertRefuses(answer(clickOne(), asked: asked, now: partial), "a new worry")
+        // Quitting an app by name does not depend on what is in front.
+        XCTAssertEqual(answer(.quitApp(name: "Notes"), asked: Fixtures.writing, now: asked), .run(.quitApp(name: "Notes")))
+    }
+
+    func testLookingAndTalkingAreLimitedToo() {
+        let gate = StepGate(budget: TaskBudget(limit: 2))
+        let snapshot = Fixtures.screen()
+        XCTAssertEqual(gate.check(.look, seen: snapshot, image: nil, now: snapshot), .notAnAction(.look))
+        XCTAssertEqual(gate.check(.say("a"), seen: snapshot, image: nil, now: snapshot), .notAnAction(.say("a")))
+        XCTAssertEqual(gate.check(.look, seen: snapshot, image: nil, now: snapshot), .budgetExhausted)
+        XCTAssertEqual(gate.lastRule, .stepLimit)
+        XCTAssertEqual(gate.check(.done(nil), seen: snapshot, image: nil, now: snapshot), .notAnAction(.done(nil)))
+    }
+
+    func testRulesAreClearedWhenNoneIsInvolved() {
+        let gate = StepGate()
+        let snapshot = screen(label: "Send")
+        guard case let .needsConfirmation(request, _) = gate.check(.action(clickOne(), riskHint: nil), seen: snapshot, image: nil, now: snapshot)
+        else { return XCTFail("should ask") }
+        XCTAssertEqual(gate.lastRules, [.sending])
+        assertRefuses(gate.confirm(request.id, approved: false, now: snapshot))
+        XCTAssertNil(gate.lastRule)
+        assertRefuses(gate.check(.action(.click(target: .element(id: 9), button: .left, count: 1), riskHint: nil), seen: snapshot, image: nil, now: snapshot))
+        XCTAssertNil(gate.lastRule)
     }
 
     // MARK: Wording
+
+    func testTheUserSeesAllOfWhatTheyApprove() {
+        let long = String(repeating: "word ", count: 200) + "end"
+        guard case let .needsConfirmation(typed, marker) = gate(.type(text: long), Fixtures.writing, hint: .send).decision else { return XCTFail("should ask") }
+        XCTAssertTrue(typed.detail.contains(long))
+        XCTAssertNil(marker)
+        let point = Action.click(target: .imagePoint(x: 70, y: 55, label: "Play"), button: .left, count: 1)
+        guard case let .needsConfirmation(click, _) = gate(point, screen(label: "Pay"), image: Fixtures.image()).decision else { return XCTFail("should ask") }
+        XCTAssertEqual(click.title, "Click \u{201C}Pay\u{201D} (the model calls it \u{201C}Play\u{201D})?")
+        guard case let .needsConfirmation(hidden, _) = gate(.type(text: "a\u{200B}b"), Fixtures.writing, hint: .send).decision else { return XCTFail("should ask") }
+        XCTAssertTrue(hidden.detail.contains("cannot be seen"))
+    }
 
     func testQuestionsSayWhatWillHappen() {
         let expected: [(String, String)] = [("Send", "Send"), ("Delete", "Delete"), ("Buy", "Pay"), ("Quit", "Quit"), ("Submit", "Continue")]
@@ -196,10 +319,10 @@ final class StepGateTests: XCTestCase {
             XCTAssertFalse(request.detail.isEmpty)
         }
         let field = Fixtures.element(2, "AXTextField", "City")
-        let typed = gate(.type(text: "a\nb"), Fixtures.screen(Fixtures.browser, [field], focus: field)).decision
+        let typed = gate(.type(text: "a\n"), Fixtures.screen(Fixtures.browser, [field], focus: field)).decision
         guard case let .needsConfirmation(request, _) = typed else { return XCTFail("should ask") }
-        XCTAssertTrue(request.detail.contains("line breaks"))
-        let tabbed = gate(.type(text: "a\tb"), Fixtures.screen(Fixtures.browser, [field], focus: field)).decision
+        XCTAssertTrue(request.detail.contains("line break"))
+        let tabbed = gate(.type(text: "a\t"), Fixtures.screen(Fixtures.browser, [field], focus: field), hint: .send).decision
         guard case let .needsConfirmation(tabRequest, _) = tabbed else { return XCTFail("should ask") }
         XCTAssertTrue(tabRequest.detail.contains("another box"))
     }

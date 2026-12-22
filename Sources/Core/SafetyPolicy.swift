@@ -1,116 +1,101 @@
 import Foundation
 import SwoopShared
 
-extension SafetyVerdict {
-    /// The rule that fired, or nil when the action is allowed.
-    public var rule: SafetyRule? {
-        switch self {
-        case .allow: return nil
-        case let .ask(rule, _), let .block(rule, _): return rule
-        }
-    }
-
-    static func risky(_ kind: RiskKind) -> SafetyVerdict {
-        switch kind {
-        case .send: return .ask(rule: .sending, reason: "This may send or share something.")
-        case .delete: return .ask(rule: .deleting, reason: "This may delete or discard something.")
-        case .pay: return .ask(rule: .paying, reason: "This may spend or move money.")
-        case .submit: return .ask(rule: .submitting, reason: "This may submit or agree to something.")
-        case .quit: return .ask(rule: .quitting, reason: "This may quit an app or end something that is running.")
-        }
-    }
-
-    private var strictness: Int {
-        switch self {
-        case .allow: return 0
-        case .ask: return 1
-        case .block: return 2
-        }
-    }
-
-    /// The stricter of the two. Checks are only ever combined this way, so no check can loosen another.
-    func or(_ other: SafetyVerdict) -> SafetyVerdict {
-        other.strictness > strictness ? other : self
-    }
-}
-
 /// The safety rules. Text from the screen can only make the outcome stricter; it never makes it looser and never
 /// produces an action.
 ///
-/// Limits: labels are understood in English only. A label Swoop cannot read asks, but a risky word in another
-/// language written with A-Z letters is not recognised.
+/// Limits: risky words are known in English and, for the most common ones, in German, French, Spanish, Italian,
+/// Portuguese and Dutch. A label in other letters than A-Z asks. A risky word in another language written with A-Z
+/// letters is not recognised.
 public enum SafetyPolicy {
-    /// Judges one action against the screen it is about to act on. `resolved` must come from `ActionResolver` for the
-    /// same action and snapshot. The model's own risk hint can only make the outcome stricter.
+    /// Judges one action against the screen it is about to act on. `resolved` is the same action with its place on this
+    /// screen. The model's own risk hint can only make the outcome stricter. `StepGate` is the door to use; this alone
+    /// does not count steps or notice that the screen changed.
     public static func assess(
         _ action: Action, resolved: ResolvedAction, snapshot: ScreenSnapshot, riskHint: RiskKind? = nil
     ) -> SafetyVerdict {
-        let result = assessWithoutHint(action, resolved, snapshot)
-        return riskHint.map { result.or(.risky($0)) } ?? result
+        judge(action, resolved: resolved, snapshot: snapshot, riskHint: riskHint).verdict
     }
 
-    private static func assessWithoutHint(
-        _ action: Action, _ resolved: ResolvedAction, _ snapshot: ScreenSnapshot
-    ) -> SafetyVerdict {
+    static func judge(
+        _ action: Action, resolved: ResolvedAction, snapshot: ScreenSnapshot, riskHint: RiskKind?
+    ) -> Judgement {
+        let hinted = riskHint.map { Judgement.risky($0) } ?? .allow
         switch resolved {
         case let .click(point, button, count):
-            var result = click(point, action.target.flatMap { $0.element(in: snapshot) }, button, count, snapshot)
-            if case let .imagePoint(_, _, label)? = action.target { result = result.or(modelLabel(label)) }
-            return result
+            let target = action.target.flatMap { $0.element(in: snapshot) }
+            let result = ownWindow(snapshot).or(click(point, target, button, count, snapshot)).or(hinted)
+            guard case let .imagePoint(_, _, label)? = action.target else { return result }
+            return result.or(modelLabel(label))
         case let .type(text):
-            return ownWindow(snapshot).or(typing(text, snapshot))
+            return ownWindow(snapshot).or(typing(text, snapshot)).or(hinted)
         case let .key(stroke):
-            return ownWindow(snapshot).or(KeyPolicy.assess(stroke, snapshot))
+            return ownWindow(snapshot).or(KeyPolicy.judge(stroke, snapshot)).or(hinted)
         case .quitApp:
-            return .risky(.quit)
+            return Judgement.risky(.quit).or(hinted)
         case .scroll, .openApp, .wait:
-            return .allow
+            return hinted
         }
     }
 
     /// Swoop must not press its own buttons, or it could approve its own requests.
-    private static func ownWindow(_ snapshot: ScreenSnapshot) -> SafetyVerdict {
+    private static func ownWindow(_ snapshot: ScreenSnapshot) -> Judgement {
         guard let app = snapshot.app, AppKinds.isSwoop(app) else { return .allow }
         return .block(rule: .submitting, reason: "Swoop does not click or type in its own windows.")
     }
 
     /// Asks when part of the screen could not be read, because then finding nothing risky proves nothing.
-    static func unread(_ snapshot: ScreenSnapshot, _ rule: SafetyRule) -> SafetyVerdict {
+    static func unread(_ snapshot: ScreenSnapshot, _ rule: SafetyRule) -> Judgement {
         snapshot.isComplete ? .allow : .ask(rule: rule, reason: "Swoop could not read all of the screen.")
     }
 
     // MARK: Clicking
 
-    /// Everything a click at the point could press: the chosen element, the smallest one there, and any control there.
+    /// Everything a click at the point could press: the chosen element, the smallest one there, any control or small
+    /// element there, and all text shown inside those controls.
     static func touched(at point: ScreenPoint, target: UIElement?, snapshot: ScreenSnapshot) -> [UIElement] {
         var result: [UIElement] = []
         if let target { result.append(target) }
         if let smallest = snapshot.element(at: point), !result.contains(smallest) { result.append(smallest) }
         for element in snapshot.elements
-        where Roles.pressable.contains(element.role) && element.frame.contains(point) && !result.contains(element) {
-            result.append(element)
+        where element.frame.contains(point) && (Roles.pressable.contains(element.role) || isSmall(element)) {
+            if !result.contains(element) { result.append(element) }
+        }
+        let controls = result.filter { Roles.pressable.contains($0.role) }
+        for element in snapshot.elements
+        where !Roles.pressable.contains(element.role) && controls.contains(where: { $0.frame.contains(element.frame.center) }) {
+            if !result.contains(element) { result.append(element) }
         }
         return result
     }
 
+    /// Up to about the size of a wide list row or a small card.
+    private static func isSmall(_ element: UIElement) -> Bool {
+        element.frame.width * element.frame.height <= 90_000
+    }
+
+    /// True when something with a readable name, and not just a large area, lies at the point.
+    static func names(_ element: UIElement, at point: ScreenPoint) -> Bool {
+        element.frame.contains(point) && !Roles.area.contains(element.role) && PlainText(element.label).hasContent
+    }
+
     private static func click(
         _ point: ScreenPoint, _ target: UIElement?, _ button: MouseButton, _ count: Int, _ snapshot: ScreenSnapshot
-    ) -> SafetyVerdict {
-        var result = ownWindow(snapshot)
-        let unknown = SafetyVerdict.ask(rule: .submitting, reason: "Swoop cannot tell what this would click.")
-        guard snapshot.isAccessibilityAvailable else { return result.or(unknown) }
+    ) -> Judgement {
+        let unknown = Judgement.ask(rule: .submitting, reason: "Swoop cannot tell what this would click.")
+        guard snapshot.isAccessibilityAvailable, let app = snapshot.knownApp else { return unknown }
+        var result = Judgement.allow
         let elements = touched(at: point, target: target, snapshot: snapshot)
-        if target == nil, !elements.contains(where: { !Roles.area.contains($0.role) && PlainText($0.label).hasContent }) {
-            result = result.or(unknown)
-        }
+        if !elements.contains(where: { names($0, at: point) }) { result = unknown }
         for element in elements {
-            let mustHaveLabel = element == target || Roles.pressable.contains(element.role)
-            result = result.or(press(element, mustHaveLabel: mustHaveLabel, snapshot))
-            if count > 1, opensScript(element.label) {
-                result = result.or(.ask(rule: .terminal, reason: "Opening this may run a program or script."))
-            }
+            let isPressed = Roles.pressable.contains(element.role) && element.frame.contains(point)
+            result = result.or(press(element, mustHaveLabel: element == target || isPressed, snapshot))
         }
-        if snapshot.hasSecureElement(at: point) {
+        if opensFile(elements, app: app, count: count) {
+            result = result.or(.ask(rule: .terminal, reason: "Opening this may run a program or script."))
+        }
+        if AppKinds.isSystemSettings(app) { result = result.or(settings) }
+        if snapshot.hasPasswordField(at: point) {
             result = result.or(.ask(rule: .passwordField, reason: "This would click into a password field."))
         }
         // Some terminals paste on a right click.
@@ -120,82 +105,124 @@ public enum SafetyPolicy {
         return result.or(unread(snapshot, .submitting))
     }
 
+    static let settings = Judgement.ask(rule: .submitting, reason: "This may change a setting of your Mac.")
+
     /// Judges pressing one element by the words on it.
-    static func press(_ element: UIElement, mustHaveLabel: Bool, _ snapshot: ScreenSnapshot) -> SafetyVerdict {
+    static func press(_ element: UIElement, mustHaveLabel: Bool, _ snapshot: ScreenSnapshot) -> Judgement {
         let label = PlainText(element.label)
-        var result = SafetyVerdict.allow
+        var result = Judgement.allow
         if mustHaveLabel, !label.hasContent {
             result = .ask(rule: .submitting, reason: "This item has no readable label, so Swoop cannot tell what it does.")
         }
         var texts = [label]
         if let value = element.value, !Roles.textEntry.contains(element.role) { texts.append(PlainText(value)) }
         for text in texts {
-            if let kind = RiskWords.kind(of: text) { result = result.or(.risky(kind)) }
-            if RiskWords.looksLikeInstructions(text) {
-                result = result.or(.ask(rule: .screenText, reason: "The text on this item reads like an instruction to Swoop."))
-            }
-            if !text.isReadable {
-                result = result.or(.ask(rule: .submitting, reason: "Swoop cannot read the label on this item."))
-            }
+            result = result.or(words(text))
             if text.hasWord(in: ["paste", "autofill"]) { result = result.or(typing(nil, snapshot)) }
         }
         return result
     }
 
-    /// The model's own word for what is at a point in the image. It can raise a doubt but never settle one.
-    private static func modelLabel(_ label: String) -> SafetyVerdict {
-        let text = PlainText(label)
-        if let kind = RiskWords.kind(of: text) { return .risky(kind) }
-        return text.hasContent && text.isReadable
-            ? .allow : .ask(rule: .submitting, reason: "Swoop cannot tell what this would click.")
+    /// Judges the words on something that is about to be pressed.
+    private static func words(_ text: PlainText) -> Judgement {
+        var result = Judgement.risky(RiskWords.kinds(of: text))
+        if RiskWords.looksLikeInstructions(text) {
+            result = result.or(.ask(rule: .screenText, reason: "The text on this item reads like an instruction to Swoop."))
+        }
+        if RiskWords.namesPassword(text) {
+            result = result.or(.ask(rule: .passwordField, reason: "This has to do with a password."))
+        }
+        if !text.isReadable {
+            result = result.or(.ask(rule: .submitting, reason: "Swoop cannot read all of the label on this item."))
+        }
+        return result
     }
 
-    private static func opensScript(_ label: String) -> Bool {
-        let name = label.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    /// The model's own word for what is at a point in the image. It can raise a doubt but never settle one.
+    private static func modelLabel(_ label: String) -> Judgement {
+        let text = PlainText(label)
+        guard text.hasContent else { return .ask(rule: .submitting, reason: "Swoop cannot tell what this would click.") }
+        return words(text)
+    }
+
+    /// True when the click may open a file that runs something. Finder hides many file endings, so there a double click
+    /// counts unless the ending shows a kind of document.
+    private static func opensFile(_ elements: [UIElement], app: AppInfo, count: Int) -> Bool {
+        let names = elements.flatMap { [$0.label, $0.value ?? ""] }.map { ScreenText.clean($0).lowercased() }
+        if count > 1, names.contains(where: { hasScriptEnding($0) }) { return true }
+        guard AppKinds.isFinder(app) else { return false }
+        if names.contains(where: { PlainText($0).hasWord(in: ["open"]) }) { return true }
+        return count > 1 && !names.contains { name in documentEndings.contains { name.hasSuffix($0) } }
+    }
+
+    static func hasScriptEnding(_ name: String) -> Bool {
+        let name = name.lowercased()
         return scriptEndings.contains { name.hasSuffix($0) }
     }
 
     private static let scriptEndings = [
-        ".command", ".sh", ".zsh", ".bash", ".tool", ".terminal", ".scpt", ".applescript", ".workflow", ".action",
-        ".shortcut", ".app", ".pkg", ".mpkg", ".jar", ".py", ".rb", ".pl",
+        ".command", ".sh", ".zsh", ".bash", ".csh", ".ksh", ".fish", ".tool", ".terminal", ".scpt", ".scptd", ".applescript",
+        ".workflow", ".action", ".shortcut", ".app", ".pkg", ".mpkg", ".dmg", ".jar", ".py", ".rb", ".pl", ".webloc",
+        ".inetloc", ".fileloc", ".mobileconfig",
+    ]
+    private static let documentEndings = [
+        ".pdf", ".txt", ".rtf", ".md", ".csv", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".pages", ".numbers", ".key",
+        ".png", ".jpg", ".jpeg", ".gif", ".heic", ".tiff", ".webp", ".mp3", ".m4a", ".wav", ".mp4", ".mov", ".m4v", ".epub",
     ]
 
     // MARK: Typing
 
     /// Judges typing or pasting where the keyboard focus is. `text` is nil when what goes in is not known (paste).
-    static func typing(_ text: String?, _ snapshot: ScreenSnapshot) -> SafetyVerdict {
+    static func typing(_ text: String?, _ snapshot: ScreenSnapshot) -> Judgement {
         let focus = KeyboardFocus(snapshot)
         if focus.isSecure { return .block(rule: .passwordField, reason: "Swoop never types into password fields.") }
         if focus.isCommandLine { return .block(rule: .terminal, reason: "Swoop never types into terminals or command windows.") }
+        let end = text.map { TypedEnd($0) } ?? .plain
+        if end == .goesOn {
+            // Return and Tab can move to another box, even a password field, which nobody has checked yet.
+            return .block(
+                rule: .passwordField,
+                reason: "Text after a line break or a tab may land in another box. Send each line as its own command.")
+        }
         guard let app = focus.app, let element = focus.element else {
             return .ask(rule: .passwordField, reason: "Swoop cannot tell where this would be typed.")
         }
         guard focus.isTextEntry else {
             return .ask(rule: .submitting, reason: "The keyboard is not in a text box, so this could trigger shortcuts.")
         }
-        var result = SafetyVerdict.allow
-        let label = PlainText(element.label)
-        if label.hasWord(in: ["pin", "cvv", "cvc", "otp", "secret"]) || label.hasPhrase(["security", "code"])
-            || label.hasPhrase(["verification", "code"]) {
-            result = .ask(rule: .passwordField, reason: "This box looks like it is for a private code.")
-        }
-        if RiskWords.looksLikeInstructions(label) {
-            result = result.or(.ask(rule: .screenText, reason: "The text on this box reads like an instruction to Swoop."))
-        }
-        result = result.or(unread(snapshot, .passwordField))
-        guard let text else { return result }
-        if Action.type(text: text).pressesReturn { result = result.or(pressReturn(snapshot)) }
-        if text.unicodeScalars.contains("\t"), !(AppKinds.isPlainEditor(app) && element.role == "AXTextArea") {
-            result = result.or(.ask(rule: .submitting, reason: "The text has a tab in it, which can move to another box."))
-        }
-        if AppKinds.isBrowser(app), element.role != "AXTextArea", hasUnusualScheme(text) {
+        var result = box(element, app).or(unread(snapshot, .passwordField))
+        if end == .lineBreak { result = result.or(pressReturn(snapshot, afterTyping: true)) }
+        if let text, AppKinds.isBrowser(app), element.role != "AXTextArea", hasUnusualScheme(text) {
             result = result.or(.ask(rule: .submitting, reason: "This kind of address can run code or open another app."))
         }
         return result
     }
 
-    /// Judges pressing return. Allowed only where it is clearly harmless.
-    static func pressReturn(_ snapshot: ScreenSnapshot) -> SafetyVerdict {
+    /// Judges the text box itself by its label.
+    private static func box(_ element: UIElement, _ app: AppInfo) -> Judgement {
+        let label = PlainText(element.label)
+        var result = Judgement.allow
+        if RiskWords.namesPrivateCode(label) {
+            result = result.or(.ask(rule: .passwordField, reason: "This box looks like it is for a private code or key."))
+        }
+        if RiskWords.looksLikeInstructions(label) {
+            result = result.or(.ask(rule: .screenText, reason: "The text on this box reads like an instruction to Swoop."))
+        }
+        if !label.isReadable || (!label.hasContent && !AppKinds.mayHaveUnlabelledBoxes(app)) {
+            result = result.or(.ask(rule: .passwordField, reason: "Swoop cannot tell what this box is for."))
+        }
+        return result.or(builtInTerminal(element, app))
+    }
+
+    /// Asks in a code editor unless the box says it is the editor: it may be the terminal.
+    static func builtInTerminal(_ element: UIElement, _ app: AppInfo) -> Judgement {
+        guard AppKinds.hasBuiltInTerminal(app), !PlainText(element.label).hasWord(in: ["editor"]) else { return .allow }
+        return .ask(rule: .terminal, reason: "This app has a terminal inside, and this box may be it.")
+    }
+
+    /// Judges pressing return. Allowed only where it is clearly harmless. `afterTyping` is true for a line break at the
+    /// end of typed text: what the box will then hold is not known yet.
+    static func pressReturn(_ snapshot: ScreenSnapshot, afterTyping: Bool = false) -> Judgement {
         let focus = KeyboardFocus(snapshot)
         if focus.isCommandLine { return .block(rule: .terminal, reason: "Swoop never types into terminals or command windows.") }
         if focus.isSecure { return .ask(rule: .passwordField, reason: "Pressing return here may sign in.") }
@@ -203,32 +230,44 @@ public enum SafetyPolicy {
             return .ask(rule: .submitting, reason: "Swoop cannot tell what pressing return would do.")
         }
         let label = PlainText(element.label)
-        let isSuspect = !label.isReadable || RiskWords.kind(of: label) != nil || RiskWords.looksLikeInstructions(label)
+        let isSuspect = !label.isReadable || !RiskWords.kinds(of: label).isEmpty || RiskWords.looksLikeInstructions(label)
         if !isSuspect, snapshot.isComplete {
-            if element.role == "AXSearchField" { return .allow }
             if element.role == "AXTextArea", AppKinds.isPlainEditor(app) { return .allow }
-            if isAddressBar(element, app, snapshot) { return .allow }
+            if isOutsideAnyPage(element, app, snapshot) {
+                if element.role == "AXSearchField" { return .allow }
+                if !afterTyping, isAddressBar(element, app) { return .allow }
+            }
         }
         return AppKinds.isMessaging(app)
             ? .ask(rule: .sending, reason: "Pressing return here may send a message.")
             : .ask(rule: .submitting, reason: "Pressing return here may submit something.")
     }
 
-    /// True for a browser's own address bar. The box must lie outside the web page, because a page can give its own
-    /// boxes any label it likes. When the page's area is not known, the answer is no.
-    private static func isAddressBar(_ element: UIElement, _ app: AppInfo, _ snapshot: ScreenSnapshot) -> Bool {
-        guard AppKinds.isBrowser(app), element.role == "AXTextField" || element.role == "AXComboBox" else { return false }
+    /// True when the box belongs to the app and not to a web page. A page can give its own boxes any role and label it
+    /// likes. In a browser whose page area is not known, the answer is no.
+    private static func isOutsideAnyPage(_ element: UIElement, _ app: AppInfo, _ snapshot: ScreenSnapshot) -> Bool {
         let pages = snapshot.elements.filter { $0.role == "AXWebArea" }
-        let middle = element.frame.center
-        guard !pages.isEmpty, !pages.contains(where: { $0.frame.contains(middle) }) else { return false }
-        guard PlainText(element.label).hasWord(in: ["address", "search", "url"]) else { return false }
+        if pages.isEmpty { return !AppKinds.isBrowser(app) }
+        return !pages.contains { $0.frame.contains(element.frame.center) }
+    }
+
+    /// True for a browser's address bar holding a web address or search words.
+    private static func isAddressBar(_ element: UIElement, _ app: AppInfo) -> Bool {
+        guard AppKinds.isBrowser(app), element.role == "AXTextField" || element.role == "AXComboBox" else { return false }
+        let label = PlainText(element.label)
+        guard label.hasWord(in: ["url"]) || addressBarNames.contains(where: { label.hasPhrase($0) }) else { return false }
         return element.value.map { !hasUnusualScheme($0) } ?? false
     }
+
+    private static let addressBarNames = [
+        ["address", "bar"], ["address", "and", "search"], ["smart", "search", "field"], ["enter", "address"],
+        ["search", "or", "enter"],
+    ]
 
     /// True for "javascript:..." and the like, but not for web addresses or "localhost:8080".
     static func hasUnusualScheme(_ text: String) -> Bool {
         var lower = ""
-        for scalar in text.lowercased().unicodeScalars
+        for scalar in text.precomposedStringWithCompatibilityMapping.lowercased().unicodeScalars
         where !scalar.properties.isWhitespace && !Scalars.isControl(scalar) && scalar.properties.generalCategory != .format {
             lower.unicodeScalars.append(scalar)
         }
@@ -238,27 +277,52 @@ public enum SafetyPolicy {
         guard let first = scheme.first, letters.contains(first),
               scheme.allSatisfy({ (letters + "0123456789+-.").contains($0) }) else { return false }
         if scheme == "http" || scheme == "https" { return false }
-        let port = lower[lower.index(after: colon)...].prefix { $0 != "/" }
-        return port.isEmpty || !port.allSatisfy { $0.isNumber }
+        // Only a host name can be followed by a port, and only then is this not a scheme.
+        guard scheme == "localhost" || scheme.contains(".") else { return true }
+        let port = lower[lower.index(after: colon)...].prefix { !"/?#".contains($0) }
+        return port.isEmpty || port.count > 5 || !port.allSatisfy { "0123456789".contains($0) }
+    }
+}
+
+/// What a line break or tab does to typed text.
+enum TypedEnd: Equatable {
+    /// There is none.
+    case plain
+    /// The text ends with one line break, which presses Return.
+    case lineBreak
+    /// The text ends with one tab, which presses Tab.
+    case tab
+    /// Something follows the first one.
+    case goesOn
+
+    init(_ text: String) {
+        let scalars = Array(text.unicodeScalars)
+        guard let first = scalars.firstIndex(where: { $0 == "\t" || Scalars.isLineBreak($0) }) else {
+            self = .plain
+            return
+        }
+        var rest = Array(scalars[(first + 1)...])
+        if scalars[first] == "\r", rest.first == "\n" { rest.removeFirst() }
+        self = !rest.isEmpty ? .goesOn : (scalars[first] == "\t" ? .tab : .lineBreak)
     }
 }
 
 /// Rules for key presses. Shortcuts Swoop does not know always ask.
 enum KeyPolicy {
-    static func assess(_ given: KeyStroke, _ snapshot: ScreenSnapshot) -> SafetyVerdict {
+    static func judge(_ given: KeyStroke, _ snapshot: ScreenSnapshot) -> Judgement {
         guard let stroke = KeyNames.canonical(given) else {
             return .block(rule: .brokenReply, reason: "Swoop does not know that key.")
         }
         let focus = KeyboardFocus(snapshot)
         if focus.isCommandLine { return .block(rule: .terminal, reason: "Swoop never types into terminals or command windows.") }
-        let result = judge(stroke, focus, snapshot)
+        let result = press(stroke, focus, snapshot)
         // Without knowing the app, a terminal cannot be ruled out.
         return focus.app == nil ? result.or(.ask(rule: .terminal, reason: "Swoop cannot tell which app would get this key.")) : result
     }
 
-    private static let unknownShortcut = SafetyVerdict.ask(rule: .submitting, reason: "Swoop is not sure what this shortcut does here.")
+    private static let unknownShortcut = Judgement.ask(rule: .submitting, reason: "Swoop is not sure what this shortcut does here.")
 
-    private static func judge(_ stroke: KeyStroke, _ focus: KeyboardFocus, _ snapshot: ScreenSnapshot) -> SafetyVerdict {
+    private static func press(_ stroke: KeyStroke, _ focus: KeyboardFocus, _ snapshot: ScreenSnapshot) -> Judgement {
         let key = stroke.key
         // Shift alone never turns a harmless key into a risky one, so it is looked at only for shortcuts.
         let held = stroke.modifiers.subtracting([.shift])
@@ -276,13 +340,16 @@ enum KeyPolicy {
                 return .block(rule: .terminal, reason: "This shortcut opens a command window or starts listening. Use \"open\" to start apps.")
             }
             if let element = focus.element, Roles.pressable.contains(element.role), !focus.isSecure {
-                return SafetyPolicy.press(element, mustHaveLabel: true, snapshot).or(SafetyPolicy.unread(snapshot, .submitting))
+                let result = SafetyPolicy.press(element, mustHaveLabel: true, snapshot).or(SafetyPolicy.unread(snapshot, .submitting))
+                return focus.app.map { AppKinds.isSystemSettings($0) } ?? false ? result.or(SafetyPolicy.settings) : result
             }
             return SafetyPolicy.typing(nil, snapshot)
         case "delete", "forwarddelete":
             if focus.isSecure { return SafetyPolicy.typing(nil, snapshot) }
-            return focus.isTextEntry && (held.isEmpty || held == [.option])
-                ? SafetyPolicy.unread(snapshot, .deleting) : .risky(.delete)
+            guard let app = focus.app, let element = focus.element, focus.isTextEntry, held.isEmpty || held == [.option] else {
+                return .risky(.delete)
+            }
+            return SafetyPolicy.unread(snapshot, .deleting).or(SafetyPolicy.builtInTerminal(element, app))
         case _ where KeyNames.navigation.contains(key):
             // In Finder, command-down opens whatever is selected.
             if key == "down", held.contains(.command), let app = focus.app, AppKinds.isFinder(app) { return unknownShortcut }
@@ -294,7 +361,7 @@ enum KeyPolicy {
 
     private static func character(
         _ key: String, _ all: Set<KeyModifier>, _ held: Set<KeyModifier>, _ focus: KeyboardFocus, _ snapshot: ScreenSnapshot
-    ) -> SafetyVerdict {
+    ) -> Judgement {
         // Option and shift only change which character is typed.
         if held.isEmpty || held == [.option] { return SafetyPolicy.typing(nil, snapshot) }
         if held.contains(.control) {
@@ -308,6 +375,9 @@ enum KeyPolicy {
         }
         if all == [.command] {
             if commandKeys.contains(key) { return .allow }
+            // Bold, italic and underline. In other apps these may build, inspect or do anything else.
+            if ["b", "i", "u"].contains(key), let app = focus.app,
+               AppKinds.isPlainEditor(app) || AppKinds.isMessaging(app) || AppKinds.isBrowser(app) { return .allow }
             if key == "o", let app = focus.app, !AppKinds.isFinder(app) { return .allow }
             if key == "r", let app = focus.app, AppKinds.isBrowser(app) { return .allow }
         }
@@ -315,9 +385,10 @@ enum KeyPolicy {
         return unknownShortcut
     }
 
-    /// Copy, undo, save, find, new, tabs, zoom, hide and similar.
+    /// Copy, undo, save, find, new, tabs, zoom, hide, close window and similar. These run even when the focus is not
+    /// known: they type nothing, and apps ask by themselves before closing a window with unsaved work.
     private static let commandKeys: Set<String> = [
-        "a", "c", "z", "s", "f", "g", "n", "t", "l", "b", "i", "u", "p", "h", "m", "w", "`", ",", "+", "-", "=",
+        "a", "c", "z", "s", "f", "g", "n", "t", "l", "p", "h", "m", "w", "`", ",", "+", "-", "=",
         "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "[", "]",
     ]
     private static let commandShiftKeys: Set<String> = ["z", "t", "n", "g", "[", "]", "{", "}", "+", "="]

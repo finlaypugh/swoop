@@ -2,9 +2,10 @@ import Foundation
 import SwoopShared
 
 /// Reads one line of the model's reply. The format is described in `CommandProtocol.systemPrompt`.
-public enum CommandReader {
+/// Not public: outside this module only `ReplyReader` may be used, which stops at the first bad line.
+enum CommandReader {
     /// The command on the line, or nil when anything at all about the line is not as expected.
-    public static func read(_ line: String) -> ModelCommand? {
+    static func read(_ line: String) -> ModelCommand? {
         guard line.utf8.count <= ActionLimits.longestLine, let fields = FlatJSON.object(from: line) else { return nil }
         var parser = Fields(fields)
         guard let name = parser.string("cmd"), let command = command(named: name, &parser) else { return nil }
@@ -94,7 +95,7 @@ public enum CommandReader {
         }
 
         mutating func prose(_ key: String, longest: Int) -> String? {
-            guard let text = string(key), ActionLimits.isValidProse(text, longest: longest) else { return nil }
+            guard let text = string(key), ActionLimits.isValidMessage(text, longest: longest) else { return nil }
             return text
         }
 

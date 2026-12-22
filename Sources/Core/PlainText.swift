@@ -1,20 +1,21 @@
 import Foundation
 
-/// A label from the screen, reduced to plain lowercase words so look-alike letters, invisible characters,
-/// odd spacing and capitals cannot hide a risky word.
+/// Text from the screen reduced to plain lowercase words, so that look-alike letters, invisible characters, odd
+/// spacing and capitals cannot hide a risky word.
 ///
-/// Only English is understood. Letters that cannot be mapped to A-Z make the label unreadable, and an
-/// unreadable label always means "ask". Words in other languages written with A-Z are not recognised.
+/// Anything that cannot be read as A-Z, digits, punctuation or a well-known symbol makes the text unreadable. The
+/// safety checks ask about unreadable text on whatever they press or type into.
 struct PlainText {
-    /// Different ways of splitting the text into words. A rule fires if any of them matches.
+    /// Different ways of splitting the text into words, each word as its `skeleton`.
     let readings: [[String]]
-    /// Each reading with its gaps removed, for text such as "S-e-n-d". Only made for short text.
+    /// Each reading with its gaps removed, for text such as "Se-nd". Only made for short text.
     let squashed: [String]
-    /// False when some of the text could not be understood.
+    /// False when some of the text could not be understood, or when it may have been cut off.
     let isReadable: Bool
-
     /// True when there is at least one letter or digit to go by.
-    var hasContent: Bool { readings.contains { !$0.isEmpty } }
+    let hasContent: Bool
+    /// True when there is a currency sign in the text, as on a button that buys something.
+    let hasPrice: Bool
 
     /// Screen reading cuts labels at 200 characters, so a longer one may have lost a risky word at its end.
     static let longestReadable = 199
@@ -22,66 +23,111 @@ struct PlainText {
     private static let longestSquashed = 30
 
     init(_ raw: String) {
-        var readable = true
-        if raw.unicodeScalars.count > Self.longestReadable { readable = false }
         let start = String(String.UnicodeScalarView(raw.unicodeScalars.prefix(Self.longestParsed)))
-        if start.unicodeScalars.contains(where: { Scalars.isDirectionControl($0) }) { readable = false }
-
+        var readable = raw.unicodeScalars.count <= Self.longestReadable
+            && !start.unicodeScalars.contains { Scalars.isDirectionControl($0) }
+        var price = false
         var clean = ""
         for scalar in start.decomposedStringWithCompatibilityMapping.unicodeScalars {
+            let category = scalar.properties.generalCategory
+            if category == .currencySymbol { price = true }
             if scalar == "'" || scalar == "\u{2019}" || scalar == "\u{02BC}" { continue }
             if scalar.isASCII {
-                clean.unicodeScalars.append(scalar.value < 0x20 || scalar.value == 0x7F ? " " : scalar)
+                clean.unicodeScalars.append(category == .control ? " " : scalar)
+            } else if [.nonspacingMark, .enclosingMark, .format].contains(category) {
                 continue
-            }
-            switch scalar.properties.generalCategory {
-            case .nonspacingMark, .enclosingMark, .format:
-                continue
-            default:
-                break
-            }
-            if let letter = LookAlikes.latin(for: scalar) {
+            } else if let letter = LookAlikes.latin(for: scalar) {
                 clean += letter
             } else {
-                if scalar.properties.isAlphabetic { readable = false }
+                if !Self.isPlainSign(scalar, category) { readable = false }
                 clean += " "
             }
         }
 
-        var readings: [[String]] = []
-        for text in [clean, LookAlikes.undoDigits(clean, one: "l"), LookAlikes.undoDigits(clean, one: "i")] {
+        // Digits and signs may stand for letters ("S3nd", "$end") or simply sit next to a word ("Buy!", "Send2").
+        let signsAsLetters = clean.replacingOccurrences(of: "$", with: "s").replacingOccurrences(of: "@", with: "a")
+            .replacingOccurrences(of: "!", with: "l").replacingOccurrences(of: "|", with: "l")
+        let withoutDigits = String(clean.map { $0.isNumber ? " " : $0 })
+        var split: [[String]] = []
+        for text in [clean, signsAsLetters, withoutDigits] {
             for words in [Self.words(text, splitCapitals: false), Self.words(text, splitCapitals: true)] {
-                for reading in [words, Self.joinSpacedLetters(words)] where !readings.contains(reading) {
-                    readings.append(reading)
+                for reading in [words, Self.joinSpacedLetters(words)] where !split.contains(reading) {
+                    split.append(reading)
                 }
             }
         }
-        self.readings = readings
-        var squashed: [String] = []
-        for reading in readings {
-            let joined = reading.joined()
-            if joined.count <= Self.longestSquashed, !squashed.contains(joined) { squashed.append(joined) }
+        readings = split.map { $0.map { Self.skeleton($0) } }
+        squashed = split.map { $0.joined() }.filter { $0.count <= Self.longestSquashed }.map { Self.skeleton($0) }
+        isReadable = readable
+        hasContent = !(split.first ?? []).isEmpty
+        hasPrice = price
+    }
+
+    /// The word with letters and digits that are easily mixed up made the same: i, l and 1, o and 0, rn and m.
+    /// Both sides of every comparison go through this, so any mixture of tricks in one word is seen through.
+    static func skeleton(_ word: String) -> String {
+        var result = ""
+        for character in word.lowercased() {
+            switch character {
+            case "i", "1": result += "l"
+            case "0": result += "o"
+            case "3": result += "e"
+            case "4": result += "a"
+            case "5": result += "s"
+            case "7": result += "t"
+            case "8": result += "b"
+            default: result.append(character)
+            }
         }
-        self.squashed = squashed
-        self.isReadable = readable
+        return result.replacingOccurrences(of: "rn", with: "m")
     }
 
     /// True when any reading has one of the words.
-    func hasWord(in words: Set<String>) -> Bool {
-        readings.contains { reading in reading.contains { words.contains($0) } }
-            || squashed.contains { words.contains($0) }
+    func hasWord(in words: WordSet) -> Bool {
+        readings.contains { reading in reading.contains { words.skeletons.contains($0) } }
+            || squashed.contains { words.skeletons.contains($0) }
+    }
+
+    /// True when the whole text is one of the words.
+    func isWord(in words: WordSet) -> Bool {
+        squashed.contains { words.skeletons.contains($0) }
+    }
+
+    /// True when any single word holds these letters, as "newpassword2" holds "passw".
+    func hasWord(containing letters: String) -> Bool {
+        let wanted = Self.skeleton(letters)
+        return readings.contains { reading in reading.contains { $0.contains(wanted) } }
     }
 
     /// True when any reading has the words next to each other, in order.
-    func hasPhrase(_ phrase: [String]) -> Bool {
-        guard !phrase.isEmpty else { return false }
+    func hasPhrase(_ words: String...) -> Bool { hasPhrase(words) }
+
+    func hasPhrase(_ words: [String]) -> Bool {
+        let phrase = words.map { Self.skeleton($0) }
         return readings.contains { reading in
-            guard reading.count >= phrase.count else { return false }
+            guard !phrase.isEmpty, reading.count >= phrase.count else { return false }
             return (0...(reading.count - phrase.count)).contains { start in
                 Array(reading[start..<(start + phrase.count)]) == phrase
             }
         }
     }
+
+    /// Punctuation, spaces and symbols whose meaning is plain. Other pictures, such as a bin, may mean anything.
+    private static func isPlainSign(_ scalar: Unicode.Scalar, _ category: Unicode.GeneralCategory) -> Bool {
+        switch category {
+        case .control, .spaceSeparator, .lineSeparator, .paragraphSeparator, .currencySymbol, .dashPunctuation,
+             .openPunctuation, .closePunctuation, .initialPunctuation, .finalPunctuation, .connectorPunctuation,
+             .otherPunctuation:
+            return true
+        default:
+            return plainSymbols.contains(scalar)
+        }
+    }
+
+    private static let plainSymbols = Set(
+        ("\u{2190}\u{2191}\u{2192}\u{2193}\u{2194}\u{2318}\u{2303}\u{2325}\u{21E7}\u{00D7}\u{00F7}\u{2212}\u{00B1}\u{2264}\u{2265}"
+            + "\u{2248}\u{00B0}\u{00A9}\u{00AE}\u{25B6}\u{25C0}\u{25BA}\u{25C4}\u{25B8}\u{25BE}\u{25BC}\u{25B2}\u{25CF}\u{25CB}\u{25A0}\u{25A1}"
+            + "\u{2605}\u{2606}\u{23F8}\u{23F9}\u{23ED}\u{23EE}\u{23EF}").unicodeScalars)
 
     private static func words(_ text: String, splitCapitals: Bool) -> [String] {
         var result: [String] = []
@@ -120,6 +166,14 @@ struct PlainText {
     }
 }
 
+/// Words to look for, kept in the form `PlainText` compares.
+struct WordSet: ExpressibleByArrayLiteral, Sendable {
+    let skeletons: Set<String>
+
+    init(_ words: [String]) { skeletons = Set(words.map { PlainText.skeleton($0) }) }
+    init(arrayLiteral elements: String...) { self.init(elements) }
+}
+
 /// Checks on single Unicode scalars.
 enum Scalars {
     /// Characters that change the direction text is drawn in and so can disguise it.
@@ -141,7 +195,7 @@ enum Scalars {
     }
 }
 
-/// Letters from other alphabets, and digits, that are drawn like A-Z.
+/// Letters from other alphabets that are drawn like A-Z.
 enum LookAlikes {
     static func latin(for scalar: Unicode.Scalar) -> String? {
         if let letter = table[scalar] { return letter }
@@ -150,24 +204,6 @@ enum LookAlikes {
             return Unicode.Scalar(65 + scalar.value - start).map { String(Character($0)) }
         }
         return nil
-    }
-
-    /// Undoes tricks such as "S3nd", "De1ete", "DeIete" (capital i) and "Subrnit". `one` is what a "1" is read as.
-    static func undoDigits(_ text: String, one: String) -> String {
-        var result = ""
-        for character in text {
-            switch character {
-            case "0": result += "o"
-            case "1", "!", "|": result += one
-            case "3": result += "e"
-            case "4", "@": result += "a"
-            case "5", "$": result += "s"
-            case "7": result += "t"
-            case "I", "l": result += one == "l" || character == "l" ? one : "i"
-            default: result.append(character)
-            }
-        }
-        return result.replacingOccurrences(of: "rn", with: "m")
     }
 
     private static let table: [Unicode.Scalar: String] = {
@@ -188,6 +224,7 @@ enum LookAlikes {
         ]
         var table: [Unicode.Scalar: String] = [
             "\u{00DF}": "ss", "\u{00E6}": "ae", "\u{00C6}": "AE", "\u{0153}": "oe", "\u{0152}": "OE",
+            "\u{2202}": "d",
         ]
         for (from, to) in pairs {
             for (odd, plain) in zip(from.unicodeScalars, to) { table[odd] = String(plain) }

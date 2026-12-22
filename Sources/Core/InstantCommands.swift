@@ -6,7 +6,8 @@ public enum InstantCommands {
     static let scrollAmount = 3
 
     /// The action the user asked for, or nil when the request is not one simple thing Swoop is sure about.
-    /// `request` must be the user's own words, never text from the screen.
+    /// "open Gmail" gives an app to open even if there is no such app; when opening it fails, give the request to the
+    /// model instead. `request` must be the user's own words, never text from the screen.
     public static func action(for request: String) -> Action? {
         guard request.unicodeScalars.count <= 300,
               !request.unicodeScalars.contains(where: { Scalars.isControl($0) || Scalars.isLineBreak($0) }) else { return nil }
