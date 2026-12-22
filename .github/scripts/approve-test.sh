@@ -63,4 +63,14 @@ expect REQUEST_CHANGES "threads that were not listed" "$ok" "$good_checks" "$(th
 expect NOTHING "new commit during the review" "$ok" "$good_checks" "$no_threads" def
 export GH_BROKEN=1
 expect NOTHING "GitHub cannot be reached" "$ok"
+unset GH_BROKEN
+
+# The job that runs Claude must stay without a shell, without write access and without the pull request checked out.
+sed -n '/^  review:/,/^  post:/p' "$here/../workflows/claude-approve.yml" > "$tmp/review.yml"
+weak() { echo "::error title=Approval test::the review job $1"; exit 1; }
+grep -qF -- '--permission-mode dontAsk' "$tmp/review.yml" || weak "must refuse every tool that is not allowed"
+grep -qF -- '--tools "Read,Grep,Glob,Write"' "$tmp/review.yml" || weak "must not get more tools"
+if grep -qE '^ +[a-z-]+: write' "$tmp/review.yml"; then weak "must not have write access"; fi
+[ "$(grep -E '^ +ref: ' "$tmp/review.yml" | tr -d ' ')" = 'ref:${{github.event.repository.default_branch}}' ] ||
+  weak "must check out the default branch only"
 echo "Approval test passed"
