@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
 # Build a release binary and wrap it in a menu bar app bundle at dist/Swoop.app.
+# Extra arguments go to "swift build". CI passes "-Xswiftc -warnings-as-errors"; a build on another Mac does not, so that
+# a newer compiler with new warnings can still build the app.
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$root"
 
-swift build -c release
-bin="$(swift build -c release --show-bin-path)"
+swift build -c release "$@"
+bin="$(swift build -c release "$@" --show-bin-path)"
 
 rm -rf dist/Swoop.app
 mkdir -p dist/Swoop.app/Contents/MacOS dist/Swoop.app/Contents/Resources
@@ -37,11 +39,12 @@ cat > dist/Swoop.app/Contents/Info.plist <<'PLIST'
     <string>Swoop listens while you hold the talk key.</string>
     <key>NSSpeechRecognitionUsageDescription</key>
     <string>Swoop turns your speech into commands on this Mac.</string>
-    <key>NSScreenCaptureUsageDescription</key>
-    <string>Swoop looks at the front window when a task needs it.</string>
 </dict>
 </plist>
 PLIST
 
+# Ad-hoc signing: there is no developer certificate. The app's identity changes with every build, so after an update macOS
+# may ask for Accessibility, Screen Recording and Microphone again. The setup guide must say so.
 codesign --force --sign - dist/Swoop.app
+codesign --verify --strict --verbose=2 dist/Swoop.app
 echo "Built dist/Swoop.app"
