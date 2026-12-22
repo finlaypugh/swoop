@@ -136,7 +136,7 @@ struct ElementFlattener {
     }
 
     private func visit<Node: ElementNode>(
-        _ node: Node, depth: Int, clip: ScreenRect?, inTerminal: Bool, walk: inout Walk<Node>
+        _ node: Node, depth: Int, clip: ScreenRect?, inPage: Bool = false, inTerminal: Bool, walk: inout Walk<Node>
     ) {
         guard depth <= limits.maxDepth,
               walk.visited < limits.maxVisited,
@@ -150,8 +150,10 @@ struct ElementFlattener {
 
         let info = node.info()
         if Self.isPartlyRead(info) { walk.tree.isComplete = false }
-        // These lie over the window and may reach outside it, wherever they sit in the tree.
-        let clip = ["AXMenu", "AXPopover", "AXSheet"].contains(info.role) ? nil : clip
+        // These lie over the window and may reach outside it, wherever they sit in the tree. Inside a web page they are
+        // ordinary content, which can be scrolled out of view.
+        let isOverlay = !inPage && ["AXMenu", "AXPopover", "AXSheet"].contains(info.role)
+        let clip = isOverlay ? nil : clip
         let isFocused = walk.focusedNode.map { node.isSame(as: $0) } ?? false
         if let frame = visiblePart(of: info.frame, clip: clip) {
             let candidate = element(
@@ -181,7 +183,9 @@ struct ElementFlattener {
         let children = node.children(role: info.role, limit: limits.maxChildren)
         if children.isIncomplete { walk.tree.isComplete = false }
         for child in children.nodes {
-            visit(child, depth: depth + 1, clip: childClip, inTerminal: marksTerminal, walk: &walk)
+            visit(
+                child, depth: depth + 1, clip: childClip, inPage: inPage || info.role == "AXWebArea",
+                inTerminal: marksTerminal, walk: &walk)
         }
     }
 

@@ -393,6 +393,26 @@ final class FlattenerTests: XCTestCase {
         }
     }
 
+    func testMenusPopoversAndSheetsInAWebPageAreClipped() {
+        for role in ["AXMenu", "AXPopover", "AXSheet"] {
+            func item(_ title: String, y: Double) -> FakeNode {
+                FakeNode("AXMenuItem", title: title, frame: ScreenRect(x: 10, y: y, width: 100, height: 20))
+            }
+            let shown = FakeNode(
+                role, frame: ScreenRect(x: 10, y: 550, width: 100, height: 100),
+                kids: [item("shown", y: 560), item("cut", y: 590), item("hidden", y: 620)])
+            let below = FakeNode(
+                role, frame: ScreenRect(x: 10, y: 900, width: 100, height: 100), kids: [item("below", y: 910)])
+            // The page is longer than the window, which ends at 600.
+            let page = FakeNode("AXWebArea", title: "Sample", frame: ScreenRect(x: 0, y: 50, width: 800, height: 5000), kids: [
+                FakeNode("AXGroup", frame: ScreenRect(x: 0, y: 50, width: 800, height: 5000), kids: [shown, below]),
+            ])
+            let elements = flatten(window([page])).elements
+            XCTAssertEqual(elements.map(\.label), ["Sample", "shown", "cut"], role)
+            XCTAssertEqual(elements.last?.frame, ScreenRect(x: 10, y: 590, width: 100, height: 10), role)
+        }
+    }
+
     // MARK: Failed and cut-off reads
 
     func testUnreadableAttributeMakesTheListIncomplete() {
