@@ -121,7 +121,7 @@ final class AppKitWindows: InterfaceWindows {
         hideConfirmation()
         let panel = SwoopPanel.make()
         panel.level = .modalPanel
-        panel.onCancel = { [weak model] in model?.answer(request.id, approved: false) }
+        panel.onCancel = { [weak model] in model?.answer(request, approved: false) }
         let view = NSHostingView(rootView: ConfirmationView(model: model, request: request))
         panel.contentView = view
         panel.setContentSize(view.fittingSize)

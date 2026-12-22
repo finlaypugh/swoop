@@ -78,6 +78,24 @@ final class WindowTests: XCTestCase {
         windows.hideCommandBar()
     }
 
+    func testEachQuestionHasItsOwnWindowAboveTheBar() throws {
+        let (_, windows) = try makeWindows()
+        windows.showCommandBar(takingKeyboard: false)
+        windows.showConfirmation(exampleRequest())
+        let first = try XCTUnwrap(windows.card)
+        XCTAssertTrue(first.isVisible)
+        XCTAssertTrue(first.canBecomeKey)
+        XCTAssertGreaterThan(first.level.rawValue, try XCTUnwrap(windows.bar).level.rawValue)
+        windows.showConfirmation(exampleRequest())
+        let second = try XCTUnwrap(windows.card)
+        XCTAssertFalse(first === second)
+        XCTAssertFalse(first.isVisible)
+        windows.hideConfirmation()
+        XCTAssertFalse(second.isVisible)
+        XCTAssertNil(windows.card)
+        windows.hideCommandBar()
+    }
+
     func testABarOffScreenComesBackWhenDisplaysChange() throws {
         let (_, windows) = try makeWindows()
         windows.showCommandBar(takingKeyboard: false)

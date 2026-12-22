@@ -44,8 +44,8 @@ public final class InterfaceController: AssistantPresenting {
     private var isShutDown = false
     /// The user closed the command bar during this task, so its next steps do not open it again.
     private var isBarClosedForTask = false
-    /// A change to read out once the microphone is off.
-    private var heldAnnouncement: String?
+    /// What to read out once the microphone is off.
+    private var heldAnnouncements: [String] = []
 
     /// The interface with real windows, microphone and hot key. Nothing prompts for permission
     /// until the talk key is first held.
@@ -137,7 +137,7 @@ public final class InterfaceController: AssistantPresenting {
     public func shutdown() {
         isShutDown = true
         isStarted = false
-        heldAnnouncement = nil
+        heldAnnouncements = []
         model.refuseConfirmation()
         hotKey.unregister()
         voice.cancel()
@@ -185,15 +185,19 @@ public final class InterfaceController: AssistantPresenting {
         case .finishing:
             break
         case .off:
-            if let text = heldAnnouncement { windows.announce(text) }
-            heldAnnouncement = nil
+            // In one go, because a new announcement can cut off the one before.
+            if !heldAnnouncements.isEmpty { windows.announce(heldAnnouncements.joined(separator: " ")) }
+            heldAnnouncements = []
         }
     }
 
-    /// Reads a result out to VoiceOver users, but never into the open microphone.
+    /// The microphone is on, or about to go off.
+    private var isMicrophoneBusy: Bool { model.isListening || model.isFinishing }
+
+    /// Reads a result or notice out to VoiceOver users, but never into the open microphone.
     private func announce(_ text: String) {
-        if model.isListening {
-            heldAnnouncement = text
+        if isMicrophoneBusy {
+            heldAnnouncements.append(text)
         } else {
             windows.announce(text)
         }
@@ -234,7 +238,7 @@ public final class InterfaceController: AssistantPresenting {
         switch status {
         case .finished, .failed:
             announce(text)
-            if model.speaksReplies, !model.isListening { speaker.speak(text) }
+            if model.speaksReplies, !isMicrophoneBusy { speaker.speak(text) }
         case .paused:
             announce(text)
         case .idle, .listening, .thinking, .acting, .awaitingConfirmation:
@@ -294,6 +298,6 @@ extension InterfaceController: ViewModelHost {
     func noticeShown(_ text: String) {
         guard !isShutDown else { return }
         windows.showCommandBar(takingKeyboard: false)
-        windows.announce(text)
+        announce(text)
     }
 }

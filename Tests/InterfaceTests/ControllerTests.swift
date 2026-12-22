@@ -24,7 +24,7 @@ final class ControllerTests: XCTestCase {
             cardWasUp = rig.windows.confirmation != nil || rig.ui.isShowingConfirmation
             callsBefore = rig.windows.calls
         }
-        rig.model.answer(request.id, approved: true)
+        rig.model.answer(request, approved: true)
         XCTAssertFalse(cardWasUp)
         XCTAssertEqual(callsBefore, ["release"])
         XCTAssertFalse(rig.model.allowsKeyboard)
@@ -39,7 +39,7 @@ final class ControllerTests: XCTestCase {
         rig.windows.onCardChange = { log.append(rig.windows.confirmation == nil ? "hidden" : "shown") }
         let request = exampleRequest()
         rig.ui.show(status: .awaitingConfirmation(request))
-        rig.model.answer(request.id, approved: false)
+        rig.model.answer(request, approved: false)
         XCTAssertEqual(log, ["app true", "shown", "hidden", "app false"])
     }
 
@@ -47,10 +47,24 @@ final class ControllerTests: XCTestCase {
         let rig = Rig()
         let request = exampleRequest()
         rig.ui.show(status: .awaitingConfirmation(request))
-        rig.model.answer(request.id, approved: true)
+        rig.model.answer(request, approved: true)
         let other = ConfirmationRequest(id: request.id, title: "Another?", detail: "Example.", confirmLabel: "Delete")
         rig.ui.show(status: .awaitingConfirmation(other))
         XCTAssertEqual(rig.windows.confirmation, other)
+        XCTAssertEqual(rig.delegate.calls, ["confirm true"])
+    }
+
+    func testAnAnswerToOtherWordingUnderTheSameIDIsIgnored() {
+        let rig = Rig()
+        let first = exampleRequest()
+        let second = ConfirmationRequest(id: first.id, title: "Another?", detail: "Example.", confirmLabel: "Delete")
+        rig.ui.show(status: .awaitingConfirmation(first))
+        rig.ui.show(status: .awaitingConfirmation(second))
+        rig.model.answer(first, approved: true)
+        XCTAssertEqual(rig.delegate.calls, [])
+        XCTAssertEqual(rig.windows.confirmation, second)
+        rig.model.answer(second, approved: true)
+        XCTAssertEqual(rig.delegate.calls, ["confirm true"])
     }
 
     // MARK: Keyboard and commands during a task
@@ -187,7 +201,7 @@ final class ControllerTests: XCTestCase {
         XCTAssertEqual(rig.model.notice, AssistantViewModel.notReadyNotice)
         let request = exampleRequest()
         rig.ui.show(status: .awaitingConfirmation(request))
-        rig.model.answer(request.id, approved: true)
+        rig.model.answer(request, approved: true)
         XCTAssertEqual(rig.model.notice, AssistantViewModel.notReadyNotice)
         // Not answered, so it can be asked again.
         rig.ui.show(status: .awaitingConfirmation(request))
@@ -279,6 +293,8 @@ final class ControllerTests: XCTestCase {
         XCTAssertFalse(filter.isHoldKey(.keyUp(keyCode: 49)))
         XCTAssertTrue(filter.isHoldKey(.keyDown(keyCode: 49, modifiers: [.control, .shift])))
         XCTAssertTrue(filter.isHoldKey(.modifiersChanged([.control])))
+        XCTAssertTrue(filter.isHoldKey(.keyDown(keyCode: 49, modifiers: [.control])), "a repeat without Shift")
+        XCTAssertFalse(filter.isHoldKey(.keyDown(keyCode: 49, modifiers: [.command])))
         XCTAssertFalse(filter.isHoldKey(.keyDown(keyCode: 0, modifiers: [.control])))
         XCTAssertTrue(filter.isHoldKey(.keyUp(keyCode: 49)))
         XCTAssertTrue(filter.isHoldKey(.modifiersChanged([])))
