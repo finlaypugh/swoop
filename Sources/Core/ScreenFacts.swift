@@ -17,6 +17,11 @@ enum Roles {
         "AXUnknown", "AXSheet", "AXDialog", "AXList", "AXTable", "AXOutline", "AXToolbar", "AXBrowser", "AXImage",
         "AXCanvas", "AXTabGroup", "AXDrawer", "AXPopover", "AXGrid", "",
     ]
+    /// Things that hold other things. Their name says what they are about, not what each spot in them does.
+    static let row: Set<String> = ["AXRow", "AXCell", "AXOutlineRow"]
+    static let card: Set<String> = row.union(["AXGroup", "AXLayoutItem"])
+    /// Controls whose state decides what a form will do.
+    static let choice: Set<String> = ["AXCheckBox", "AXRadioButton", "AXSwitch", "AXToggle", "AXPopUpButton", "AXSlider", "AXIncrementor"]
 }
 
 /// Which kind of app is in front. Judged by the app's own identity, never by text in its window.
@@ -36,6 +41,9 @@ enum AppKinds {
     static func isMessaging(_ app: AppInfo) -> Bool { hasPrefix(app, messagingBundles) }
     static func isPlainEditor(_ app: AppInfo) -> Bool { hasPrefix(app, editorBundles) }
     static func isFinder(_ app: AppInfo) -> Bool { hasPrefix(app, ["com.apple.finder"]) }
+
+    /// Apps by Apple, whose own search fields only search.
+    static func isAppleApp(_ app: AppInfo) -> Bool { hasPrefix(app, ["com.apple"]) }
 
     static func isSystemSettings(_ app: AppInfo) -> Bool {
         hasPrefix(app, ["com.apple.systempreferences", "com.apple.systemsettings"])

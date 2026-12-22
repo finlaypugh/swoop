@@ -274,6 +274,105 @@ final class StepGateTests: XCTestCase {
         XCTAssertEqual(answer(.quitApp(name: "Notes"), asked: Fixtures.writing, now: asked), .run(.quitApp(name: "Notes")))
     }
 
+    // MARK: Findings of the second review
+
+    func testTheAmountsAndChoicesMustStayTheSame() {
+        func shop(_ button: String, _ others: UIElement...) -> ScreenSnapshot {
+            Fixtures.screen(Fixtures.browser, [Fixtures.element(1, "AXButton", button)] + others)
+        }
+        func text(_ label: String, _ role: String = "AXStaticText", value: String? = nil) -> UIElement {
+            Fixtures.element(2, role, label, value: value, y: 300)
+        }
+        func isRefused(_ asked: ScreenSnapshot, _ now: ScreenSnapshot) -> Bool {
+            if case .refused? = answer(clickOne(), asked: asked, now: now) { return true }
+            return false
+        }
+        XCTAssertTrue(isRefused(shop("Pay", text("Total $5")), shop("Pay", text("Total $500"))))
+        XCTAssertTrue(isRefused(shop("Pay", text("Total 5 kr")), shop("Pay", text("Total 500 kr"))))
+        XCTAssertTrue(isRefused(shop("Pay", text("Total $5")), shop("Pay")))
+        for button in ["Pay", "Send"] {
+            XCTAssertTrue(isRefused(shop(button, text("Gift", "AXCheckBox", value: "0")), shop(button, text("Gift", "AXCheckBox", value: "1"))))
+            XCTAssertTrue(isRefused(shop(button, text("Alex Example", "AXHeading")), shop(button, text("Sam Example", "AXHeading"))))
+            // A clock may move on, and other words may change.
+            XCTAssertFalse(isRefused(shop(button, text("12:31")), shop(button, text("12:32"))))
+            XCTAssertFalse(isRefused(shop(button, text("Hello")), shop(button, text("Goodbye"))))
+        }
+        XCTAssertFalse(isRefused(shop("Send", text("3 online")), shop("Send", text("4 online"))))
+    }
+
+    func testOnlyTheAppThatWasOpenedMayGetTheTyping() {
+        let seen = Fixtures.screen(Fixtures.browser, [Fixtures.element(1)])
+        let text = ModelCommand.action(.type(text: "x"), riskHint: nil)
+        func gateAfter(_ action: Action) -> StepGate {
+            let gate = StepGate()
+            guard case .run = gate.check(.action(action, riskHint: nil), seen: seen, image: nil, now: seen) else {
+                XCTFail("\(action)")
+                return gate
+            }
+            return gate
+        }
+        func isTyped(_ gate: StepGate, _ now: ScreenSnapshot) -> Bool {
+            gate.check(text, seen: seen, image: nil, now: now) == .run(.type(text: "x"))
+        }
+        func writing(in name: String, _ id: String = "com.apple.TextEdit") -> ScreenSnapshot {
+            Fixtures.screen(AppInfo(bundleID: id, name: name), [Fixtures.textArea], focus: Fixtures.textArea)
+        }
+        for name in ["TextEdit", "textedit", "Text Edit", "TextEdit.app", "com.apple.TextEdit"] {
+            XCTAssertTrue(isTyped(gateAfter(.openApp(name: name)), Fixtures.writing), name)
+        }
+        XCTAssertTrue(isTyped(gateAfter(.openApp(name: "Editor")), writing(in: "Example Editor")))
+        XCTAssertFalse(isTyped(gateAfter(.openApp(name: "Notes")), Fixtures.writing), "not the one that was opened")
+        XCTAssertFalse(isTyped(gateAfter(.openApp(name: "TextEdit")), writing(in: "Safari", "com.apple.Safari")), "not in front yet")
+        // A click or a shortcut is no promise about what comes to the front.
+        XCTAssertFalse(isTyped(gateAfter(clickOne()), Fixtures.writing))
+        XCTAssertFalse(isTyped(gateAfter(key("cmd+tab")), Fixtures.writing))
+        // The screen looks the same to the next reply, which did not open anything.
+        let gate = gateAfter(.openApp(name: "TextEdit"))
+        gate.beginReply()
+        XCTAssertFalse(isTyped(gate, Fixtures.writing))
+        // It also closes an open question.
+        let send = screen(label: "Send")
+        guard let question = ask(clickOne(), send) else { return }
+        question.gate.beginReply()
+        assertRefuses(question.gate.confirm(question.id, approved: true, now: send))
+    }
+
+    func testBlindQuestionsExpireSoon() {
+        func decide(after seconds: Int, title: String?, isBlind: Bool = true) -> StepDecision? {
+            var snapshot = screen(label: "Play")
+            snapshot.isAccessibilityAvailable = !isBlind
+            snapshot.windowTitle = title
+            var time = ContinuousClock.now
+            let gate = StepGate(clock: { time })
+            let point = Action.click(target: .imagePoint(x: 70, y: 55, label: "Send"), button: .left, count: 1)
+            guard case let .needsConfirmation(request, _) = gate.check(.action(point, riskHint: nil), seen: snapshot, image: Fixtures.image(), now: snapshot)
+            else { return nil }
+            time = time.advanced(by: .seconds(seconds))
+            return gate.confirm(request.id, approved: true, now: snapshot)
+        }
+        let runs = StepDecision.run(.click(at: ScreenPoint(x: 140, y: 110), button: .left, count: 1))
+        XCTAssertEqual(decide(after: 10, title: nil), runs)
+        assertRefuses(decide(after: 11, title: nil))
+        assertRefuses(decide(after: 11, title: " "))
+        XCTAssertEqual(decide(after: 11, title: "Example"), runs)
+        XCTAssertEqual(decide(after: 11, title: nil, isBlind: false), runs)
+    }
+
+    func testTheQuestionNamesWhatIsPressed() {
+        let row = Fixtures.element(1, "AXRow", "Holiday photos", x: 0, width: 280)
+        let covered = Fixtures.screen(Fixtures.browser, [row, Fixtures.element(2, "AXButton", "Delete")])
+        guard case let .needsConfirmation(click, _) = gate(clickOne(), covered).decision else { return XCTFail("should ask") }
+        XCTAssertEqual(click.title, "Click \u{201C}Delete\u{201D} on \u{201C}Holiday photos\u{201D}?")
+        let button = Fixtures.element(2, "AXButton", "Submit")
+        let focused = Fixtures.screen(Fixtures.browser, [button], focus: button)
+        guard case let .needsConfirmation(space, _) = gate(key("space"), focused).decision else { return XCTFail("should ask") }
+        XCTAssertEqual(space.title, "Press Space on \u{201C}Submit\u{201D}?")
+        // What is on the button must also stay the same.
+        var changed = focused
+        changed.elements.append(Fixtures.element(3, "AXStaticText", "Twice", x: 102, y: 102, width: 10, height: 10))
+        assertRefuses(answer(key("space"), asked: focused, now: changed))
+    }
+
     func testLookingAndTalkingAreLimitedToo() {
         let gate = StepGate(budget: TaskBudget(limit: 2))
         let snapshot = Fixtures.screen()
@@ -306,8 +405,15 @@ final class StepGateTests: XCTestCase {
         let point = Action.click(target: .imagePoint(x: 70, y: 55, label: "Play"), button: .left, count: 1)
         guard case let .needsConfirmation(click, _) = gate(point, screen(label: "Pay"), image: Fixtures.image()).decision else { return XCTFail("should ask") }
         XCTAssertEqual(click.title, "Click \u{201C}Pay\u{201D} (the model calls it \u{201C}Play\u{201D})?")
-        guard case let .needsConfirmation(hidden, _) = gate(.type(text: "a\u{200B}b"), Fixtures.writing, hint: .send).decision else { return XCTFail("should ask") }
-        XCTAssertTrue(hidden.detail.contains("cannot be seen"))
+        for text in ["a\u{2800}b", "a\u{200C}b"] {
+            guard case let .needsConfirmation(hidden, _) = gate(.type(text: text), Fixtures.writing, hint: .send).decision else { return XCTFail("should ask") }
+            XCTAssertTrue(hidden.detail.contains("cannot be seen"))
+        }
+        // Typing would fail on these, so there is nothing to ask.
+        for text in ["a\u{200B}b", "a\u{3164}b", "a\u{2060}b", "a\u{E0041}b", "a\u{2028}", "a\u{E000}", "a" + String(repeating: "\u{0301}", count: 30)] {
+            assertRefused(.type(text: text), Fixtures.writing, .brokenReply, text)
+        }
+        assertRuns(.type(text: "\u{1F469}\u{200D}\u{1F52C} \u{2764}\u{FE0F} \u{D55C}\u{AE00}\n"), Fixtures.writing)
     }
 
     func testQuestionsSayWhatWillHappen() {
