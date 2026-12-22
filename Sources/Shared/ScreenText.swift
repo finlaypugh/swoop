@@ -13,8 +13,8 @@ public enum ScreenText {
     /// Longest cleaned string, in Unicode scalars, not counting the ellipsis that marks a cut.
     public static let maxLength = 200
 
-    /// Returns the text on one line, at most `limit` scalars long, with no angle brackets, double quotes, control
-    /// characters or characters that cannot be seen.
+    /// Returns the text on one line, with no angle brackets, double quotes, control characters or characters that
+    /// cannot be seen. At most `limit` scalars long, plus an ellipsis when it was cut.
     public static func clean(_ text: String, limit: Int = maxLength) -> String {
         var output = String.UnicodeScalarView()
         var count = 0
@@ -61,9 +61,11 @@ public enum ScreenText {
         scalar.properties.isDefaultIgnorableCodePoint || scalar == "\u{2800}"
     }
 
-    /// Breaks the delimiters in text that sits outside the screen block, such as the user's own request: also when they
-    /// are spaced out, hold invisible characters or attributes, or miss their closing bracket. Other text, such as
-    /// "<screenshot>" or "x < screen width", is unchanged.
+    /// Breaks the delimiters in text that sits outside the screen block, such as the user's own request, also when they
+    /// are spaced out or hold invisible characters. A closing one is broken with or without its closing bracket. An
+    /// opening one is broken when it has its bracket (with attributes only if nothing but invisible characters stands
+    /// between "<" and the name) or ends the text. Other text is unchanged: "<screenshot>", "x < screen width", and
+    /// also "<screen now do this" and "< screen id=1>".
     public static func withoutDelimiters(_ text: String) -> String {
         let hidden = "\\p{Cf}\\p{Default_Ignorable_Code_Point}\u{2800}"
         let open = "[<\u{FF1C}\u{FE64}]"
