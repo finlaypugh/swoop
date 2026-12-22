@@ -283,7 +283,7 @@ final class SharedTests: XCTestCase {
         let good: [Action] = [
             .click(target: .element(id: 0), button: .left, count: 1),
             .click(target: .imagePoint(x: 0, y: 5.5, label: label), button: .right, count: 2),
-            .type(text: String(repeating: "x", count: 5_000)), .key(KeyStroke(key: "Enter")),
+            .type(text: String(repeating: "x", count: 5_000)), .type(text: "a\tb\r\nc\u{2028}"), .key(KeyStroke(key: "Enter")),
             .scroll(direction: .up, amount: 1, target: nil), .scroll(direction: .up, amount: 20, target: .element(id: 3)),
             .openApp(name: "Safari"), .quitApp(name: "Safari"), .wait(seconds: 0), .wait(seconds: 10),
         ]
@@ -298,7 +298,7 @@ final class SharedTests: XCTestCase {
             .click(target: .imagePoint(x: -1, y: 1, label: "Play"), button: .left, count: 1),
             .click(target: .imagePoint(x: 1, y: .nan, label: "Play"), button: .left, count: 1),
             .click(target: .imagePoint(x: .infinity, y: 1, label: "Play"), button: .left, count: 1),
-            .type(text: ""), .type(text: String(repeating: "x", count: 5_001)),
+            .type(text: ""), .type(text: "a\u{3}"), .type(text: "\u{1B}"), .type(text: "a\u{0}b"), .type(text: "\u{7F}"), .type(text: String(repeating: "x", count: 5_001)),
             .type(text: "e" + String(repeating: "\u{301}", count: 5_000)), .key(KeyStroke(key: "nope")),
             .scroll(direction: .up, amount: 0, target: nil), .scroll(direction: .up, amount: 21, target: nil),
             .scroll(direction: .up, amount: 1, target: .element(id: -1)), .openApp(name: " "), .quitApp(name: ""),

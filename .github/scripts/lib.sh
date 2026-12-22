@@ -22,11 +22,11 @@ matches() { # $1 = extended regular expression, $2 = file
   return "$status"
 }
 
-# True while Sources/<folder> still holds nothing but the untouched Module.swift stub. A missing folder is an error.
+# True while Sources/<folder> still holds nothing but the untouched Module.swift stub. Links count as files. A missing folder is an error.
 is_stub() { # $1 = folder
   local other code
   [ -d "Sources/$1" ] || { echo "::error title=Pipeline::Sources/$1 does not exist"; exit 1; }
-  other=$(find "Sources/$1" -type f ! -path "Sources/$1/Module.swift" ! -name .DS_Store) || exit 1
+  other=$(find "Sources/$1" ! -type d ! -path "Sources/$1/Module.swift" ! -name .DS_Store) || exit 1
   [ -z "$other" ] || return 1
   [ -f "Sources/$1/Module.swift" ] || { echo "::error title=Pipeline::Sources/$1 is empty"; exit 1; }
   code=$(sed -e '/^[[:space:]]*\/\//d' -e '/^[[:space:]]*$/d' "Sources/$1/Module.swift") || exit 1
