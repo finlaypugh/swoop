@@ -2,9 +2,9 @@ import SwiftUI
 
 /// Distances between and inside views. Use these instead of raw numbers.
 public enum Spacing {
-    /// Between an icon and its text.
+    /// Inside compact items such as badges.
     public static let small: CGFloat = 4
-    /// Between related items.
+    /// Between related items, such as a row's icon and its text.
     public static let medium: CGFloat = 8
     /// Inside cards and between groups.
     public static let large: CGFloat = 16
@@ -25,7 +25,8 @@ public enum Typography {
     /// Card and section titles.
     public static let title = Font.headline
     public static let body = Font.body
-    /// Badges and supporting text.
+    /// Badges and supporting text. This is the system callout style, because the system caption style is
+    /// small for text the user has to read.
     public static let caption = Font.callout
 }
 
@@ -35,8 +36,8 @@ public struct Elevation: Equatable, Sendable {
     public let radius: CGFloat
     public let y: CGFloat
 
-    /// Floating panels and cards.
-    public static let panel = Elevation(opacity: 0.18, radius: 20, y: 8)
+    /// Floating panels and cards. Reaches at most `Spacing.extraLarge` past the edge.
+    public static let panel = Elevation(opacity: 0.18, radius: 16, y: 8)
     /// Small floating items such as the click marker.
     public static let marker = Elevation(opacity: 0.35, radius: 3, y: 1)
 }
@@ -47,7 +48,8 @@ extension View {
     }
 }
 
-/// Animations, always chosen together with the user's Reduce Motion setting.
+/// The animations Swoop uses. Apply them with `motion(_:value:)`, or pass them through
+/// `animation(_:reduceMotion:)`, so that Reduce Motion is respected; using one directly skips that check.
 public enum Motion {
     /// Hover, press and other direct feedback.
     public static let quick = Animation.easeOut(duration: 0.15)
@@ -63,7 +65,8 @@ public enum Motion {
 }
 
 extension View {
-    /// Like `animation(_:value:)`, but does nothing when Reduce Motion is on.
+    /// Like `animation(_:value:)`, but when Reduce Motion is on the change happens at once, even if an outer
+    /// view asked for an animation.
     public func motion<Value: Equatable>(_ animation: Animation = Motion.standard, value: Value) -> some View {
         modifier(MotionModifier(animation: animation, value: value))
     }

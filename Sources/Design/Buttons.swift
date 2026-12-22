@@ -11,23 +11,35 @@ public struct PrimaryButtonStyle: ButtonStyle {
         ButtonBody(
             configuration: configuration,
             foreground: .white,
-            fill: configuration.role == .destructive ? SwoopColor.dangerFill : SwoopColor.accentFill,
-            border: .clear
+            fill: Self.fill(for: configuration.role),
+            // Darker under white text, so contrast only goes up.
+            shade: .black,
+            borderOnlyWhenIncreased: true
         )
+    }
+
+    static func fill(for role: ButtonRole?) -> Color {
+        role == .destructive ? SwoopColor.dangerFill : SwoopColor.accentFill
     }
 }
 
-/// Any other action, such as Cancel.
+/// Any other action, such as Cancel. A button with the destructive role has red text.
 public struct SecondaryButtonStyle: ButtonStyle {
     public init() {}
 
     public func makeBody(configuration: Configuration) -> some View {
         ButtonBody(
             configuration: configuration,
-            foreground: SwoopColor.text,
+            foreground: Self.foreground(for: configuration.role),
             fill: SwoopColor.surface,
-            border: SwoopColor.border
+            // Lowers contrast a little on hover and press. The tests check it stays above the minimum.
+            shade: Palette.secondaryShade.color,
+            borderOnlyWhenIncreased: false
         )
+    }
+
+    static func foreground(for role: ButtonRole?) -> Color {
+        role == .destructive ? SwoopColor.danger : SwoopColor.text
     }
 }
 
@@ -45,7 +57,8 @@ private struct ButtonBody: View {
     let configuration: ButtonStyleConfiguration
     let foreground: Color
     let fill: Color
-    let border: Color
+    let shade: Color
+    let borderOnlyWhenIncreased: Bool
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: Radius.control, style: .continuous)
@@ -56,9 +69,9 @@ private struct ButtonBody: View {
             .padding(.vertical, Spacing.medium)
             .background {
                 shape.fill(fill)
-                shape.fill(shade)
+                shape.fill(shade.opacity(shadeOpacity))
             }
-            .overlay { shape.strokeBorder(border) }
+            .overlay { AdaptiveBorder(shape: shape, onlyWhenIncreased: borderOnlyWhenIncreased) }
             .contentShape(shape)
             .contentShape(.focusEffect, shape)
             .opacity(isEnabled ? 1 : 0.5)
@@ -67,10 +80,9 @@ private struct ButtonBody: View {
             .motion(Motion.quick, value: configuration.isPressed)
     }
 
-    /// Darkens under white text and tints under normal text, so contrast is kept.
-    private var shade: Color {
-        guard isEnabled else { return .clear }
-        let opacity = configuration.isPressed ? 0.2 : (isHovering ? 0.08 : 0)
-        return .black.opacity(opacity)
+    private var shadeOpacity: Double {
+        guard isEnabled else { return 0 }
+        if configuration.isPressed { return Palette.pressedOpacity }
+        return isHovering ? Palette.hoverOpacity : 0
     }
 }

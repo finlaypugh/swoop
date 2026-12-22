@@ -1,6 +1,8 @@
+import AppKit
 import SwiftUI
 
-/// What a status means. Shown by colour, symbol and VoiceOver wording, never colour alone.
+/// What a status means. Shown by colour and symbol, never colour alone. VoiceOver also says "Warning" or
+/// "Error" first; neutral and success are read as plain text, so the text itself must say what happened.
 public enum StatusTone: CaseIterable, Sendable {
     case neutral, success, warning, danger
 
@@ -39,10 +41,19 @@ public struct StatusRow: View {
     private let tone: StatusTone
     private let symbol: String
 
+    /// - Parameter symbol: An SF Symbol to use instead of the tone's own. Choose one that fits the tone.
+    ///   A name that does not exist falls back to the tone's symbol.
     public init(_ text: String, tone: StatusTone = .neutral, symbol: String? = nil) {
         self.text = text
         self.tone = tone
-        self.symbol = symbol ?? tone.defaultSymbol
+        self.symbol = Self.resolvedSymbol(symbol, tone: tone)
+    }
+
+    static func resolvedSymbol(_ symbol: String?, tone: StatusTone) -> String {
+        guard let symbol, NSImage(systemSymbolName: symbol, accessibilityDescription: nil) != nil else {
+            return tone.defaultSymbol
+        }
+        return symbol
     }
 
     public var body: some View {
@@ -66,11 +77,12 @@ public struct ModelBadge: View {
 
     public init(name: String, detail: String? = nil) {
         self.name = name
-        self.detail = detail
+        self.detail = detail?.nilIfBlank
     }
 
     public var body: some View {
         HStack(spacing: Spacing.small) {
+            // Decoration only: the name carries the meaning.
             Image(systemName: "sparkles")
                 .foregroundStyle(SwoopColor.accent)
             Text(name)
@@ -85,13 +97,13 @@ public struct ModelBadge: View {
         .lineLimit(1)
         .padding(.horizontal, Spacing.medium)
         .padding(.vertical, Spacing.small)
-        .overlay { Capsule().strokeBorder(SwoopColor.border) }
+        .overlay { AdaptiveBorder(shape: Capsule()) }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(Self.spokenLabel(name: name, detail: detail))
     }
 
     static func spokenLabel(name: String, detail: String?) -> String {
-        guard let detail else { return "Model: \(name)" }
+        guard let detail = detail?.nilIfBlank else { return "Model: \(name)" }
         return "Model: \(name), \(detail)"
     }
 }

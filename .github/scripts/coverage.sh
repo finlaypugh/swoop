@@ -1,10 +1,17 @@
 #!/usr/bin/env bash
-# At least 85% line coverage for Sources/Core and for Sources/Brain.
+# At least 85% line coverage for Sources/Core and for Sources/Brain. Nothing measured is only fine while the folder is
+# still the untouched stub. An optional argument names a coverage file to read instead of the one from the last test run.
 set -euo pipefail
-json=$(swift test --show-codecov-path)
-python3 - "$json" <<'PY'
+. "$(dirname "$0")/lib.sh"
+json=${1:-$(swift test --show-codecov-path)}
+stubs=""
+for folder in Core Brain; do
+  if is_stub "$folder"; then stubs="$stubs $folder"; fi
+done
+python3 - "$json" "$stubs" <<'PY'
 import json, sys
 data = json.load(open(sys.argv[1]))
+stubs = sys.argv[2].split()
 failed = False
 for folder in ("Core", "Brain"):
     covered = total = 0
@@ -15,7 +22,14 @@ for folder in ("Core", "Brain"):
             covered += lines["covered"]
             total += lines["count"]
             low.append(f'{f["filename"].split("/Sources/")[1]} {lines["covered"]}/{lines["count"]}')
-    percent = 100.0 if total == 0 else 100.0 * covered / total
+    if total == 0:
+        if folder in stubs:
+            print(f"Sources/{folder}: not written yet")
+        else:
+            print(f"::error title=Coverage::no lines were measured in Sources/{folder}")
+            failed = True
+        continue
+    percent = 100.0 * covered / total
     print(f"Sources/{folder}: {percent:.1f}% of {total} lines")
     for row in low:
         print("   ", row)

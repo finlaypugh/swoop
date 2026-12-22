@@ -1,6 +1,7 @@
 import Foundation
 
 /// A Claude model tier that Swoop can ask to answer a request.
+/// Automatic escalation goes from Haiku to Sonnet to Opus and stops there. It never picks Fable.
 public enum ModelTier: String, CaseIterable, Codable, Sendable {
     /// Fastest tier, used by default for simple requests.
     case haiku
@@ -8,7 +9,7 @@ public enum ModelTier: String, CaseIterable, Codable, Sendable {
     case sonnet
     /// Strongest common tier for hard work.
     case opus
-    /// Only used when the user asks for it by name; may bill extra.
+    /// Only used when the user asks for it by name, never by automatic escalation; may bill extra.
     case fable
 
     /// Reasoning effort requested for this tier.
@@ -83,15 +84,16 @@ public struct UIElement: Equatable, Identifiable, Sendable {
     public var role: String
     /// Visible text or title of the element.
     public var label: String
-    /// Current value. Always nil when `isSecure` is true.
-    public var value: String?
+    /// Current value. Always nil when `isSecure` is true, which is why neither can be changed after `init`.
+    public let value: String?
     /// Where the element sits on screen.
     public var frame: ScreenRect
     /// Whether the element accepts input.
     public var isEnabled: Bool
     /// True for password and other secure fields. Their value is never kept.
-    public var isSecure: Bool
+    public let isSecure: Bool
 
+    /// `isSecure` has no default, so a reader cannot forget it.
     public init(
         id: Int,
         role: String,
@@ -99,7 +101,7 @@ public struct UIElement: Equatable, Identifiable, Sendable {
         value: String? = nil,
         frame: ScreenRect,
         isEnabled: Bool = true,
-        isSecure: Bool = false
+        isSecure: Bool
     ) {
         self.id = id
         self.role = role
@@ -137,13 +139,14 @@ public struct ScreenSnapshot: Equatable, Sendable {
     /// True when the system has secure keyboard entry turned on.
     public var isSecureInputActive: Bool
 
+    /// The two safety flags have no defaults, so a reader cannot forget them.
     public init(
         app: AppInfo? = nil,
         windowTitle: String? = nil,
         elements: [UIElement] = [],
         focused: UIElement? = nil,
-        isAccessibilityAvailable: Bool = true,
-        isSecureInputActive: Bool = false
+        isAccessibilityAvailable: Bool,
+        isSecureInputActive: Bool
     ) {
         self.app = app
         self.windowTitle = windowTitle
@@ -158,13 +161,14 @@ public struct ScreenSnapshot: Equatable, Sendable {
         elements.first { $0.id == id }
     }
 
-    /// The smallest-area element whose frame contains the point.
+    /// The smallest-area element whose frame contains the point. When areas are equal, a secure element wins, so that
+    /// a password field is never hidden behind another element of the same size.
     public func element(at point: ScreenPoint) -> UIElement? {
         var best: UIElement?
         var bestArea = Double.infinity
         for element in elements where element.frame.contains(point) {
             let area = element.frame.width * element.frame.height
-            if area < bestArea {
+            if area < bestArea || (area == bestArea && element.isSecure && best?.isSecure != true) {
                 best = element
                 bestArea = area
             }
@@ -192,14 +196,16 @@ public struct ScreenImage: Equatable, Sendable {
     }
 
     /// Maps a pixel in the image to a global screen point.
-    /// Returns nil when the pixel is outside the image or the image size is not positive.
+    /// Returns nil when the pixel is outside the image, or when the image or `screenFrame` is empty or not finite.
     public func screenPoint(imageX: Double, imageY: Double) -> ScreenPoint? {
         guard pixelWidth > 0, pixelHeight > 0 else { return nil }
+        guard screenFrame.width > 0, screenFrame.height > 0 else { return nil }
         let width = Double(pixelWidth)
         let height = Double(pixelHeight)
         guard imageX >= 0, imageX < width, imageY >= 0, imageY < height else { return nil }
         let x = screenFrame.x + (imageX / width) * screenFrame.width
         let y = screenFrame.y + (imageY / height) * screenFrame.height
+        guard x.isFinite, y.isFinite else { return nil }
         return ScreenPoint(x: x, y: y)
     }
 }
