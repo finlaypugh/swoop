@@ -170,6 +170,15 @@ final class ClaudeClientTests: XCTestCase {
         XCTAssertEqual(launcher.processes.count, count, "a hidden model is not started again")
     }
 
+    func testUnavailableModelIsNotKeptWarm() async {
+        let launcher = FakeLauncher([[Fixture.errorResult("no such model", status: 404)]])
+        let client = ClaudeClient(launcher: launcher)
+        let reply = await collect(client.send(request()))
+        XCTAssertEqual(reply.error as? BrainError, .modelUnavailable(.haiku))
+        client.prepare()
+        XCTAssertEqual(launcher.processes.count, 1)
+    }
+
     func testFableIsRefusedUntilAllowed() async {
         let launcher = FakeLauncher([[], [Fixture.reply("a")]])
         let client = ClaudeClient(launcher: launcher)
