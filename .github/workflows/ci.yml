@@ -1,0 +1,53 @@
+name: CI
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+# Newer pushes cancel older runs of a pull request, but never a run on main.
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+# The two jobs look at different code on purpose. The scan reads the pull request's own commits, because those are what
+# becomes public. The build uses GitHub's trial merge with the base branch, because that is what main would become.
+jobs:
+  secret-scan:
+    name: Secret scan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Scanner finds planted data
+        run: bash .github/scripts/scan-test.sh
+      - name: Pipeline gates fail when they should
+        run: bash .github/scripts/pipeline-test.sh
+      - name: Approval step only approves on a clear verdict
+        run: bash .github/scripts/approve-test.sh
+      - run: bash .github/scripts/scan.sh
+      - name: gitleaks
+        run: bash .github/scripts/gitleaks.sh
+      - name: gitleaks finds a planted key
+        run: bash .github/scripts/gitleaks-test.sh
+  build-test:
+    name: Build, test, package
+    runs-on: macos-15
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Build with no warnings
+        run: bash .github/scripts/build.sh
+      - name: Tests, five runs
+        run: bash .github/scripts/test.sh
+      - name: Coverage
+        run: bash .github/scripts/coverage.sh
+      - name: Safety tests passed
+        run: bash .github/scripts/safety-tests.sh
+      - name: Package and self-test
+        run: bash .github/scripts/smoke.sh
