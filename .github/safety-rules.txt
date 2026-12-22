@@ -1,6 +1,7 @@
-# rule  test-folder
-# Once that folder's sources hold more than the Module.swift stub, the folder needs both
+# rule  folder
+# Once Sources/<folder> is no longer the untouched stub, Tests/<folder>Tests needs both of these, run and passed:
 #   testRule_<rule>_isBlockedOrAsks   and   testRule_<rule>_harmlessActionPasses
+# The rules are the cases of SafetyRule in Sources/Shared/Actions.swift; SharedTests keeps the two lists equal.
 passwordField   Core
 terminal        Core
 sending         Core
