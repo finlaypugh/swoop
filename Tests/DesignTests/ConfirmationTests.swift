@@ -7,8 +7,8 @@ import XCTest
 final class ConfirmationTests: XCTestCase {
     private var confirmed = 0
     private var cancelled = 0
-    /// Return and Enter presses that got past the view under test.
-    private var escapedReturns = 0
+    /// Return, Enter and Space presses that got past the view under test.
+    private var passedKeys = 0
 
     // MARK: Which answer counts
 
@@ -87,47 +87,34 @@ final class ConfirmationTests: XCTestCase {
     }
 
     /// Shows that Return and Enter reach a focused view's parents when nothing ignores them.
-    func testReturnAndEnterPassAnOrdinaryFocusedButton() {
-        let window = TestWindow(countingReturns(FocusedButton()))
+    func testReturnAndEnterPassAnOrdinaryFocusedView() {
+        let window = TestWindow(countingKeys(FocusedView()))
         defer { window.close() }
         window.press(.returnKey)
-        XCTAssertTrue(window.wait { self.escapedReturns == 1 }, window.state)
+        XCTAssertTrue(window.wait { self.passedKeys == 1 }, window.state)
         window.press(.enter)
-        XCTAssertTrue(window.wait { self.escapedReturns == 2 }, window.state)
+        XCTAssertTrue(window.wait { self.passedKeys == 2 }, window.state)
     }
 
-    func testReturnAndEnterDoNothingEvenWithConfirmFocused() {
-        for focus in [ConfirmationCard.Field.confirm, .cancel] {
-            confirmed = 0
-            cancelled = 0
-            let window = TestWindow(countingReturns(card(focus: focus)))
-            window.waitUntilConfirmWorks()
-            window.press(.returnKey)
-            window.press(.enter)
-            window.settle()
-            XCTAssertEqual(confirmed, 0)
-            XCTAssertEqual(cancelled, 0)
-            XCTAssertEqual(escapedReturns, 0, "the card let Return through")
-
-            // The focus really was where this test says, so Return had something to press.
-            window.press(.space)
-            XCTAssertTrue(window.wait { self.confirmed + self.cancelled == 1 }, window.state)
-            XCTAssertEqual(confirmed, focus == .confirm ? 1 : 0)
-            window.close()
-        }
-    }
-
-    func testConfirmingCallsConfirmOnceAndNeverCancel() {
-        let window = TestWindow(card(focus: .confirm))
+    func testReturnEnterAndSpaceAnswerNothing() {
+        let window = TestWindow(countingKeys(card()))
         defer { window.close() }
         window.waitUntilConfirmWorks()
-        window.press(.space)
-        XCTAssertTrue(window.wait { self.confirmed == 1 }, window.state)
-        window.press(.space)
-        window.press(.escape)
+        window.press(.returnKey)
+        window.press(.enter)
         window.settle()
-        XCTAssertEqual(confirmed, 1)
+        XCTAssertEqual(passedKeys, 0, "the card let Return through")
+
+        // Space does get past the card, which proves that the card had the focus and was sent the keys above.
+        window.press(.space)
+        XCTAssertTrue(window.wait { self.passedKeys == 1 }, window.state)
+        XCTAssertEqual(confirmed, 0)
         XCTAssertEqual(cancelled, 0)
+
+        // The card still works: none of those keys used up its one answer.
+        window.press(.escape)
+        XCTAssertTrue(window.wait { self.cancelled == 1 }, window.state)
+        XCTAssertEqual(confirmed, 0)
     }
 
     func testClickingConfirmTwiceConfirmsOnce() {
@@ -147,14 +134,6 @@ final class ConfirmationTests: XCTestCase {
     /// The main action sits in the bottom right corner of the card.
     private func clickConfirm<Content: View>(in window: TestWindow<Content>) {
         window.click(fromRight: Spacing.large + 20, fromBottom: Spacing.large + 12)
-    }
-
-    func testSpaceCancelsBecauseCancelStartsFocused() {
-        let window = TestWindow(card())
-        defer { window.close() }
-        window.press(.space)
-        XCTAssertTrue(window.wait { self.cancelled == 1 }, window.state)
-        XCTAssertEqual(confirmed, 0)
     }
 
     func testEscapeCancelsOnce() {
@@ -188,10 +167,9 @@ final class ConfirmationTests: XCTestCase {
         requestID: Int? = nil,
         title: String = "Send this message?",
         detail: String = "An example.",
-        confirmTitle: String = "Send",
-        focus: ConfirmationCard.Field = .cancel
+        confirmTitle: String = "Send"
     ) -> ConfirmationCard {
-        var card = ConfirmationCard(
+        ConfirmationCard(
             requestID: requestID,
             title: title,
             detail: detail,
@@ -200,24 +178,22 @@ final class ConfirmationTests: XCTestCase {
             onConfirm: { self.confirmed += 1 },
             onCancel: { self.cancelled += 1 }
         )
-        card.initialFocus = focus
-        return card
     }
 
-    private func countingReturns<Content: View>(_ view: Content) -> some View {
-        view.onKeyPress(keys: [.return, KeyEquivalent("\u{3}")]) { _ in
-            self.escapedReturns += 1
+    private func countingKeys<Content: View>(_ view: Content) -> some View {
+        view.onKeyPress(keys: [.return, KeyEquivalent("\u{3}"), .space], phases: .down) { _ in
+            self.passedKeys += 1
             return .handled
         }
     }
 }
 
-private struct FocusedButton: View {
+private struct FocusedView: View {
     @FocusState private var isFocused: Bool
 
     var body: some View {
-        Button("Example") {}
-            .buttonStyle(.swoopSecondary)
+        Text("Example")
+            .focusable(interactions: .edit)
             .focused($isFocused)
             .onAppear { isFocused = true }
     }
