@@ -47,6 +47,18 @@ plant "sk-ant-$a20" "possible secret"
 plant "sk-proj-$a20" "possible secret"
 plant "ghp_$a20$a20" "possible secret"
 plant "-----BEGIN RSA PRIVATE"" KEY-----" "possible secret"
+plant_once() { # the same, only in one commit: enough to prove that the pattern works
+  new_repo; echo "key: $1" > "$repo/a.txt"; commit
+  must_catch "$1" "possible secret"
+}
+for kind in svcacct admin or; do plant_once "sk-$kind-$a20"; done
+plant_once "sk-$a20$a20"
+for kind in o u s r; do plant_once "gh${kind}_$a20$a20"; done
+plant_once "github_pat_$a20$a20"
+plant_once "AKIA$(printf 'A%.0s' {1..16})"
+plant_once "AIza$(printf 'a%.0s' {1..35})"
+for kind in b a p r s; do plant_once "xox$kind-$a20"; done
+plant_once "eyJ$a20.eyJ$a20.$a20"
 plant "$home${slash}file" "personal home path"
 plant "file:${slash}${slash}$home" "personal home path"
 plant "${slash}home${slash}plantedname" "personal home path"
@@ -92,6 +104,11 @@ for text in "icon${at}2x.png" "https://www.example.com${slash}home${slash}page" 
   new_repo; echo "$text" > "$repo/a.txt"; commit
   must_pass "$text"
 done
+
+# A clone without its history cannot be judged.
+new_repo; echo "$person" > "$repo/a.txt"; commit; echo clean > "$repo/a.txt"; commit
+mv "$repo" "$tmp/full"; git clone -q --depth 1 "file://$tmp/full" "$repo"; rm -rf "$tmp/full"
+must_catch "a shallow clone" "whole history"
 
 # A tool that breaks must fail the scan.
 for tool in grep sed git; do
