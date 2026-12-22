@@ -56,6 +56,24 @@ public enum ActionLimits {
         }
     }
 
+    /// False for text with characters that act as keys or hide what the text says. The part that types refuses the same
+    /// ones, so the user is never asked about text that then fails.
+    static func canBeTyped(_ text: String) -> Bool {
+        // The most macOS accepts for one character in a key event, in UTF-16 units.
+        guard text.allSatisfy({ $0.utf16.count <= 20 }) else { return false }
+        return text.unicodeScalars.allSatisfy { scalar -> Bool in
+            if scalar == "\n" || scalar == "\r" || scalar == "\t" { return true }
+            switch scalar.properties.generalCategory {
+            case .control, .lineSeparator, .paragraphSeparator, .privateUse: return false
+            default: break
+            }
+            switch scalar.value {
+            case 0x200C, 0x200D, 0xFE00...0xFE0F: return true // Emoji and some scripts need these.
+            default: return !scalar.properties.isDefaultIgnorableCodePoint
+            }
+        }
+    }
+
     /// A bare app name or bundle identifier. Never a path, a web address or something that reads as an option.
     static func isValidAppName(_ name: String) -> Bool {
         let scalars = name.unicodeScalars

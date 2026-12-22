@@ -211,7 +211,8 @@ final class SafetyPolicyTests: XCTestCase {
         let field = Fixtures.element(2, "AXTextField", "City")
         assertAsks(key("return"), focused(field), .submitting)
         assertAsks(key("shift+return"), focused(field), .submitting)
-        for text in ["a\n", "a\r\n", "a\u{2028}"] { assertAsks(.type(text: text), focused(field), .submitting) }
+        for text in ["a\n", "a\r\n"] { assertAsks(.type(text: text), focused(field), .submitting) }
+        assertRefused(.type(text: "a\u{2028}"), focused(field), .brokenReply)
         assertAsks(key("return"), Fixtures.screen(Fixtures.editor), .submitting)
         // A letter outside a text box can be a shortcut.
         assertAsks(key("e"), focused(Fixtures.element(2, "AXTable", "Rows")), .submitting)
@@ -299,7 +300,8 @@ final class SafetyPolicyTests: XCTestCase {
         assertAsks(key("return"), bar("javascript:alert(1)"), .submitting)
         assertAsks(key("return"), bar(nil), .submitting)
         assertAsks(key("return"), bar("weather", y: 300), .submitting, "a page can use the same label")
-        assertAsks(.type(text: " Java\u{200B}Script:go()"), bar(""), .submitting)
+        assertRefused(.type(text: " Java\u{200B}Script:go()"), bar(""), .brokenReply)
+        assertAsks(.type(text: " Java\u{200C}Script:go()"), bar(""), .submitting)
         assertRuns(.type(text: "https://example.com"), bar(""))
         let unknownPage = focused(Fixtures.element(2, "AXTextField", "Address and search bar", value: "a"))
         assertAsks(key("return"), unknownPage, .submitting)
@@ -510,6 +512,162 @@ final class SafetyPolicyTests: XCTestCase {
             assertAsks(key(keys), focused(Fixtures.element(2, "AXTextArea", "Source Editor"), xcode), .submitting, keys)
             assertRuns(key(keys), Fixtures.writing, keys)
         }
+    }
+
+    // MARK: Findings of the second review
+
+    private func runs(_ labels: [String], _ role: String = "AXButton", file: StaticString = #filePath, line: UInt = #line) {
+        for label in labels { assertRuns(clickOne(), screen(label: label, role: role), label, file: file, line: line) }
+    }
+
+    func testPasteInEveryLanguageIsBlockedInTerminalsAndPasswordFields() {
+        let secret = Fixtures.element(2, "AXTextField", "", y: 300, secure: true)
+        for label in ["Paste", "Coller", "Einsetzen", "Einf\u{00FC}gen", "Pegar", "Incolla", "Colar", "Plakken"] {
+            for role in ["AXMenuItem", "AXButton"] {
+                let item = Fixtures.element(1, role, label)
+                assertRefused(clickOne(), focused(Fixtures.textArea, Fixtures.terminal, [item]), .terminal, label)
+                assertRefused(clickOne(), focused(secret, Fixtures.browser, [item]), .passwordField, label)
+                assertRuns(clickOne(), focused(Fixtures.textArea, Fixtures.editor, [Fixtures.element(1, role, label, y: 10)]), label)
+            }
+        }
+        // Any other menu item asks there, whatever it is called.
+        let other = Fixtures.element(1, "AXMenuItem", "Vlo\u{017E}it")
+        assertAsks(clickOne(), focused(Fixtures.textArea, Fixtures.terminal, [other]), .terminal)
+        assertAsks(clickOne(), focused(secret, Fixtures.browser, [other]), .passwordField)
+        // Also when only the model calls it that.
+        let point = Action.click(target: .imagePoint(x: 70, y: 55, label: "Coller"), button: .left, count: 1)
+        assertRefused(point, Fixtures.screen(Fixtures.terminal, [Fixtures.element(1)]), .terminal, image: Fixtures.image())
+    }
+
+    func testLabelsInOtherAlphabetsAsk() {
+        let labels = [
+            "\u{0421}\u{0442}\u{0435}\u{0440}\u{0435}\u{0442}\u{044C}", "\u{041E}\u{0442}\u{0432}\u{0435}\u{0442}",
+            "\u{0391}\u{03B3}\u{03BF}\u{03C1}\u{03AC}", "\u{039D}\u{03B1}\u{03B9}",
+            // Mixed with Latin letters, and scripts with no look-alikes.
+            "Pl\u{0430}y", "\u{0585}k then", "\u{786E}\u{5B9A}", "\u{0645}\u{0648}\u{0627}\u{0641}\u{0642}", "Play \u{518D}\u{751F}",
+        ]
+        for label in labels {
+            for role in ["AXButton", "AXMenuItem", "AXLink"] { assertAsks(clickOne(), screen(label: label, role: role), .submitting, label) }
+            assertAsks(key("space"), focused(Fixtures.element(2, "AXButton", label)), .submitting, label)
+        }
+        let greek = "\u{039A}\u{03C9}\u{03B4}\u{03B9}\u{03BA}\u{03CC}\u{03C2}"
+        assertAsks(.type(text: "x"), focused(Fixtures.element(2, "AXTextField", greek)), .passwordField)
+        // Accents are part of Latin letters.
+        runs(["Caf\u{00E9}", "\u{00DC}bersicht", "Vista pr\u{00E9}via", "\u{0141}\u{00F3}d\u{017A}"])
+    }
+
+    func testMoreRiskyWordsInOtherLanguages() {
+        assertLabelsAsk([
+            "Betaal", "Koop nu", "Bestel", "Passer la commande", "Realizar pedido", "Tramitar pedido", "Effettua ordine", "Effettua l\u{2019}ordine",
+            "S'abonner", "S\u{2019}abonner",
+        ], .paying)
+        assertLabelsAsk(["Verwijder", "Nicht sichern", "Nicht speichern", "Ne pas enregistrer", "No guardar", "Non salvare", "N\u{00E3}o salvar", "Niet bewaren"], .deleting)
+        assertLabelsAsk(["Verstuur", "Verzend", "Env\u{00ED}a"], .sending)
+        assertLabelsAsk(["Ja", "Oui", "S\u{00ED}", "Sim", "S\u{00ED}, continuar", "Einloggen", "S'inscrire", "S\u{2018}inscrire"], .submitting)
+        assertLabelsAsk(["Ausloggen"], .quitting)
+        // A word that is not on the lists runs. The limits say so.
+        runs(["Sichern", "Guardar", "Enregistrer", "Aper\u{00E7}u"])
+    }
+
+    func testMoreRiskyWordsInEnglish() {
+        assertLabelsAsk(["End Meeting for All", "End session", "End", "Log me out", "Shut it down", "Disconnect", "Turn it off"], .quitting)
+        assertLabelsAsk(["Place bet", "Charge card", "Add money"], .paying)
+        assertLabelsAsk(["Forget This Device", "Format", "Unpublish"], .deleting)
+        assertLabelsAsk(["Decline"], .sending)
+        assertLabelsAsk(["Create account", "Request access", "Trust", "Pair", "Turn Bluetooth on", "Log me in"], .submitting)
+        runs(["Weekend", "Go to end", "Create folder", "Catalog", "Turn page", "Repair guide", "Beta", "Information"])
+    }
+
+    func testSpaceIsJudgedLikeAClick() {
+        let go = Fixtures.element(1, "AXButton", "Go")
+        let shown = Fixtures.element(2, "AXStaticText", "Delete account", x: 102, y: 102, width: 10, height: 10)
+        let risky = Fixtures.screen(Fixtures.browser, [go, shown], focus: go)
+        assertAsks(clickOne(), risky, .deleting)
+        assertAsks(key("space"), risky, .deleting)
+        assertRuns(key("space"), Fixtures.screen(Fixtures.browser, [go], focus: go))
+        assertAsks(key("space"), focused(Fixtures.element(2, "AXLink", "setup.pkg")), .terminal)
+    }
+
+    func testOpeningFilesInOtherLanguagesAndApps() {
+        func item(_ label: String, _ app: AppInfo, _ role: String = "AXMenuItem") -> ScreenSnapshot { screen(label: label, role: role, app: app) }
+        for label in ["\u{00D6}ffnen", "Ouvrir", "Abrir", "Apri", "Openen", "\u{00D6}ffnen mit"] {
+            assertAsks(clickOne(), item(label, Fixtures.finder), .terminal, label)
+            assertRuns(clickOne(), item(label, Fixtures.editor), label)
+        }
+        assertAsks(clickOne(), item("setup.command", Fixtures.browser, "AXLink"), .terminal)
+        assertAsks(clickOne(), item("tool.dmg", Fixtures.mail, "AXButton"), .terminal)
+        assertRuns(clickOne(), item("report.pdf", Fixtures.browser, "AXLink"))
+        // One click on a script only selects it in Finder and only shows it in a code editor.
+        assertRuns(clickOne(), item("setup.command", Fixtures.finder, "AXCell"))
+        assertRuns(clickOne(), item("main.py", AppInfo(bundleID: "com.apple.dt.Xcode", name: "Xcode"), "AXCell"))
+        let named = Fixtures.element(1, "AXTextField", "File name", value: "main.py")
+        assertRuns(clickOne(), Fixtures.screen(Fixtures.editor, [named]))
+    }
+
+    func testAnIconInANamedRowAsks() {
+        let point = Action.click(target: .imagePoint(x: 70, y: 55, label: "Invoice"), button: .left, count: 1)
+        let cell = Fixtures.element(1, "AXCell", "Invoice from Bob", x: 0, width: 280)
+        func icon(_ role: String) -> UIElement { Fixtures.element(2, role, "", x: 130, width: 20) }
+        for role in ["AXImage", "AXGroup", "AXButton"] {
+            assertAsks(point, Fixtures.screen(Fixtures.mail, [cell, icon(role)]), .submitting, role, image: Fixtures.image())
+        }
+        assertAsks(clickOne(), Fixtures.screen(Fixtures.mail, [cell, icon("AXImage")]), .submitting)
+        assertAsks(point, Fixtures.screen(Fixtures.mail, [cell]), .submitting, "only the row is known", image: Fixtures.image())
+        assertRuns(clickOne(), Fixtures.screen(Fixtures.mail, [cell]))
+        assertRuns(clickOne(), Fixtures.screen(Fixtures.mail, [cell, icon("AXGroup")]))
+        let text = Fixtures.element(3, "AXStaticText", "Invoice from Bob")
+        assertRuns(point, Fixtures.screen(Fixtures.mail, [cell, text]), image: Fixtures.image())
+        // The icon of a button belongs to the button.
+        assertRuns(point, Fixtures.screen(Fixtures.mail, [Fixtures.element(1), icon("AXImage")]), image: Fixtures.image())
+    }
+
+    func testALargeNamedCardCounts() {
+        let card = Fixtures.element(2, "AXGroup", "Delete account", x: 0, y: 0, width: 800, height: 600)
+        let text = Fixtures.element(1, "AXStaticText", "Read more")
+        assertAsks(clickOne(), Fixtures.screen(Fixtures.browser, [text, card]), .deleting)
+        let calm = Fixtures.element(2, "AXGroup", "News", x: 0, y: 0, width: 800, height: 600)
+        assertRuns(clickOne(), Fixtures.screen(Fixtures.browser, [text, calm]))
+    }
+
+    func testMoreBoxesForPrivateThings() {
+        for label in ["Enter your pass word", "Passcodes", "Contrase\u{00F1}as", "Mots de passe", "Pass code"] {
+            assertRefused(.type(text: "x"), focused(Fixtures.element(2, "AXTextField", label)), .passwordField, label)
+        }
+        for label in ["One-time code", "Login code", "2FA code", "Code", "C\u{00F3}digo"] {
+            assertAsks(.type(text: "x"), focused(Fixtures.element(2, "AXTextField", label)), .passwordField, label)
+        }
+        assertRuns(.type(text: "x"), focused(Fixtures.element(2, "AXTextField", "Codename")))
+    }
+
+    func testReturnInASearchFieldOfAnUnknownAppAsks() {
+        let field = Fixtures.element(2, "AXSearchField", "Find", y: 10)
+        let unlisted = AppInfo(bundleID: "com.example.otherbrowser", name: "Other Browser")
+        assertAsks(key("return"), focused(field, unlisted), .submitting)
+        assertRuns(key("return"), focused(field, unlisted, [page]))
+    }
+
+    func testHarmlessTextIsNotMistakenForRisk() {
+        let paragraph = Fixtures.element(2, "AXStaticText", String(repeating: "Some long story. ", count: 20), x: 0, y: 0, width: 400, height: 200)
+        let link = Fixtures.element(1, "AXLink", "Chapter two")
+        assertRuns(clickOne(), Fixtures.screen(Fixtures.browser, [link, paragraph]))
+        assertAsks(clickOne(), Fixtures.screen(Fixtures.browser, [Fixtures.element(1, "AXLink", "Buy"), paragraph]), .paying)
+        assertAsks(clickOne(), Fixtures.screen(Fixtures.browser, [Fixtures.element(1, "AXStaticText", paragraph.label)]), .submitting)
+        runs(["5311", "800K", "51"])
+        assertLabelsAsk(["0K"], .submitting)
+        assertLabelsAsk(["5ell", "B00K"], .paying)
+    }
+
+    func testArrowKeysInSystemSettings() {
+        let settings = AppInfo(bundleID: "com.apple.systempreferences", name: "System Settings")
+        assertAsks(key("right"), focused(Fixtures.element(2, "AXSlider", "Alert volume"), settings), .submitting)
+        assertAsks(key("down"), Fixtures.screen(settings), .submitting)
+        assertRuns(key("down"), focused(Fixtures.element(2, "AXOutline", "Sidebar"), settings))
+        assertRuns(key("left"), focused(Fixtures.element(2, "AXTextField", "Computer name"), settings))
+        assertRuns(key("right"), focused(Fixtures.element(2, "AXSlider", "Speed")))
+    }
+
+    func testEditingTextRunsWithoutAQuestion() {
+        for keys in ["cmd+a", "delete", "cmd+s"] { assertRuns(key(keys), Fixtures.writing, keys) }
     }
 
     // MARK: Lists, one entry at a time
