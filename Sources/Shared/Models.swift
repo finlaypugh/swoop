@@ -2,6 +2,7 @@ import Foundation
 
 /// A Claude model tier that Swoop can ask to answer a request.
 /// Automatic escalation goes from Haiku to Sonnet to Opus and stops there. It never picks Fable.
+/// Use `nextAutomaticTier` for it, not the order of `allCases`.
 public enum ModelTier: String, CaseIterable, Codable, Sendable {
     /// Fastest tier, used by default for simple requests.
     case haiku
@@ -18,6 +19,15 @@ public enum ModelTier: String, CaseIterable, Codable, Sendable {
         case .haiku: return "low"
         case .sonnet: return "medium"
         case .opus, .fable: return "high"
+        }
+    }
+
+    /// The tier automatic escalation goes to from this one. Nil when it stops here.
+    public var nextAutomaticTier: ModelTier? {
+        switch self {
+        case .haiku: return .sonnet
+        case .sonnet: return .opus
+        case .opus, .fable: return nil
         }
     }
 
@@ -138,15 +148,20 @@ public struct ScreenSnapshot: Equatable, Sendable {
     public var isAccessibilityAvailable: Bool
     /// True when the system has secure keyboard entry turned on.
     public var isSecureInputActive: Bool
+    /// False when any part of the window could not be read, timed out or was cut off, and when Accessibility is not
+    /// granted. Something missing from an incomplete snapshot may still be on the screen, a password field included,
+    /// so "nothing risky was found" must then never count as safe.
+    public var isComplete: Bool
 
-    /// The two safety flags have no defaults, so a reader cannot forget them.
+    /// The three safety flags have no defaults, so a reader cannot forget them.
     public init(
         app: AppInfo? = nil,
         windowTitle: String? = nil,
         elements: [UIElement] = [],
         focused: UIElement? = nil,
         isAccessibilityAvailable: Bool,
-        isSecureInputActive: Bool
+        isSecureInputActive: Bool,
+        isComplete: Bool
     ) {
         self.app = app
         self.windowTitle = windowTitle
@@ -154,11 +169,19 @@ public struct ScreenSnapshot: Equatable, Sendable {
         self.focused = focused
         self.isAccessibilityAvailable = isAccessibilityAvailable
         self.isSecureInputActive = isSecureInputActive
+        self.isComplete = isComplete
     }
 
     /// The element with the given id, if present.
     public func element(id: Int) -> UIElement? {
         elements.first { $0.id == id }
+    }
+
+    /// True when any secure element, the focused one included, contains the point, whatever else lies there. Use this to
+    /// find out whether a click could land in a password field: `element(at:)` may return a smaller label inside it.
+    public func hasSecureElement(at point: ScreenPoint) -> Bool {
+        if let focused, focused.isSecure, focused.frame.contains(point) { return true }
+        return elements.contains { $0.isSecure && $0.frame.contains(point) }
     }
 
     /// The smallest-area element whose frame contains the point. When areas are equal, a secure element wins, so that

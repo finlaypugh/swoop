@@ -26,7 +26,14 @@ public struct KeyStroke: Equatable, Sendable {
         "home", "end", "pageup", "pagedown",
     ]
 
-    /// Lowercase: a single character, or one of `namedKeys`.
+    /// Other ways to write some of the named keys.
+    private static let aliases = [
+        "enter": "return", "\n": "return", "\r": "return", "\r\n": "return", "\u{3}": "return",
+        "\t": "tab", "esc": "escape", "\u{1B}": "escape", "backspace": "delete", "\u{8}": "delete", "\u{7F}": "delete",
+        " ": "space",
+    ]
+
+    /// A single printable ASCII character, or one of `namedKeys`. Read it through `canonicalKey`, never directly.
     public var key: String
     /// Modifiers held during the press.
     public var modifiers: Set<KeyModifier>
@@ -34,6 +41,19 @@ public struct KeyStroke: Equatable, Sendable {
     public init(key: String, modifiers: Set<KeyModifier> = []) {
         self.key = key
         self.modifiers = modifiers
+    }
+
+    /// The one spelling of the key: "Enter" and a line break both give "return", and "S" gives "s".
+    /// Nil when it is not a key Swoop knows; the action is then broken. Safety checks and the code that presses keys
+    /// must both use this, so that they always mean the same key.
+    public var canonicalKey: String? {
+        if let name = Self.aliases[key] { return name }
+        let plain = key.precomposedStringWithCompatibilityMapping.lowercased()
+        if let name = Self.aliases[plain] { return name }
+        if Self.namedKeys.contains(plain) { return plain }
+        let scalars = plain.unicodeScalars
+        guard scalars.count == 1, let only = scalars.first, only.value > 0x20, only.value < 0x7F else { return nil }
+        return plain
     }
 }
 
@@ -62,14 +82,26 @@ public enum ClickTarget: Equatable, Sendable {
     /// A pixel in the last image sent to the model, with the text the model says is there. The safety check needs the
     /// label because the element list may be missing. A command with "x" and "y" but no label, or a blank one, is broken.
     case imagePoint(x: Double, y: Double, label: String)
+
+    /// False for a negative id, a pixel that is negative or not finite, and a label with nothing to read in it.
+    var isWellFormed: Bool {
+        switch self {
+        case .element(let id):
+            return id >= 0
+        case .imagePoint(let x, let y, let label):
+            return x >= 0 && y >= 0 && x.isFinite && y.isFinite && !ScreenText.clean(label).isEmpty
+        }
+    }
 }
 
 /// An action as requested by the model, not yet resolved to screen coordinates.
-/// An action outside `TaskLimits` is broken: reject it, do not clamp it.
+/// An action for which `isWithinLimits` is false is broken: reject it, do not clamp it.
 public enum Action: Equatable, Sendable {
     /// `count` is 1 or 2, see `TaskLimits.clickCounts`.
     case click(target: ClickTarget, button: MouseButton, count: Int)
     /// A line break in the text presses Return, which can submit a form or send a message. See `pressesReturn`.
+    /// A tab presses Tab, which can move the focus into another field, a password field included. It needs the same
+    /// care as a line break: text after it must not be judged by the field that had the focus before.
     case type(text: String)
     case key(KeyStroke)
     /// `amount` is in steps of about three lines, see `TaskLimits.scrollSteps`. Without a target, scrolls at the pointer.
@@ -84,11 +116,30 @@ public enum Action: Equatable, Sendable {
     public var pressesReturn: Bool {
         switch self {
         case .key(let stroke):
-            return stroke.key == "return"
+            return stroke.canonicalKey == "return"
         case .type(let text):
             return text.unicodeScalars.contains { CharacterSet.newlines.contains($0) }
         case .click, .scroll, .openApp, .quitApp, .wait:
             return false
+        }
+    }
+
+    /// True when every value in the action makes sense and is inside `TaskLimits`. Check it before anything else, and
+    /// reject the action when it is false.
+    public var isWithinLimits: Bool {
+        switch self {
+        case .click(let target, _, let count):
+            return TaskLimits.clickCounts.contains(count) && target.isWellFormed
+        case .type(let text):
+            return !text.isEmpty && text.unicodeScalars.count <= TaskLimits.maxTypedCharacters
+        case .key(let stroke):
+            return stroke.canonicalKey != nil
+        case .scroll(_, let amount, let target):
+            return TaskLimits.scrollSteps.contains(amount) && (target?.isWellFormed ?? true)
+        case .openApp(let name), .quitApp(let name):
+            return !ScreenText.clean(name).isEmpty
+        case .wait(let seconds):
+            return TaskLimits.waitSeconds.contains(seconds)
         }
     }
 }
@@ -160,6 +211,7 @@ public enum SafetyRule: String, CaseIterable, Sendable {
 }
 
 /// Limits applied to a task and to each action in it. A value outside a range is rejected, not clamped.
+/// `Action.isWithinLimits` applies them.
 public enum TaskLimits {
     /// Maximum number of actions in one task.
     public static let maxSteps = 40
@@ -169,6 +221,6 @@ public enum TaskLimits {
     public static let scrollSteps = 1...20
     /// Seconds in one wait. Not-a-number is outside the range.
     public static let waitSeconds = 0.0...10.0
-    /// Longest text in one type action, in characters.
+    /// Longest text in one type action, in Unicode scalars.
     public static let maxTypedCharacters = 5_000
 }
