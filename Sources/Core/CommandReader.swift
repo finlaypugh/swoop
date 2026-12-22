@@ -71,7 +71,8 @@ public enum CommandReader {
 
     private static func clickTarget(_ fields: inout Fields) -> (ClickTarget, label: String?)? {
         if fields.has("id") {
-            return fields.integer("id").map { (.element(id: $0), nil) }
+            guard let id = fields.integer("id") else { return nil }
+            return (.element(id: id), nil)
         }
         guard let x = fields.number("x"), let y = fields.number("y"),
               let label = fields.prose("label", longest: ActionLimits.longestLabel),
