@@ -219,12 +219,18 @@ final class SafetyPolicyTests: XCTestCase {
         blind.isAccessibilityAvailable = false
         assertAsks(clickOne(), blind, .submitting)
 
-        let point = Action.click(target: .imagePoint(x: 70, y: 55), button: .left, count: 1)
+        func spot(_ label: String) -> Action {
+            .click(target: .imagePoint(x: 70, y: 55, label: label), button: .left, count: 1)
+        }
+        let point = spot("Play")
         assertAsks(point, Fixtures.screen(Fixtures.browser), .submitting, image: Fixtures.image())
         let page = Fixtures.element(1, "AXWebArea", "Example page", x: 0, y: 0, width: 900, height: 900)
         assertAsks(point, Fixtures.screen(Fixtures.browser, [page]), .submitting, image: Fixtures.image())
         assertAsks(point, screen(label: "Send"), .sending, image: Fixtures.image())
         assertRuns(point, screen(label: "Play"), image: Fixtures.image())
+        // The model's own label can only add caution.
+        assertAsks(spot("Send"), screen(label: "Play"), .sending, image: Fixtures.image())
+        assertAsks(spot("\u{2026}"), screen(label: "Play"), .submitting, image: Fixtures.image())
     }
 
     func testControlsUnderTheClickCountToo() {
@@ -320,5 +326,6 @@ final class SafetyPolicyTests: XCTestCase {
         let stroke = KeyStroke(key: "launchpad")
         let result = SafetyPolicy.assess(.key(stroke), resolved: .key(stroke), snapshot: Fixtures.writing)
         XCTAssertEqual(result.rule, .brokenReply)
+        XCTAssertNil(SafetyVerdict.allow.rule)
     }
 }

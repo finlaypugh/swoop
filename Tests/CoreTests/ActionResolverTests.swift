@@ -22,7 +22,7 @@ final class ActionResolverTests: XCTestCase {
 
     func testImagePointResolvesToTheScreen() throws {
         XCTAssertEqual(
-            try ActionResolver.resolve(click(.imagePoint(x: 500, y: 100)), snapshot: Fixtures.screen(), image: Fixtures.image()).get(),
+            try ActionResolver.resolve(click(.imagePoint(x: 500, y: 100, label: "Play")), snapshot: Fixtures.screen(), image: Fixtures.image()).get(),
             .click(at: ScreenPoint(x: 1000, y: 200), button: .left, count: 1))
     }
 
@@ -46,11 +46,11 @@ final class ActionResolverTests: XCTestCase {
         XCTAssertEqual(failure(click1, Fixtures.screen(Fixtures.editor, [Fixtures.element(1, enabled: false)])), .disabledElement)
         XCTAssertEqual(failure(click1, Fixtures.screen(Fixtures.editor, [Fixtures.element(1, width: 0)])), .noVisibleArea)
         XCTAssertEqual(failure(click1, Fixtures.screen(Fixtures.editor, [Fixtures.element(1, x: .nan)])), .noVisibleArea)
-        XCTAssertEqual(failure(click(.imagePoint(x: 1, y: 1)), Fixtures.screen()), .noImage)
-        XCTAssertEqual(failure(click(.imagePoint(x: 1000, y: 1)), Fixtures.screen(), Fixtures.image()), .outsideImage)
+        XCTAssertEqual(failure(click(.imagePoint(x: 1, y: 1, label: "Play")), Fixtures.screen()), .noImage)
+        XCTAssertEqual(failure(click(.imagePoint(x: 1000, y: 1, label: "Play")), Fixtures.screen(), Fixtures.image()), .outsideImage)
         let flat = ScreenImage(jpeg: Data(), pixelWidth: 10, pixelHeight: 10, screenFrame: ScreenRect(x: 0, y: 0, width: 0, height: 5))
-        XCTAssertEqual(failure(click(.imagePoint(x: 1, y: 1)), Fixtures.screen(), flat), .noVisibleArea)
+        XCTAssertEqual(failure(click(.imagePoint(x: 1, y: 1, label: "Play")), Fixtures.screen(), flat), .noVisibleArea)
         let off = Fixtures.screen(Fixtures.editor, [Fixtures.element(1, enabled: false)])
-        XCTAssertEqual(failure(click(.imagePoint(x: 70, y: 55)), off, Fixtures.image()), .disabledElement)
+        XCTAssertEqual(failure(click(.imagePoint(x: 70, y: 55, label: "Play")), off, Fixtures.image()), .disabledElement)
     }
 }

@@ -37,31 +37,43 @@ public enum StepDecision: Equatable, Sendable {
 
 /// The one door every action goes through, whether it came from the model or from an instant command.
 ///
-/// Make one gate per task. Take a fresh snapshot right before each call and perform only what `run` holds.
-/// Every action checked uses one step, including refused ones, so a task cannot go round in circles.
+/// Make one gate per task, and perform only what `run` holds. Every action checked uses one step, including refused
+/// ones, so a task cannot go round in circles.
+///
+/// Two snapshots matter. `seen` is the one sent to the model for this reply (with `image`): element numbers and pixels
+/// only mean something there. `now` is taken right before the call: safety is judged on it, and a click or scroll runs
+/// only if the same thing is still in the same place.
 public struct StepGate: Sendable {
     public private(set) var budget: TaskBudget
-    /// The rule behind the last refusal or question, for logs.
+    /// The rule behind the last refusal or question, for logs. Nil when no rule was involved.
     public private(set) var lastRule: SafetyRule?
     private var pending: Pending?
+
+    private static let changed = "The screen has changed, so nothing was done."
 
     public init(budget: TaskBudget = TaskBudget()) {
         self.budget = budget
     }
 
     /// Checks a command from the model.
-    public mutating func check(_ command: ModelCommand, snapshot: ScreenSnapshot, image: ScreenImage?) -> StepDecision {
+    public mutating func check(
+        _ command: ModelCommand, seen: ScreenSnapshot, image: ScreenImage?, now: ScreenSnapshot
+    ) -> StepDecision {
         guard case let .action(action, hint) = command else {
             pending = nil
             lastRule = nil
             return .notAnAction(command)
         }
-        return check(action, riskHint: hint, snapshot: snapshot, image: image)
+        return check(action, riskHint: hint, seen: seen, image: image, now: now)
     }
 
-    /// Checks an action, such as an instant command.
-    public mutating func check(
-        _ action: Action, riskHint: RiskKind? = nil, snapshot: ScreenSnapshot, image: ScreenImage?
+    /// Checks an instant command, which never names a place on the screen.
+    public mutating func check(instant action: Action, now: ScreenSnapshot) -> StepDecision {
+        check(action, riskHint: nil, seen: nil, image: nil, now: now)
+    }
+
+    private mutating func check(
+        _ given: Action, riskHint: RiskKind?, seen: ScreenSnapshot?, image: ScreenImage?, now: ScreenSnapshot
     ) -> StepDecision {
         pending = nil
         lastRule = nil
@@ -69,30 +81,36 @@ public struct StepGate: Sendable {
             lastRule = .stepLimit
             return .budgetExhausted
         }
-        guard let action = ActionLimits.checked(action) else {
+        guard var action = ActionLimits.checked(given), action.target == nil || seen != nil else {
             return refuse(.brokenReply, "That command is not valid.")
         }
-        let resolved: ResolvedAction
-        switch ActionResolver.resolve(action, snapshot: snapshot, image: image) {
+        var resolved: ResolvedAction
+        switch ActionResolver.resolve(action, snapshot: seen ?? now, image: image) {
         case let .failure(failure): return refuse(.brokenReply, failure.reason)
         case let .success(value): resolved = value
         }
-        let assessment = SafetyPolicy.assess(action, resolved: resolved, snapshot: snapshot, riskHint: riskHint)
-        switch assessment.verdict {
+        if action.target != nil, let seen {
+            guard let current = Self.refind(action, resolved, from: Scene(action, resolved, seen), in: now) else {
+                return refuse(nil, Self.changed)
+            }
+            (action, resolved) = current
+        }
+        let verdict = SafetyPolicy.assess(action, resolved: resolved, snapshot: now, riskHint: riskHint)
+        switch verdict {
         case .allow:
             return .run(resolved)
-        case let .block(reason):
-            return refuse(assessment.rule, reason)
-        case let .ask(reason):
-            lastRule = assessment.rule
+        case let .block(rule, reason):
+            return refuse(rule, reason)
+        case let .ask(rule, reason):
+            lastRule = rule
             let request = ConfirmationRequest(
-                title: ActionDescriber.describe(action, snapshot: snapshot) + "?",
+                title: ActionDescriber.describe(action, snapshot: now) + "?",
                 detail: detail(reason, action),
-                confirmLabel: Self.confirmLabel(assessment.rule)
+                confirmLabel: Self.confirmLabel(rule)
             )
             pending = Pending(
-                id: request.id, action: action, resolved: resolved, riskHint: riskHint, rule: assessment.rule,
-                scene: Scene(action, resolved, snapshot)
+                id: request.id, action: action, resolved: resolved, riskHint: riskHint, rule: rule,
+                scene: Scene(action, resolved, now)
             )
             return .needsConfirmation(request, resolved)
         }
@@ -100,37 +118,40 @@ public struct StepGate: Sendable {
 
     /// Call with the user's answer and a fresh snapshot. Runs the action only if the answer is yes, the question is the
     /// latest one, and the front app and the target are still what they were when it was asked. Each question works once.
-    public mutating func confirm(_ id: UUID, approved: Bool, snapshot: ScreenSnapshot) -> StepDecision {
+    public mutating func confirm(_ id: UUID, approved: Bool, now: ScreenSnapshot) -> StepDecision {
         guard let asked = pending, asked.id == id else { return .refused(reason: "That question is no longer open.") }
         pending = nil
         lastRule = asked.rule
         guard approved else { return .refused(reason: "You said no.") }
-
-        let changed = "The screen changed since the question was asked, so nothing was done."
-        var action = asked.action
-        var resolved = asked.resolved
-        if case let .click(.element, button, count) = asked.action {
-            // Numbers may differ in the new snapshot, so find the element by what it is and where it is.
-            guard let old = asked.scene.target,
-                  let same = snapshot.elements.first(where: { Scene.isSame($0, old) }) else { return .refused(reason: changed) }
-            action = .click(target: .element(id: same.id), button: button, count: count)
-            guard case let .success(value) = ActionResolver.resolve(action, snapshot: snapshot, image: nil) else {
-                return .refused(reason: changed)
-            }
-            resolved = value
+        guard let (action, resolved) = Self.refind(asked.action, asked.resolved, from: asked.scene, in: now) else {
+            return .refused(reason: Self.changed)
         }
-        guard asked.scene.matches(Scene(action, resolved, snapshot)) else { return .refused(reason: changed) }
-
-        let assessment = SafetyPolicy.assess(action, resolved: resolved, snapshot: snapshot, riskHint: asked.riskHint)
-        switch assessment.verdict {
+        let verdict = SafetyPolicy.assess(action, resolved: resolved, snapshot: now, riskHint: asked.riskHint)
+        switch verdict {
         case .allow:
             return .run(resolved)
-        case .ask:
+        case let .ask(rule, _):
             // The user agreed to one kind of risk, not to a new one.
-            return assessment.rule == asked.rule ? .run(resolved) : .refused(reason: changed)
-        case let .block(reason):
-            return refuse(assessment.rule, reason)
+            return rule == asked.rule ? .run(resolved) : .refused(reason: Self.changed)
+        case let .block(rule, reason):
+            return refuse(rule, reason)
         }
+    }
+
+    /// The same action on the screen as it is now, or nil when the front app or the target is no longer the same.
+    private static func refind(
+        _ action: Action, _ resolved: ResolvedAction, from scene: Scene, in now: ScreenSnapshot
+    ) -> (Action, ResolvedAction)? {
+        var action = action
+        var resolved = resolved
+        if case .element? = action.target {
+            // Numbers are given out again for each snapshot, so find the element by what it is and where it is.
+            guard let old = scene.target, let same = now.elements.first(where: { Scene.isSame($0, old) }) else { return nil }
+            action = action.aimed(at: same.id)
+            guard case let .success(value) = ActionResolver.resolve(action, snapshot: now, image: nil) else { return nil }
+            resolved = value
+        }
+        return scene.matches(Scene(action, resolved, now)) ? (action, resolved) : nil
     }
 
     private mutating func refuse(_ rule: SafetyRule?, _ reason: String) -> StepDecision {
@@ -145,12 +166,12 @@ public struct StepGate: Sendable {
         return reason + " The text has line breaks, which count as pressing return."
     }
 
-    private static func confirmLabel(_ rule: SafetyRule?) -> String {
+    private static func confirmLabel(_ rule: SafetyRule) -> String {
         switch rule {
-        case .sending?: return "Send"
-        case .deleting?: return "Delete"
-        case .paying?: return "Pay"
-        case .quitting?: return "Quit"
+        case .sending: return "Send"
+        case .deleting: return "Delete"
+        case .paying: return "Pay"
+        case .quitting: return "Quit"
         default: return "Continue"
         }
     }
@@ -160,7 +181,7 @@ public struct StepGate: Sendable {
         let action: Action
         let resolved: ResolvedAction
         let riskHint: RiskKind?
-        let rule: SafetyRule?
+        let rule: SafetyRule
         let scene: Scene
     }
 
@@ -182,9 +203,8 @@ public struct StepGate: Sendable {
             windowTitle = snapshot.windowTitle
             isAccessibilityAvailable = snapshot.isAccessibilityAvailable
             switch resolved {
-            case let .click(point, _, _):
-                var target: UIElement?
-                if case let .click(.element(id), _, _) = action { target = snapshot.element(id: id) }
+            case let .click(point, _, _), let .scroll(_, _, point?):
+                let target = action.target?.element(in: snapshot)
                 self.target = target
                 elements = SafetyPolicy.touched(at: point, target: target, snapshot: snapshot)
                 needsApp = true
@@ -194,7 +214,7 @@ public struct StepGate: Sendable {
                 elements = snapshot.focused.map { [$0] } ?? []
                 needsApp = true
                 needsTitle = true
-            case .scroll, .openApp, .quitApp, .wait:
+            case .scroll(_, _, nil), .openApp, .quitApp, .wait:
                 target = nil
                 elements = []
                 needsApp = false

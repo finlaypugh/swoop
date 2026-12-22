@@ -24,7 +24,8 @@ enum Fixtures {
     }
 
     static func screen(_ app: AppInfo? = editor, _ elements: [UIElement] = [], focus: UIElement? = nil) -> ScreenSnapshot {
-        ScreenSnapshot(app: app, windowTitle: "Example", elements: elements, focused: focus)
+        ScreenSnapshot(app: app, windowTitle: "Example", elements: elements, focused: focus,
+                       isAccessibilityAvailable: true, isSecureInputActive: false)
     }
 
     static let textArea = element(50, "AXTextArea", "Body", x: 0, y: 200, width: 600, height: 400)
@@ -44,7 +45,7 @@ extension XCTestCase {
         _ action: Action, _ snapshot: ScreenSnapshot, hint: RiskKind? = nil, image: ScreenImage? = nil
     ) -> (decision: StepDecision, rule: SafetyRule?) {
         var gate = StepGate()
-        let decision = gate.check(action, riskHint: hint, snapshot: snapshot, image: image)
+        let decision = gate.check(.action(action, riskHint: hint), seen: snapshot, image: image, now: snapshot)
         return (decision, gate.lastRule)
     }
 

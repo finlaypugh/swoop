@@ -35,9 +35,14 @@ public enum ActionDescriber {
     }
 
     private static func name(of target: ClickTarget, _ snapshot: ScreenSnapshot) -> String {
-        guard case let .element(id) = target, let element = snapshot.element(id: id) else { return "a spot on the screen" }
-        let label = tidy(element.label, longestLabel)
-        return label.isEmpty ? "an item with no label" : "\u{201C}\(label)\u{201D}"
+        switch target {
+        case .element:
+            let label = tidy(target.element(in: snapshot)?.label ?? "", longestLabel)
+            return label.isEmpty ? "an item with no label" : "\u{201C}\(label)\u{201D}"
+        case let .imagePoint(_, _, label):
+            // Only the model says so, and the wording makes that clear.
+            return "the spot the model calls \u{201C}\(tidy(label, longestLabel))\u{201D}"
+        }
     }
 
     private static func keyName(_ stroke: KeyStroke) -> String {

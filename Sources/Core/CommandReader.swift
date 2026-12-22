@@ -36,9 +36,7 @@ public enum CommandReader {
         let action: Action
         switch name {
         case "click", "double_click", "right_click":
-            guard let (target, label) = clickTarget(&fields) else { return nil }
-            // The label the model read off the image has no place in `Action`, so its risk becomes the hint.
-            if hint == nil, let label { hint = RiskWords.kind(of: PlainText(label)) }
+            guard let target = clickTarget(&fields) else { return nil }
             action = .click(target: target, button: name == "right_click" ? .right : .left, count: name == "double_click" ? 2 : 1)
         case "type":
             guard let text = fields.string("text") else { return nil }
@@ -53,7 +51,12 @@ public enum CommandReader {
                 guard let given = fields.integer("amount") else { return nil }
                 amount = given
             }
-            action = .scroll(direction: direction, amount: amount, target: nil)
+            var target: ClickTarget?
+            if ["id", "x", "y", "label"].contains(where: { fields.has($0) }) {
+                guard let given = clickTarget(&fields) else { return nil }
+                target = given
+            }
+            action = .scroll(direction: direction, amount: amount, target: target)
         case "open":
             guard let app = fields.string("app") else { return nil }
             action = .openApp(name: app)
@@ -69,15 +72,10 @@ public enum CommandReader {
         return ActionLimits.checked(action).map { .action($0, riskHint: hint) }
     }
 
-    private static func clickTarget(_ fields: inout Fields) -> (ClickTarget, label: String?)? {
-        if fields.has("id") {
-            guard let id = fields.integer("id") else { return nil }
-            return (.element(id: id), nil)
-        }
-        guard let x = fields.number("x"), let y = fields.number("y"),
-              let label = fields.prose("label", longest: ActionLimits.longestLabel),
-              !label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
-        return (.imagePoint(x: x, y: y), label)
+    private static func clickTarget(_ fields: inout Fields) -> ClickTarget? {
+        if fields.has("id") { return fields.integer("id").map { .element(id: $0) } }
+        guard let x = fields.number("x"), let y = fields.number("y"), let label = fields.string("label") else { return nil }
+        return .imagePoint(x: x, y: y, label: label)
     }
 
     /// Fields are removed as they are read, so anything left over is unknown.

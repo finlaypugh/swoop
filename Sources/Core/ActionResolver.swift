@@ -22,7 +22,37 @@ public enum ResolutionFailure: Error, Equatable, Sendable {
     }
 }
 
+extension Action {
+    /// Where a click or scroll should land, if it names a place.
+    var target: ClickTarget? {
+        switch self {
+        case let .click(target, _, _): return target
+        case let .scroll(_, _, target): return target
+        case .type, .key, .openApp, .quitApp, .wait: return nil
+        }
+    }
+
+    /// The same action aimed at the element with another number.
+    func aimed(at id: Int) -> Action {
+        switch self {
+        case let .click(_, button, count): return .click(target: .element(id: id), button: button, count: count)
+        case let .scroll(direction, amount, _): return .scroll(direction: direction, amount: amount, target: .element(id: id))
+        case .type, .key, .openApp, .quitApp, .wait: return self
+        }
+    }
+}
+
+extension ClickTarget {
+    func element(in snapshot: ScreenSnapshot) -> UIElement? {
+        guard case let .element(id) = self else { return nil }
+        return snapshot.element(id: id)
+    }
+}
+
 /// Turns element numbers and image pixels into screen points.
+///
+/// The snapshot and image must be the ones the model was looking at; see `ClickTarget`. `StepGate` then checks that
+/// the same thing is still there.
 public enum ActionResolver {
     public static func resolve(
         _ action: Action, snapshot: ScreenSnapshot, image: ScreenImage?
@@ -57,7 +87,7 @@ public enum ActionResolver {
             guard element.isEnabled else { return .failure(.disabledElement) }
             guard hasArea(element.frame) else { return .failure(.noVisibleArea) }
             return .success(element.frame.center)
-        case let .imagePoint(x, y):
+        case let .imagePoint(x, y, _):
             guard let image else { return .failure(.noImage) }
             guard hasArea(image.screenFrame) else { return .failure(.noVisibleArea) }
             guard let point = image.screenPoint(imageX: x, imageY: y) else { return .failure(.outsideImage) }

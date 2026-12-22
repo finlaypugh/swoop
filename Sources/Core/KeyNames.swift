@@ -4,10 +4,7 @@ import SwoopShared
 /// Turns the many ways of naming a key into the one spelling used by the safety checks and by the keyboard code,
 /// so both always mean the same key.
 enum KeyNames {
-    static let named: Set<String> = [
-        "return", "tab", "escape", "delete", "forwarddelete", "space", "left", "right", "up", "down", "home", "end",
-        "pageup", "pagedown",
-    ]
+    static let named = Set(KeyStroke.namedKeys)
     static let navigation: Set<String> = ["left", "right", "up", "down", "home", "end", "pageup", "pagedown"]
 
     private static let aliases = [
