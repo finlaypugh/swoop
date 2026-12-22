@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 /// Asks before a risky action.
@@ -14,12 +15,12 @@ import SwiftUI
 /// Buttons can only take the focus when "Keyboard navigation" is on in System Settings. Without it, Escape
 /// still cancels and approving takes a click.
 public struct ConfirmationCard: View {
-    /// Everything that makes this a different question. A new value starts again with fresh focus and answer.
-    private struct Identity: Hashable {
-        let requestID: AnyHashable?
+    /// What the user is asked to approve. A change restarts the delay before Confirm works.
+    struct Wording: Hashable {
         let title: String
         let detail: String
         let confirmTitle: String
+        let isDestructive: Bool
     }
 
     /// Deliberately none: a stray Return must never approve a risky action.
@@ -27,19 +28,18 @@ public struct ConfirmationCard: View {
     static let cancelShortcut: KeyboardShortcut? = .cancelAction
 
     private let requestID: AnyHashable?
-    private let title: String
-    private let detail: String
-    private let confirmTitle: String
-    private let cancelTitle: String
-    private let isDestructive: Bool
+    let wording: Wording
+    let cancelTitle: String
     private let onConfirm: () -> Void
     private let onCancel: () -> Void
 
-    /// Blank text is replaced with plain wording, so the card never asks an empty question.
+    /// Blank text is replaced with plain wording, so the card never asks an empty question. Invisible
+    /// characters that change the reading direction are shown as "�", so they cannot disguise the action.
     ///
     /// - Parameters:
-    ///   - requestID: Identifies the request. Pass it whenever one view can show several requests in turn, so
-    ///     that asking the same question twice is treated as two questions.
+    ///   - requestID: Identifies the request. Pass it whenever one view can show several requests in turn. A
+    ///     request keeps its answer even if its text changes. Without an id, new text is a new request and
+    ///     asking the same question again is not.
     ///   - title: The question, such as "Send this message?".
     ///   - detail: Exactly what will happen. Long text scrolls and says so.
     ///   - confirmTitle: A short verb for the action, such as "Send", never "OK". Cut off if it does not fit.
@@ -58,26 +58,25 @@ public struct ConfirmationCard: View {
         onCancel: @escaping () -> Void
     ) {
         self.requestID = requestID
-        self.title = title.nilIfBlank ?? "Allow this action?"
-        self.detail = detail.nilIfBlank ?? "Swoop did not say what this will do."
-        self.confirmTitle = confirmTitle.nilIfBlank ?? "Allow"
-        self.cancelTitle = cancelTitle.nilIfBlank ?? "Cancel"
-        self.isDestructive = isDestructive
+        self.wording = Wording(
+            title: Self.displayed(title, ifBlank: "Allow this action?"),
+            detail: Self.displayed(detail, ifBlank: "Swoop did not say what this will do."),
+            confirmTitle: Self.displayed(confirmTitle, ifBlank: "Allow"),
+            isDestructive: isDestructive
+        )
+        self.cancelTitle = Self.displayed(cancelTitle, ifBlank: "Cancel")
         self.onConfirm = onConfirm
         self.onCancel = onCancel
     }
 
+    private static func displayed(_ text: String, ifBlank fallback: String) -> String {
+        text.nilIfBlank?.markingDirectionControls ?? fallback
+    }
+
     public var body: some View {
-        ConfirmationContent(
-            title: title,
-            detail: detail,
-            confirmTitle: confirmTitle,
-            cancelTitle: cancelTitle,
-            isDestructive: isDestructive,
-            onConfirm: onConfirm,
-            onCancel: onCancel
-        )
-        .id(Identity(requestID: requestID, title: title, detail: detail, confirmTitle: confirmTitle))
+        // A new id starts again with fresh focus and no answer.
+        ConfirmationContent(wording: wording, cancelTitle: cancelTitle, onConfirm: onConfirm, onCancel: onCancel)
+            .id(requestID ?? AnyHashable(wording))
     }
 }
 
@@ -91,15 +90,17 @@ final class AnswerGate {
     private var shownAt: TimeInterval?
     private var isAnswered = false
 
-    func cardAppeared(at now: TimeInterval) {
-        if shownAt == nil { shownAt = now }
+    /// Starts the delay, or starts it again when the card is shown again or its text changes.
+    func cardShown(at now: TimeInterval) {
+        shownAt = now
     }
 
     /// True for the first answer only. An early Confirm is refused and does not count as an answer.
-    func accepts(_ answer: Answer, at now: TimeInterval) -> Bool {
+    /// - Parameter time: When the user answered, which may be well before the app got round to handling it.
+    func accepts(_ answer: Answer, at time: TimeInterval) -> Bool {
         guard !isAnswered else { return false }
         if answer == .confirm {
-            guard let shownAt, now - shownAt >= Self.confirmDelay else { return false }
+            guard let shownAt, time - shownAt >= Self.confirmDelay else { return false }
         }
         isAnswered = true
         return true
@@ -110,7 +111,8 @@ final class AnswerGate {
 enum ConfirmationLayout {
     static let contentWidth: CGFloat = 344
     static let scrollHeight: CGFloat = 160
-    /// About six or seven lines at `contentWidth`. Anything longer scrolls.
+    /// About seven lines of Latin text at `contentWidth`, or about twice that in wide scripts such as Chinese.
+    /// Both fit on any screen. Anything longer scrolls.
     static let maximumCharacters = 300
     static let maximumLineBreaks = 6
 
@@ -126,11 +128,8 @@ private struct ConfirmationContent: View {
 
     @FocusState private var isCardFocused: Bool
     @State private var gate = AnswerGate()
-    let title: String
-    let detail: String
-    let confirmTitle: String
+    let wording: ConfirmationCard.Wording
     let cancelTitle: String
-    let isDestructive: Bool
     let onConfirm: () -> Void
     let onCancel: () -> Void
 
@@ -143,22 +142,43 @@ private struct ConfirmationContent: View {
             .frame(width: ConfirmationLayout.contentWidth, alignment: .leading)
         }
         .accessibilityAddTraits(.isModal)
-        .accessibilityAction(.escape) { answer(.cancel) }
-        // The edit interaction takes the focus whatever the Mac's keyboard navigation setting is.
-        .focusable(interactions: .edit)
-        .focusEffectDisabled()
-        .focused($isCardFocused)
+        .accessibilityAction(.escape) { answer(.cancel, at: Self.now) }
+        .background { restingFocus }
         .defaultFocus($isCardFocused, true)
-        .onAppear {
-            gate.cardAppeared(at: ProcessInfo.processInfo.systemUptime)
-            isCardFocused = true
+        .onAppear(perform: startAgain)
+        .onChange(of: wording) { startAgain() }
+        // A window that is hidden and shown again becomes key again, but its views do not appear again.
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in
+            gate.cardShown(at: Self.now)
         }
         .onKeyPress(keys: [.return, Self.keypadEnter]) { _ in .handled }
     }
 
+    /// Holds the first focus. It sits behind the buttons, not around them, so hiding its focus ring leaves
+    /// theirs visible. The edit interaction takes the focus whatever the keyboard navigation setting is.
+    private var restingFocus: some View {
+        Color.clear
+            .focusable(interactions: .edit)
+            .focusEffectDisabled()
+            .focused($isCardFocused)
+            .accessibilityHidden(true)
+    }
+
+    private func startAgain() {
+        gate.cardShown(at: Self.now)
+        isCardFocused = true
+    }
+
+    private static var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
+
+    /// When the click or key press being handled was made. If the app was busy, that was some time ago.
+    private static var eventTime: TimeInterval {
+        min(NSApplication.shared.currentEvent?.timestamp ?? now, now)
+    }
+
     /// The title scrolls with the detail, because it may hold on-screen text of any length too.
     @ViewBuilder private var message: some View {
-        if ConfirmationLayout.needsScrolling(title + detail) {
+        if ConfirmationLayout.needsScrolling(wording.title + wording.detail) {
             VStack(alignment: .leading, spacing: Spacing.medium) {
                 ScrollView { messageText.padding(Spacing.medium) }
                     .scrollIndicators(.visible)
@@ -178,11 +198,11 @@ private struct ConfirmationContent: View {
 
     private var messageText: some View {
         VStack(alignment: .leading, spacing: Spacing.medium) {
-            Text(title)
+            Text(wording.title)
                 .font(Typography.title)
                 .foregroundStyle(SwoopColor.text)
                 .accessibilityAddTraits(.isHeader)
-            Text(detail)
+            Text(wording.detail)
                 .font(Typography.body)
                 .foregroundStyle(SwoopColor.secondaryText)
         }
@@ -192,19 +212,23 @@ private struct ConfirmationContent: View {
 
     private var buttons: some View {
         HStack(spacing: Spacing.medium) {
-            Button(cancelTitle, role: .cancel) { answer(.cancel) }
+            Button(cancelTitle, role: .cancel) { answer(.cancel, at: Self.eventTime) }
                 .buttonStyle(.swoopSecondary)
                 .keyboardShortcut(ConfirmationCard.cancelShortcut)
-            Button(confirmTitle, role: isDestructive ? .destructive : nil) { answer(.confirm) }
+            Button(wording.confirmTitle, role: wording.isDestructive ? .destructive : nil) {
+                answer(.confirm, at: Self.eventTime)
+            }
                 .buttonStyle(.swoopPrimary)
                 .keyboardShortcut(ConfirmationCard.confirmShortcut)
+                // VoiceOver presses the button without an event, so the last event's time would be wrong.
+                .accessibilityAction { answer(.confirm, at: Self.now) }
         }
         .lineLimit(1)
         .frame(maxWidth: .infinity, alignment: .trailing)
     }
 
-    private func answer(_ answer: AnswerGate.Answer) {
-        guard gate.accepts(answer, at: ProcessInfo.processInfo.systemUptime) else { return }
+    private func answer(_ answer: AnswerGate.Answer, at time: TimeInterval) {
+        guard gate.accepts(answer, at: time) else { return }
         switch answer {
         case .confirm: onConfirm()
         case .cancel: onCancel()
