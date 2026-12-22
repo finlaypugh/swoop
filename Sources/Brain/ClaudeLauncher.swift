@@ -162,7 +162,9 @@ final class LocalProcess: BrainProcess, @unchecked Sendable {
         process.standardOutput = output
         process.standardError = FileHandle.nullDevice
         // Writing to a process that has gone must be an error, not a signal that ends the app.
-        fcntl(input.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
+        guard fcntl(input.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1) != -1 else {
+            throw BrainError.launchFailed
+        }
 
         let reader = output.fileHandleForReading
         reader.readabilityHandler = { handle in
