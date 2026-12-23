@@ -11,7 +11,7 @@ protocol AppControlling: Sendable {
     func quit(
         named name: String, start: @escaping @Sendable () throws -> Void, check: @escaping @Sendable () throws -> Void
     ) async throws
-    /// Opens one of the fixed websites in the default browser.
+    /// Opens one of the fixed websites in the browser in front, or else in the default one.
     func visit(
         _ site: Website, start: @escaping @Sendable () throws -> Void, check: @escaping @Sendable () throws -> Void
     ) async throws
@@ -182,11 +182,25 @@ struct WorkspaceApps: AppControlling {
         launch: { WorkspaceApps.systemLaunch($0, done: $1) },
         front: { NSWorkspace.shared.frontmostApplication?.processIdentifier },
         sleep: { try await Task.sleep(for: .seconds($0)) },
-        browse: { WorkspaceApps.systemBrowse($0, done: $1) })
+        browse: { WorkspaceApps.systemBrowse($0, in: $1, done: $2) },
+        frontBrowser: { WorkspaceApps.systemFrontBrowser() })
 
-    /// Like `launch`, for a web address. Fails unless given, so that no test opens a browser by accident.
-    var browse: @MainActor @Sendable (URL, @escaping @Sendable (LaunchResult) -> Void) -> Void = { _, done in
+    /// Like `launch`, for a web address and the browser to use, nil for the default one. Fails unless given, so that no
+    /// test opens a browser by accident.
+    var browse: @MainActor @Sendable (URL, URL?, @escaping @Sendable (LaunchResult) -> Void) -> Void = { _, _, done in
         done(.failure(CocoaError(.featureUnsupported)))
+    }
+    /// The app in front, when it is a known browser.
+    var frontBrowser: @MainActor @Sendable () -> URL? = { nil }
+
+    private static let browsers = [
+        "com.apple.Safari", "com.google.Chrome", "org.chromium.Chromium", "com.microsoft.edgemac", "com.brave.Browser",
+        "com.operasoftware.Opera", "com.vivaldi.Vivaldi", "org.mozilla.firefox", "company.thebrowser.Browser",
+    ]
+
+    /// A browser itself or one of its release channels, not a website installed as an app of its own.
+    static func isBrowser(_ bundleID: String) -> Bool {
+        !bundleID.contains(".app.") && browsers.contains { bundleID == $0 || bundleID.hasPrefix($0 + ".") }
     }
 
     @MainActor
@@ -222,8 +236,9 @@ struct WorkspaceApps: AppControlling {
             throw ActingError.appRefused(site.name)
         }
         let outcome = OSAllocatedUnfairLock<LaunchResult?>(initialState: nil)
+        let browser = frontBrowser()
         try start()
-        browse(url) { result in outcome.withLock { $0 = result } }
+        browse(url, browser) { result in outcome.withLock { $0 = result } }
         guard let result = try await poll(Self.launchPolls, check, for: { outcome.withLock { $0 } }) else {
             throw ActingError.appTooSlow(site.name)
         }
@@ -283,13 +298,28 @@ struct WorkspaceApps: AppControlling {
     }
 
     @MainActor
-    private static func systemBrowse(_ url: URL, done: @escaping @Sendable (LaunchResult) -> Void) {
-        NSWorkspace.shared.open(url, configuration: NSWorkspace.OpenConfiguration()) { app, error in
+    @MainActor
+    private static func systemFrontBrowser() -> URL? {
+        guard let app = NSWorkspace.shared.frontmostApplication, let bundleID = app.bundleIdentifier,
+              isBrowser(bundleID) else { return nil }
+        return app.bundleURL
+    }
+
+    @MainActor
+    private static func systemBrowse(_ url: URL, in browser: URL?, done: @escaping @Sendable (LaunchResult) -> Void) {
+        let finish: @Sendable (NSRunningApplication?, (any Error)?) -> Void = { app, error in
             if let app {
                 done(.success(app.processIdentifier))
             } else {
                 done(.failure(error ?? CocoaError(.fileNoSuchFile)))
             }
+        }
+        let configuration = NSWorkspace.OpenConfiguration()
+        if let browser {
+            NSWorkspace.shared.open(
+                [url], withApplicationAt: browser, configuration: configuration, completionHandler: finish)
+        } else {
+            NSWorkspace.shared.open(url, configuration: configuration, completionHandler: finish)
         }
     }
 

@@ -61,6 +61,8 @@ final class FakeHands: AssistantHands, ActionSession, @unchecked Sendable {
     private let lock = NSLock()
     private var done: [ResolvedAction] = []
 
+    /// App names that no app is found for. Set before the hands are used.
+    var unknownApps: Set<String> = []
     var performed: [ResolvedAction] { lock.withLock { done } }
     var mark: StopGate.Mark { gate.mark }
 
@@ -74,6 +76,7 @@ final class FakeHands: AssistantHands, ActionSession, @unchecked Sendable {
     func setPracticeMode(_ on: Bool) {}
 
     func perform(_ action: ResolvedAction, checkedIn app: AppInfo?) async throws {
+        if case .openApp(let name) = action, unknownApps.contains(name) { throw ActingError.appNotFound(name) }
         lock.withLock { done.append(action) }
     }
 }
