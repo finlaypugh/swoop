@@ -1,3 +1,4 @@
+import AppKit
 import ApplicationServices
 import Foundation
 import SwoopShared
@@ -55,30 +56,35 @@ enum ClickPlace: Equatable, Sendable {
     private static let queue = DispatchQueue(label: "Swoop click check", qos: .userInteractive)
 
     static func read(at point: ScreenPoint) async -> ClickPlace {
-        await withCheckedContinuation { done in
-            queue.async { done.resume(returning: look(at: point)) }
+        let menuBarOwner = await MainActor.run { NSWorkspace.shared.menuBarOwningApplication?.processIdentifier }
+        return await withCheckedContinuation { done in
+            queue.async { done.resume(returning: look(at: point, menuBarOwner: menuBarOwner)) }
         }
     }
 
     /// Asks only the app whose window is in front at the point, Swoop left out. Never the system-wide element: that
     /// would reach Swoop's click marker, and AppKit would then answer for Swoop's own views off the main thread.
     /// Windows of Swoop that do not let clicks through were ruled out before.
+    /// The menu bar is drawn by the window server, which answers no question, so there the app whose menus it shows
+    /// is asked.
     static func frontHit<Element>(
         at point: CGPoint, except ownProcessID: Int32, windows: [ScreenWindow]?, display: CGRect?,
-        ask: (Int32) -> Element?
+        menuBarOwner: Int32? = nil, ask: (Int32) -> Element?
     ) -> Element? {
         guard let windows,
               let front = ScreenWindow.front(
                 at: point, except: ownProcessID, windows: windows, display: display)
         else { return nil }
-        return ask(front.processID)
+        guard front.isMenuBar else { return ask(front.processID) }
+        guard let menuBarOwner, menuBarOwner != ownProcessID else { return nil }
+        return ask(menuBarOwner)
     }
 
-    private static func look(at point: ScreenPoint) -> ClickPlace {
+    private static func look(at point: ScreenPoint, menuBarOwner: Int32?) -> ClickPlace {
         let place = CGPoint(x: point.x, y: point.y)
         guard let hit = frontHit(
             at: place, except: SwoopWindows.ownProcessID, windows: ScreenWindow.onScreen(),
-            display: ScreenWindow.displayBounds(at: place),
+            display: ScreenWindow.displayBounds(at: place), menuBarOwner: menuBarOwner,
             ask: { element(in: AXUIElementCreateApplication($0), at: point) })
         else { return .unreadable }
         return judge(

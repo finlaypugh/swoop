@@ -201,6 +201,21 @@ final class InputTests: XCTestCase {
         XCTAssertEqual(asked(nil), [])
     }
 
+    func testTheMenuBarIsAskedOfTheAppThatOwnsItsMenus() {
+        let frame = CGRect(x: 0, y: 0, width: 100, height: 30)
+        let bar = ScreenWindow(number: 1, processID: 3, layer: 24, frame: frame, isMenuBar: true)
+        let statusItem = ScreenWindow(number: 2, processID: 9, layer: 25, frame: frame)
+        func asked(_ windows: [ScreenWindow], owner: Int32?) -> Int32? {
+            ClickPlace.frontHit(
+                at: CGPoint(x: 10, y: 20), except: 7, windows: windows, display: nil, menuBarOwner: owner,
+                ask: { $0 })
+        }
+        XCTAssertEqual(asked([bar], owner: 8), 8)
+        XCTAssertEqual(asked([statusItem, bar], owner: 8), 9)
+        XCTAssertNil(asked([bar], owner: nil))
+        XCTAssertNil(asked([bar], owner: 7))
+    }
+
     func testWhatCountsAsAPasswordField() {
         /// Elements are numbers, and each lies inside the next one.
         func judge(secure: Int?, unreadable: Int? = nil, last: Int, isCutOff: Bool = false) -> ClickPlace {
