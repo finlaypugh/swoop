@@ -169,6 +169,42 @@ final class TaskCoordinatorTests: XCTestCase {
         XCTAssertEqual(harness.hands.performed, [])
     }
 
+    /// The model may end a reply with "done" straight after its commands, so it must not count if one did not happen.
+    func testARefusedOrFailedCommandDropsTheRestOfTheReplyAndItsDone() async {
+        let done = #"{"cmd":"done","text":"Not true."}"#
+        for first in [#"{"cmd":"key","keys":"ctrl+shift+space"}"#, #"{"cmd":"open","app":"Missing"}"#] {
+            let harness = Harness([[first, scrollLine, done]])
+            harness.hands.unknownApps = ["Missing"]
+            await harness.run("do something for me")
+            XCTAssertEqual(harness.hands.performed, [], first)
+            XCTAssertEqual(harness.model.requests.count, 2, first)
+            XCTAssertEqual(harness.presenter.last, .finished("Done."), first)
+        }
+    }
+
+    func testADeclinedQuestionOrAPauseDropsDone() async {
+        let done = #"{"cmd":"done","text":"Not true."}"#
+        let declined = Harness([[clickLine, scrollLine, done]], labels: ["Send"])
+        declined.coordinator.submit("send the note")
+        await declined.until { declined.presenter.question != nil }
+        guard let question = declined.presenter.question else { return XCTFail("no question") }
+        declined.coordinator.confirm(question.id, approved: false)
+        await declined.until { !declined.coordinator.isRunning }
+        XCTAssertEqual(declined.hands.performed, [])
+        XCTAssertNotEqual(declined.presenter.last, .finished("Not true."))
+
+        let paused = Harness([nil])
+        paused.coordinator.submit("start the music")
+        await paused.until { paused.model.requests.count == 1 }
+        paused.monitor.send(.userInput)
+        await paused.until { if case .paused? = paused.presenter.last { return true } else { return false } }
+        paused.model.finishOpenReply([scrollLine, done])
+        try? await Task.sleep(for: .milliseconds(50))
+        XCTAssertTrue(paused.coordinator.isRunning)
+        XCTAssertEqual(paused.hands.performed, [])
+        paused.coordinator.stop()
+    }
+
     func testFableIsAskedAboutFirst() async {
         let harness = Harness()
         harness.coordinator.submit("use fable to tidy this up")
