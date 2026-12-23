@@ -73,7 +73,7 @@ public enum BrainError: Error, Equatable, Sendable {
 extension BrainError: LocalizedError {
     public var errorDescription: String? {
         switch self {
-        case .claudeNotFound: return "Could not find the claude program. Install it, or set its location."
+        case .claudeNotFound: return "Could not find the claude program. Install it, then try again."
         case .badClaudePath(.notAbsolute): return "The location of claude must be a full path."
         case .badClaudePath(.missing): return "There is nothing at the location set for claude."
         case .badClaudePath(.isFolder): return "The location set for claude is a folder, not a program."

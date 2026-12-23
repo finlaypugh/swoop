@@ -14,9 +14,19 @@ enum Permissions {
     other apps, and is sent to Claude. Input Monitoring lets Swoop see double Escape, which stops a task.
     """
 
-    static var title: String {
-        ScreenPermissions.hasAccessibility && ScreenPermissions.hasScreenRecording
-            ? "Permissions: granted" : "Permissions needed..."
+    /// The names of the permissions that are not granted. Never prompts.
+    static var missing: [String] {
+        [
+            ("Accessibility", ScreenPermissions.hasAccessibility),
+            ("Screen Recording", ScreenPermissions.hasScreenRecording),
+            ("Input Monitoring", CGPreflightListenEventAccess()),
+        ].filter { !$0.1 }.map { $0.0 }
+    }
+
+    static var title: String { title(missing: missing) }
+
+    static func title(missing: [String]) -> String {
+        missing.isEmpty ? "Permissions: granted" : "Permissions needed: \(missing.joined(separator: ", "))..."
     }
 
     static func open() {
@@ -72,6 +82,16 @@ final class SwoopApp: NSObject, NSApplicationDelegate {
         Task {
             interface.showAvailableModels(await client.availableTiers())
         }
+        if !Permissions.missing.isEmpty {
+            // After launching is done, because the question waits for an answer.
+            Task { Permissions.open() }
+        }
+    }
+
+    /// Opening the app again, as from Launchpad, shows the command bar: there is no window or Dock icon.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        interface?.openCommandBar()
+        return false
     }
 
     func applicationWillTerminate(_ notification: Notification) {
