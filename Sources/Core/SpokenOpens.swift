@@ -35,9 +35,9 @@ public struct SpokenOpens: Equatable, Sendable {
     /// Everything after the chain, as it was said.
     public let tail: String
 
-    private static let verbs: Set<String> = ["open", "launch"]
-    private static let connectors: Set<String> = ["and", "then", "please"]
-    private static let punctuation = CharacterSet(charactersIn: ".,!?")
+    fileprivate static let verbs: Set<String> = ["open", "launch"]
+    fileprivate static let connectors: Set<String> = ["and", "then", "please"]
+    fileprivate static let punctuation = CharacterSet(charactersIn: ".,!?")
 
     /// Reads the user's own words, never text from the screen.
     public static func read(_ text: String) -> SpokenOpens {
@@ -83,5 +83,62 @@ public struct SpokenOpens: Equatable, Sendable {
         let left = opens.filter { open in !done.contains { $0.isSame(as: open) } }
         guard left.count < opens.count else { return nil }
         return (left.map { "open " + $0.name } + (tail.isEmpty ? [] : [tail])).joined(separator: " and ")
+    }
+}
+
+/// A request that is nothing but two or more things to open, as "open Chrome and Spotify" is.
+public enum OpenChain {
+    /// Nil when anything else is in the request. A name after "and" may not be an app at all, so the caller must check
+    /// that every app named here is installed, and give the whole request to the model if not. `text` must be the
+    /// user's own words, never text from the screen.
+    public static func read(_ text: String) -> [SpokenOpen]? {
+        guard text.unicodeScalars.count <= 300,
+              !text.unicodeScalars.contains(where: { Scalars.isControl($0) || Scalars.isLineBreak($0) }) else { return nil }
+        let tokens = text.split(whereSeparator: \.isWhitespace)
+        let words = tokens.map { $0.trimmingCharacters(in: SpokenOpens.punctuation).lowercased() }
+        var index = 0
+        while index < words.count, words[index] == "please" { index += 1 }
+        guard index < words.count, SpokenOpens.verbs.contains(words[index]) else { return nil }
+        var opens: [SpokenOpen] = []
+        // A name without "open" counts only after "and", "then" or a comma.
+        var isJoined = false
+        while index < words.count {
+            if SpokenOpens.verbs.contains(words[index]) {
+                index += 1
+            } else if !isJoined {
+                return nil
+            }
+            isJoined = false
+            var name: [String] = []
+            while index < words.count, !SpokenOpens.connectors.contains(words[index]),
+                  !SpokenOpens.verbs.contains(words[index]) {
+                name.append(tokens[index].trimmingCharacters(in: SpokenOpens.punctuation))
+                let last = tokens[index].last
+                index += 1
+                if last == "," {
+                    isJoined = true
+                    break
+                }
+                if last.map({ ".!?".contains($0) }) ?? false { break }
+            }
+            let spoken = name.joined(separator: " ")
+            guard !spoken.isEmpty, let action = InstantCommands.action(for: "open " + spoken) else { return nil }
+            switch action {
+            case .openApp, .openSite: break
+            default: return nil
+            }
+            opens.append(SpokenOpen(name: spoken, action: action, isComplete: true))
+            var isAwaitingName = false
+            while index < words.count, SpokenOpens.connectors.contains(words[index]) {
+                if words[index] != "please" { isAwaitingName = true }
+                index += 1
+            }
+            // "open Chrome and" has been cut off.
+            if isAwaitingName {
+                if index == words.count { return nil }
+                isJoined = true
+            }
+        }
+        return opens.count > 1 ? opens : nil
     }
 }

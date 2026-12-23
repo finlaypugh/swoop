@@ -71,7 +71,8 @@ final class SwoopApp: NSObject, NSApplicationDelegate {
             holdKey: holdKey)
         let coordinator = TaskCoordinator(
             presenter: interface, screen: ScreenReader(), model: client, hands: LiveHands(gate: gate),
-            monitor: monitor, holdKeyModifiers: holdKey.modifiers, asksLess: true)
+            monitor: monitor, holdKeyModifiers: holdKey.modifiers, asksLess: true,
+            isInstalled: { await InstalledApps.has($0) })
         interface.delegate = coordinator
         if let updater = Updater.bundled() {
             interface.updateEntry = PermissionsMenuEntry(title: { updater.title }, open: { updater.start() })

@@ -17,6 +17,39 @@ final class TaskCoordinatorTests: XCTestCase {
         XCTAssertEqual(harness.presenter.last, .finished("Done."))
     }
 
+    func testAChainOfOpensNeedsNoModel() async {
+        for request in ["open Chrome and open Spotify", "Open Chrome and Spotify."] {
+            let harness = Harness()
+            await harness.run(request)
+            XCTAssertEqual(harness.hands.performed, [.openApp(name: "Chrome"), .openApp(name: "Spotify")], request)
+            XCTAssertEqual(harness.model.requests.count, 0, request)
+            XCTAssertEqual(harness.presenter.last, .finished("Done."), request)
+        }
+    }
+
+    func testWordsAfterAndThatNameNoAppGoToTheModelAsTheyAre() async {
+        let harness = Harness()
+        await harness.run("open Chrome and relax")
+        XCTAssertEqual(harness.hands.performed, [])
+        XCTAssertEqual(harness.model.requests.first?.text, "open Chrome and relax")
+    }
+
+    func testAnAppThatDoesNotOpenInAChainLeavesTheRestToTheModel() async {
+        let harness = Harness()
+        harness.hands.unknownApps = ["Missing"]
+        await harness.run("open Chrome and Missing")
+        XCTAssertEqual(harness.hands.performed, [.openApp(name: "Chrome")])
+        XCTAssertEqual(harness.model.requests.first?.text.hasPrefix("open Missing (Note from Swoop:"), true)
+    }
+
+    func testPracticeModeOpensNothingInAChain() async {
+        let harness = Harness()
+        harness.coordinator.setPracticeMode(true)
+        await harness.run("open Chrome and Spotify")
+        XCTAssertEqual(harness.hands.performed, [])
+        XCTAssertEqual(harness.model.requests.count, 0)
+    }
+
     func testAModelCommandIsCarriedOut() async {
         let harness = Harness([[clickLine, #"{"cmd":"done","text":"Playing."}"#]])
         await harness.run("start the music")
