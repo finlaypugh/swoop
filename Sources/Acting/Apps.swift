@@ -55,30 +55,72 @@ enum AppLocator {
         one.compare(other, options: .caseInsensitive) == .orderedSame
     }
 
-    /// Looks for the file first, since a listing may leave out Safari, then for the file name in each folder and its
-    /// subfolders, then for the name in the user's language. `listing` returns nil for what is not a readable folder.
+    /// Other names people use for an app. The key is in lower case.
+    static let aliases = [
+        "chrome": "Google Chrome", "word": "Microsoft Word", "excel": "Microsoft Excel",
+        "powerpoint": "Microsoft PowerPoint", "outlook": "Microsoft Outlook", "teams": "Microsoft Teams",
+        "edge": "Microsoft Edge", "vs code": "Visual Studio Code", "vscode": "Visual Studio Code",
+    ]
+
+    /// First the exact name, then the app a known alias stands for, then the one app whose name has these whole words.
+    ///
+    /// For an exact name, looks for the file first, since a listing may leave out Safari, then for the file name in each
+    /// folder and its subfolders, then for the name in the user's language. `listing` returns nil for what is not a
+    /// readable folder.
     static func find(
         _ name: String, in directories: [String],
         exists: (String) -> Bool = { _ in false },
         displayName: (String) -> String? = { _ in nil },
         listing: (String) -> [String]?
     ) -> String? {
-        for directory in directories where exists(directory + "/" + name + ".app") {
-            return directory + "/" + name + ".app"
-        }
-        var bundles: [String] = []
-        for directory in directories {
-            var folders: [String] = []
-            for item in listing(directory) ?? [] {
-                if isBundle(item) { bundles.append(directory + "/" + item) } else { folders.append(item) }
+        var listed: [String]?
+        func bundles() -> [String] {
+            if let listed { return listed }
+            var found: [String] = []
+            for directory in directories {
+                var folders: [String] = []
+                for item in listing(directory) ?? [] {
+                    if isBundle(item) { found.append(directory + "/" + item) } else { folders.append(item) }
+                }
+                for folder in folders {
+                    let path = directory + "/" + folder
+                    found += (listing(path) ?? []).filter(isBundle).map { path + "/" + $0 }
+                }
             }
-            for folder in folders {
-                let path = directory + "/" + folder
-                bundles += (listing(path) ?? []).filter(isBundle).map { path + "/" + $0 }
-            }
+            listed = found
+            return found
         }
-        return bundles.first { isSame(withoutSuffix(($0 as NSString).lastPathComponent), name) }
-            ?? bundles.first { path in displayName(path).map { isSame(withoutSuffix($0), name) } ?? false }
+        for wanted in [name] + (aliases[name.lowercased()].map { [$0] } ?? []) {
+            for directory in directories where exists(directory + "/" + wanted + ".app") {
+                return directory + "/" + wanted + ".app"
+            }
+            let exact = bundles().first { isSame(fileName($0), wanted) }
+                ?? bundles().first { path in displayName(path).map { isSame(withoutSuffix($0), wanted) } ?? false }
+            if let exact { return exact }
+        }
+        return onlyPartial(name, among: bundles())
+    }
+
+    /// The app whose name holds these whole words, in this order. Nil when none does, and when apps with different
+    /// names do. The system's own helpers are left out.
+    private static func onlyPartial(_ name: String, among bundles: [String]) -> String? {
+        let wanted = words(name)
+        guard !wanted.isEmpty else { return nil }
+        let matches = bundles.filter { path in
+            let all = words(fileName(path))
+            guard !path.contains("/CoreServices/"), all.count > wanted.count else { return false }
+            return (0...(all.count - wanted.count)).contains { Array(all[$0..<($0 + wanted.count)]) == wanted }
+        }
+        guard Set(matches.map { fileName($0).lowercased() }).count == 1 else { return nil }
+        return matches.first
+    }
+
+    private static func words(_ name: String) -> [String] {
+        name.lowercased().split(separator: " ").map(String.init)
+    }
+
+    private static func fileName(_ path: String) -> String {
+        withoutSuffix((path as NSString).lastPathComponent)
     }
 
     private static func isBundle(_ item: String) -> Bool { item.lowercased().hasSuffix(".app") }

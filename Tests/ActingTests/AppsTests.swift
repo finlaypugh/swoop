@@ -181,3 +181,23 @@ final class AppsTests: XCTestCase {
         init(_ apps: [RunningApp]) { self.apps = apps }
     }
 }
+
+final class AppNameTests: XCTestCase {
+    private func find(_ name: String, among apps: [String]) -> String? {
+        AppLocator.find(name, in: ["/apps"]) { $0 == "/apps" ? apps.map { $0 + ".app" } : nil }
+    }
+
+    func testAShortNameFindsTheOneApp() {
+        XCTAssertEqual(find("Chrome", among: ["Google Chrome", "Notes"]), "/apps/Google Chrome.app")
+        XCTAssertEqual(find("Word", among: ["Microsoft Word", "WordPad Extra"]), "/apps/Microsoft Word.app")
+        XCTAssertEqual(find("VS Code", among: ["Visual Studio Code"]), "/apps/Visual Studio Code.app")
+        XCTAssertEqual(find("Studio Code", among: ["Visual Studio Code"]), "/apps/Visual Studio Code.app")
+        XCTAssertEqual(find("Chrome", among: ["Chrome", "Google Chrome"]), "/apps/Chrome.app")
+    }
+
+    func testAnUnclearOrPartWordNameOpensNothing() {
+        XCTAssertNil(find("Player", among: ["First Player", "Second Player"]))
+        XCTAssertNil(find("Chrom", among: ["Google Chrome"]))
+        XCTAssertNil(find("Code Studio", among: ["Visual Studio Code"]))
+    }
+}
