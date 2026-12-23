@@ -106,6 +106,40 @@ final class TaskCoordinatorTests: XCTestCase {
         XCTAssertEqual(harness.model.requests.last?.text, TaskCoordinator.resumedText)
     }
 
+    func testTalkingOverATaskHoldsItUntilResumed() async {
+        let harness = Harness([nil])
+        harness.coordinator.submit("start the music")
+        await harness.until { harness.model.requests.count == 1 }
+        harness.coordinator.talkOver()
+        XCTAssertEqual(harness.presenter.last, .paused(TaskCoordinator.talkingText))
+        harness.model.finishOpenReply([clickLine])
+        try? await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(harness.hands.performed, [])
+        harness.coordinator.resume()
+        await harness.until { !harness.coordinator.isRunning }
+    }
+
+    func testTalkingOverLeavesAQuestionUnanswered() async {
+        let harness = Harness([[clickLine]], labels: ["Send"])
+        harness.coordinator.submit("send the note")
+        await harness.until { harness.presenter.question != nil }
+        harness.coordinator.talkOver()
+        XCTAssertNotNil(harness.presenter.question)
+        XCTAssertEqual(harness.hands.performed, [])
+        harness.coordinator.stop()
+    }
+
+    func testTheModelIsToldWhyAndRepeatedRefusalsEndTheTask() async {
+        let talk = #"{"cmd":"key","keys":"ctrl+shift+space"}"#
+        let harness = Harness(Array(repeating: [talk], count: 10))
+        await harness.run("listen to me")
+        XCTAssertEqual(
+            harness.model.requests.dropFirst().first?.text,
+            "\(TaskCoordinator.refusedText) \(TaskCoordinator.talkKeyReason)")
+        XCTAssertEqual(harness.model.requests.count, TaskCoordinator.maxFailures + 1)
+        XCTAssertEqual(harness.presenter.last, .failed(TaskCoordinator.talkKeyReason))
+    }
+
     func testAnApprovedQuestionActsOnce() async {
         let harness = Harness([[clickLine]], labels: ["Send"])
         harness.coordinator.submit("send the note")

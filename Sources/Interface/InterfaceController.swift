@@ -44,6 +44,8 @@ public final class InterfaceController: AssistantPresenting {
     private var isShutDown = false
     /// The user closed the command bar during this task, so its next steps do not open it again.
     private var isBarClosedForTask = false
+    /// The talk key went down while a task was under way.
+    private var isTalkingOver = false
     /// What to read out once the microphone is off.
     private var heldAnnouncements: [String] = []
 
@@ -80,7 +82,7 @@ public final class InterfaceController: AssistantPresenting {
         voice = VoiceSession(speech: speech)
         model.host = self
         voice.onActivity = { [weak self] activity in self?.voiceChanged(activity) }
-        voice.onTranscript = { [weak model] text in model?.submitSpoken(text) ?? false }
+        voice.onTranscript = { [weak self] text in self?.send(spoken: text) ?? false }
         voice.onUnfinishedText = { [weak model] text in model?.keepForChecking(text) }
         voice.onNotice = { [weak model] text in model?.notify(text) }
         voice.onBegan = { [weak model] in model?.delegate?.voiceBegan() }
@@ -173,11 +175,17 @@ public final class InterfaceController: AssistantPresenting {
         guard !isShutDown, !isShowingConfirmation else { return }
         // Otherwise the microphone would hear Swoop.
         speaker.stopSpeaking()
-        guard model.canSubmit else {
-            model.explainRefusal()
-            return
+        isTalkingOver = model.canStop
+        if isTalkingOver {
+            // The last words are dropped, so that they cannot resume the task while the key is down.
+            if model.isFinishing { voice.cancel() }
+            delegate?.talkOver()
         }
         voice.press()
+    }
+
+    private func send(spoken text: String) -> Bool {
+        isTalkingOver ? model.submitOverTask(text) : model.submitSpoken(text)
     }
 
     private func voiceChanged(_ activity: VoiceActivity) {

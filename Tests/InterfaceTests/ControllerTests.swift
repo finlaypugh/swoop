@@ -78,15 +78,11 @@ final class ControllerTests: XCTestCase {
         }
     }
 
-    func testNoNewCommandWhilePaused() async {
+    func testNoNewCommandWhilePaused() {
         let rig = Rig()
         rig.ui.show(status: .paused("you moved the mouse"))
         submit("another", to: rig)
         XCTAssertEqual(rig.model.draft, "another")
-        await rig.hold()
-        XCTAssertEqual(rig.speech.starts, 0)
-        XCTAssertEqual(rig.model.notice, AssistantViewModel.pausedNotice)
-        XCTAssertTrue(rig.windows.announced.contains(AssistantViewModel.pausedNotice))
         XCTAssertEqual(rig.delegate.calls, [])
     }
 

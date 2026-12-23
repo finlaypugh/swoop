@@ -25,6 +25,11 @@ final class TaskCoordinator: AssistantControlling {
     static let lookText = "Here is the screen now."
     static let practiceText = "Practice mode: nothing is really done. Carry on as if the step worked, or send done."
     static let refusedText = "Swoop did not carry out the last command, because it is not allowed or the screen changed."
+    static let talkKeyReason = "Swoop never presses its own talk key."
+    static let noPictureText = " No picture of the screen is available, because Screen Recording is not allowed."
+    static let noPictureNote = "Swoop could not take a picture of the screen. Allow Screen Recording for Swoop in "
+        + "System Settings, Privacy & Security."
+    static let talkingText = "Paused while you talk. Say stop, continue or a new request."
     static let brokenText = "The last reply could not be read. Reply only with command lines. Here is the screen now."
     static let failedText = "The last step failed, and part of it may have been done. Look before going on."
     static let resumedText = "The user used the mouse or keyboard, so the task paused, and has now resumed. "
@@ -38,6 +43,10 @@ final class TaskCoordinator: AssistantControlling {
         let mark: StopGate.Mark
         /// Opens that were started or are waiting their turn. None is started a second time.
         var tried: [SpokenOpen] = []
+        /// Names, in lower case, that no app was found for. A longer name may still come.
+        var missing: Set<String> = []
+        /// The latest words heard.
+        var words = ""
         var done: [(open: SpokenOpen, practised: Bool)] = []
         /// No more early opens.
         var isBlocked = false
@@ -80,6 +89,10 @@ final class TaskCoordinator: AssistantControlling {
         var said: String?
         var rounds = 0
         var failures = 0
+        /// Commands refused since the last one that was carried out.
+        var refusals = 0
+        /// A picture was wanted and Screen Recording is not allowed.
+        var lacksPicture = false
         var wantsImage = false
         var isPaused = false
         var pauses = 0
@@ -210,8 +223,11 @@ final class TaskCoordinator: AssistantControlling {
 
     func voiceHeard(_ words: String) {
         guard let listening, !listening.isBlocked else { return }
+        listening.words = words
         var last: SpokenOpen?
-        for open in SpokenOpens.read(words).opens where !listening.tried.contains(where: { $0.isSame(as: open) }) {
+        for open in SpokenOpens.read(words).opens
+        where !listening.tried.contains(where: { $0.isSame(as: open) })
+            && !listening.missing.contains(open.name.lowercased()) {
             if open.isComplete {
                 openSoon(open, listening)
             } else {
@@ -262,7 +278,7 @@ final class TaskCoordinator: AssistantControlling {
     private func openEarly(_ open: SpokenOpen, _ listening: Listening) async {
         await cleanup?.value
         guard mayOpen(listening) else { return }
-        let now = await screen.snapshot()
+        let now = await screen.glance()
         guard mayOpen(listening) else { return }
         guard case .run(let resolved) = listening.gate.check(instant: open.action, now: now) else {
             listening.isBlocked = true
@@ -278,13 +294,19 @@ final class TaskCoordinator: AssistantControlling {
             let session = try hands.begin(since: listening.mark)
             try await session.perform(resolved, checkedIn: now.app)
         } catch {
-            listening.isBlocked = true
-            // It was launched all the same, so it is not launched again.
             switch error as? ActingError {
+            case .appNotFound?:
+                // Nothing was done, and this may be only the start of a name.
+                listening.tried.removeAll { $0 == open }
+                listening.missing.insert(open.name.lowercased())
+                if self.listening === listening { voiceHeard(listening.words) }
+            // It was launched all the same, so it is not launched again.
             case .appNotInFront?, .appTooSlow?:
+                listening.isBlocked = true
                 listening.isOutOfFront = true
                 listening.done.append((open, false))
-            default: break
+            default:
+                listening.isBlocked = true
             }
             return
         }
@@ -331,6 +353,13 @@ final class TaskCoordinator: AssistantControlling {
             hands.stop()
             presenter?.show(status: .idle)
         }
+    }
+
+    func talkOver() {
+        guard let run = current, run.question == nil else { return }
+        // Before anything else: what is under way must send nothing more while the talk key's modifiers are down.
+        hands.pause()
+        pause(run, Self.talkingText)
     }
 
     func resume() {
@@ -404,13 +433,13 @@ final class TaskCoordinator: AssistantControlling {
         return nil
     }
 
-    private func pause(_ run: Run) {
+    private func pause(_ run: Run, _ reason: String = "Paused because you used the mouse or keyboard.") {
         guard !run.isPaused else { return }
         run.isPaused = true
         run.pauses += 1
         run.resumeMark = hands.mark
         run.session = nil
-        presenter?.show(status: .paused("Paused because you used the mouse or keyboard."))
+        presenter?.show(status: .paused(reason))
     }
 
     // MARK: Ending
@@ -431,7 +460,15 @@ final class TaskCoordinator: AssistantControlling {
             await screen.stop()
         }
         presenter?.hideMarker()
-        presenter?.show(status: status)
+        var shown = status
+        if run.lacksPicture {
+            switch status {
+            case .finished(let text): shown = .finished("\(text) \(Self.noPictureNote)")
+            case .failed(let text): shown = .failed("\(text) \(Self.noPictureNote)")
+            case .idle, .listening, .thinking, .acting, .awaitingConfirmation, .paused: break
+            }
+        }
+        presenter?.show(status: shown)
     }
 
     private func finish(_ run: Run, _ text: String) {
@@ -573,14 +610,23 @@ final class TaskCoordinator: AssistantControlling {
         let seen = await screen.snapshot()
         guard isAlive(run) else { return .over }
         var image: ScreenImage?
+        var isPictureRefused = false
         if run.wantsImage || ImageNeed.isNeeded(for: seen) {
-            // Without screen recording permission the element list has to do.
-            image = try? await screen.image()
+            // Without a picture the element list has to do.
+            do {
+                image = try await screen.image()
+            } catch ScreenReadingError.screenRecordingNotAllowed {
+                isPictureRefused = true
+            } catch {}
             guard isAlive(run) else { return .over }
         }
         run.wantsImage = false
+        if isPictureRefused, !run.lacksPicture {
+            run.lacksPicture = true
+            presenter?.showEarly(Self.noPictureNote)
+        }
         let request = ModelRequest(
-            text: text, snapshot: seen, image: image, tier: tier,
+            text: isPictureRefused ? text + Self.noPictureText : text, snapshot: seen, image: image, tier: tier,
             taskSummary: run.rounds > 1 || !run.steps.isEmpty
                 ? TaskSummary.make(request: run.request + run.note, steps: run.steps) : nil)
 
@@ -641,11 +687,16 @@ final class TaskCoordinator: AssistantControlling {
         _ command: ModelCommand, seen: ScreenSnapshot, image: ScreenImage?, _ run: Run
     ) async -> Outcome {
         if case .action(.key(let stroke), _) = command, isHoldKey(stroke) {
-            run.steps.append(.failed)
-            return .again(Self.refusedText)
+            return refused(Self.talkKeyReason, run)
         }
         let pauses = run.pauses
-        let now = await screen.snapshot()
+        // Only an action is judged on the screen as it is now; the gate reads nothing of it for the other commands.
+        let now: ScreenSnapshot
+        if case .action(let action, _) = command {
+            now = await look(for: action)
+        } else {
+            now = seen
+        }
         guard isAlive(run) else { return .over }
         if run.isPaused || run.pauses != pauses { return .again(Self.resumedText) }
 
@@ -663,9 +714,8 @@ final class TaskCoordinator: AssistantControlling {
                 return .carryOn
             }
             return await confirmThenAct(action, request, marker, run)
-        case .refused:
-            run.steps.append(.failed)
-            return .again(Self.refusedText)
+        case .refused(let reason):
+            return refused(reason, run)
         case .budgetExhausted:
             end(run, with: .failed("This task reached its limit of \(TaskLimits.maxSteps) steps."))
             return .over
@@ -707,11 +757,31 @@ final class TaskCoordinator: AssistantControlling {
         let now = await screen.snapshot()
         guard isAlive(run) else { return .over }
         if run.isPaused { return .again(Self.resumedText) }
-        guard case .run(let resolved) = run.gate.confirm(request.id, approved: true, now: now) else {
-            run.steps.append(.failed)
-            return .again(Self.refusedText)
+        switch run.gate.confirm(request.id, approved: true, now: now) {
+        case .run(let resolved):
+            return await act(action, resolved, now: now, run)
+        case .refused(let reason):
+            return refused(reason, run)
+        case .needsConfirmation, .budgetExhausted, .notAnAction:
+            return refused("Swoop could not do that.", run)
         }
-        return await act(action, resolved, now: now, run)
+    }
+
+    /// Tells the model why, in the gate's own fixed words, never text from the screen. Refused again and again, it
+    /// counts as a failed attempt.
+    private func refused(_ reason: String, _ run: Run) -> Outcome {
+        run.steps.append(.failed)
+        run.refusals += 1
+        let words = "\(Self.refusedText) \(reason)"
+        return run.refusals > 1 ? .failure(words, reason) : .again(words)
+    }
+
+    /// Opening and waiting depend on nothing in the window, so it is not read for them.
+    private func look(for action: Action) async -> ScreenSnapshot {
+        switch action {
+        case .openApp, .openSite, .wait: return await screen.glance()
+        case .click, .type, .key, .scroll, .quitApp: return await screen.snapshot()
+        }
     }
 
     private func act(_ action: Action, _ resolved: ResolvedAction, now: ScreenSnapshot, _ run: Run) async -> Outcome {
@@ -729,6 +799,7 @@ final class TaskCoordinator: AssistantControlling {
         if run.practice {
             run.practised.append(title)
             run.steps.append(TaskStep(action))
+            run.refusals = 0
             return .carryOn
         }
         let pauses = run.pauses
@@ -755,6 +826,7 @@ final class TaskCoordinator: AssistantControlling {
         }
         guard isAlive(run) else { return .over }
         run.steps.append(TaskStep(action))
+        run.refusals = 0
         await settle()
         return isAlive(run) ? .carryOn : .over
     }
@@ -763,7 +835,7 @@ final class TaskCoordinator: AssistantControlling {
 
     /// Carries out a simple request. False when the model should have it after all.
     private func instant(_ action: Action, _ run: Run) async -> Bool {
-        let now = await screen.snapshot()
+        let now = await look(for: action)
         guard isAlive(run) else { return true }
         if run.isPaused {
             guard await wait(run) else { return true }

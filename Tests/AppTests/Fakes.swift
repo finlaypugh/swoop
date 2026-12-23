@@ -70,6 +70,7 @@ final class FakeHands: AssistantHands, ActionSession, @unchecked Sendable {
     }
 
     func stop() { gate.stop() }
+    func pause() { _ = gate.pause() }
     func setPracticeMode(_ on: Bool) {}
 
     func perform(_ action: ResolvedAction, checkedIn app: AppInfo?) async throws {

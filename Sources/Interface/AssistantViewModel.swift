@@ -186,6 +186,29 @@ public final class AssistantViewModel {
         return true
     }
 
+    /// What was said while a task was under way: "stop" stops it, "continue" or "resume" goes on with it, and any
+    /// other words take its place. It can never answer a confirmation. True if it was dealt with.
+    func submitOverTask(_ text: String) -> Bool {
+        guard pendingConfirmation == nil else { return false }
+        let words = text.lowercased().split { !$0.isLetter }.filter { $0 != "please" }.joined(separator: " ")
+        switch words {
+        case "stop", "stop it", "stop that":
+            if canStop { stop() }
+        case "continue", "resume":
+            if canResume { resume() }
+        default:
+            // The task may have ended while the user was speaking.
+            guard canStop else { return submitSpoken(text) }
+            guard send(text) else {
+                keepForChecking(text)
+                return false
+            }
+            if draft == unsentSpeech { draft = "" }
+            unsentSpeech = nil
+        }
+        return true
+    }
+
     /// Puts speech that was not sent in the text field, after anything typed there.
     func keepForChecking(_ text: String) {
         if draft.isEmpty || draft == unsentSpeech {

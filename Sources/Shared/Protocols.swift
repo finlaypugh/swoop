@@ -5,10 +5,17 @@ public protocol ScreenReading: AnyObject, Sendable {
     /// The current element list and front app. A read that failed, timed out or was cut off must give a snapshot with
     /// `isComplete` set to false, never one that looks like an empty screen.
     func snapshot() async -> ScreenSnapshot
+    /// Like `snapshot`, but the window may be left unread, and `isComplete` is then false. For actions that depend on
+    /// nothing in the window, such as opening an app.
+    func glance() async -> ScreenSnapshot
     /// A JPEG of the front window or screen.
     func image() async throws -> ScreenImage
     /// Stops any capture running in the background.
     func stop() async
+}
+
+extension ScreenReading {
+    public func glance() async -> ScreenSnapshot { await snapshot() }
 }
 
 /// Performs clicks, typing, keys, scrolls and app actions.
@@ -136,6 +143,8 @@ public protocol AssistantControlling: AnyObject {
     func confirm(_ id: UUID, approved: Bool)
     func stop()
     func resume()
+    /// The talk key went down while a task is under way. The task must do nothing until it is resumed or replaced.
+    func talkOver()
     func setModelChoice(_ choice: ModelChoice)
     func setPracticeMode(_ on: Bool)
     /// The microphone came on.
@@ -147,6 +156,7 @@ public protocol AssistantControlling: AnyObject {
 }
 
 extension AssistantControlling {
+    public func talkOver() {}
     public func voiceBegan() {}
     public func voiceHeard(_ words: String) {}
     public func voiceEnded(unsent: String?) {}
