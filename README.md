@@ -51,7 +51,8 @@ The app is signed without a developer certificate, so after you rebuild it macOS
 - While you are still talking, Swoop already acts on a leading "open ..." for an app, or for YouTube, Google,
   Gmail, Google Maps or Google Calendar, for example "open Chrome and open YouTube". Everything else waits until
   you let go.
-- Type: choose **Open command bar** in the menu.
+- Talk during a task to hold it, then say "stop", "continue" or "resume", or a new request to replace it.
+- Type: choose **Open command bar** in the menu, or open Swoop again from Launchpad.
 - Stop: press **Escape twice**.
 - Using the mouse or keyboard pauses a task. **Resume** carries on.
 - The menu has the model choice, **Practice mode** (still reads the screen and asks Claude, but
