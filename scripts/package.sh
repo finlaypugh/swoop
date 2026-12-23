@@ -17,7 +17,7 @@ cp "$bin/Swoop" dist/Swoop.app/Contents/MacOS/Swoop
 # Without an icon the app still works, so a failure here does not stop the build.
 if swift scripts/icon.swift dist/Swoop.iconset \
     && iconutil -c icns dist/Swoop.iconset -o dist/Swoop.app/Contents/Resources/Swoop.icns; then :; else
-    echo "warning: no app icon"
+    echo "No app icon was made."
 fi
 rm -rf dist/Swoop.iconset
 
