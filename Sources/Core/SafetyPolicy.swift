@@ -315,18 +315,21 @@ public enum SafetyPolicy {
         return isLookup ? .doubt(rule: .submitting, reason: reason) : .ask(rule: .submitting, reason: reason)
     }
 
-    /// True for a box that looks something up: a search box, or a browser's address bar.
+    /// True for a box that looks something up: a search box, or a browser's address bar. Never a large text box, which
+    /// is how chats and forms are written. A page chooses its own labels, so a box that is only named like one must lie
+    /// outside every web page.
     private static func isSearchOrAddress(
         _ element: UIElement, _ app: AppInfo, _ snapshot: ScreenSnapshot, typed: String?
     ) -> Bool {
-        guard Roles.textEntry.contains(element.role) else { return false }
-        if element.role == "AXSearchField" || PlainText(element.label).hasWord(in: ["search"]),
-           !AppKinds.isBrowser(app) || !hasUnusualScheme((element.value ?? "") + (typed ?? "")) { return true }
-        // A page may give its own box the same name, so only one outside every known page counts.
+        guard Roles.textEntry.contains(element.role), element.role != "AXTextArea" else { return false }
+        if AppKinds.isBrowser(app), hasUnusualScheme((element.value ?? "") + (typed ?? "")) { return false }
+        if element.role == "AXSearchField" { return true }
         let pages = snapshot.elements.filter { $0.role == "AXWebArea" }
-        guard isAddressBar(element, app), !pages.contains(where: { $0.frame.contains(element.frame.center) })
+        // With part of the window unread and no page found, a page's own box could pass for one of the app's.
+        guard snapshot.isComplete || !pages.isEmpty,
+              !pages.contains(where: { $0.frame.contains(element.frame.center) })
         else { return false }
-        return !hasUnusualScheme((element.value ?? "") + (typed ?? ""))
+        return PlainText(element.label).hasWord(in: ["search"]) || isAddressBar(element, app)
     }
 
     /// True when the box belongs to the app and not to a web page. A page can give its own boxes any role and label it

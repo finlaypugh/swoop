@@ -47,6 +47,11 @@ final class AsksLessTests: XCTestCase {
         XCTAssertTrue(isAsked(decide(.type(text: "new name"), focused(name, Fixtures.finder))))
         let chat = Fixtures.element(2, "AXTextArea", "Message")
         XCTAssertTrue(isAsked(decide(key("return"), focused(chat, Fixtures.browser))))
+        let large = Fixtures.element(2, "AXTextArea", "Search or message")
+        XCTAssertTrue(isAsked(decide(key("return"), focused(large, Fixtures.browser))))
+        let box = Fixtures.element(2, "AXTextField", "Search")
+        let page = Fixtures.element(3, "AXWebArea", "", x: 0, y: 0, width: 800, height: 600)
+        XCTAssertTrue(isAsked(decide(key("return"), Fixtures.screen(Fixtures.browser, [page, box], focus: box))))
         let address = Fixtures.element(2, "AXTextField", "Address and search bar", value: "javascript")
         XCTAssertTrue(isAsked(decide(.type(text: ":alert(1)\n"), focused(address, Fixtures.browser))))
     }

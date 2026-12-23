@@ -42,12 +42,16 @@ final class TaskCoordinator: AssistantControlling {
         /// No more early opens.
         var isBlocked = false
         var isStopped = false
+        /// The mouse or keyboard was used while speaking: nothing more is opened early.
+        var isInterrupted = false
+        /// An app was started but never came to the front, so the rest must not assume it did.
+        var isOutOfFront = false
         /// Waits for the last name to stay the same.
         var timer: Task<Void, Never>?
         var timed: SpokenOpen?
         var chain: Task<Void, Never>?
 
-        init(gate: StopGate, mark: StopGate.Mark) {
+        init(gate: StepGate, mark: StopGate.Mark) {
             self.gate = gate
             self.mark = mark
         }
@@ -117,7 +121,7 @@ final class TaskCoordinator: AssistantControlling {
 
     private var listening: Listening?
     /// A recording whose text was left for the user to check, so that sending it opens nothing twice.
-    private var unsent: (text: String, listening: Listening)?
+    private var unsent: (text: String, listening: Listening, until: ContinuousClock.Instant)?
     private var router = ModelRouter()
     private var isPracticeMode = false
     private var isMonitoring = false
@@ -158,7 +162,7 @@ final class TaskCoordinator: AssistantControlling {
         let isFromRecording = early != nil
         listening = nil
         early?.stopTimer()
-        if early == nil, unsent?.text == text { early = unsent?.listening }
+        if early == nil, let kept = unsent, kept.text == text, ContinuousClock.now < kept.until { early = kept.listening }
         unsent = nil
         if early?.isStopped == true, isFromRecording {
             hands.stop()
@@ -198,6 +202,7 @@ final class TaskCoordinator: AssistantControlling {
     func voiceBegan() {
         listening?.stopTimer()
         listening = nil
+        unsent = nil
         // Without double Escape nothing is opened early. Submitting reports the problem.
         guard current == nil, startMonitoring() == nil else { return }
         listening = Listening(gate: StepGate(asksLess: asksLess), mark: hands.mark)
@@ -235,7 +240,7 @@ final class TaskCoordinator: AssistantControlling {
         listening = nil
         ended.stopTimer()
         ended.isBlocked = true
-        if let text, ended.chain != nil { unsent = (text, ended) }
+        if let text, ended.chain != nil { unsent = (text, ended, ContinuousClock.now.advanced(by: .seconds(60))) }
     }
 
     private func openSoon(_ open: SpokenOpen, _ listening: Listening) {
@@ -251,7 +256,7 @@ final class TaskCoordinator: AssistantControlling {
     private func mayOpen(_ listening: Listening) -> Bool {
         // A recording that was sent goes on with what it had started on.
         let isWanted = self.listening === listening || current?.early === listening
-        return isWanted && !listening.isStopped && current?.isPaused != true
+        return isWanted && !listening.isStopped && !listening.isInterrupted && current?.isPaused != true
     }
 
     private func openEarly(_ open: SpokenOpen, _ listening: Listening) async {
@@ -276,7 +281,9 @@ final class TaskCoordinator: AssistantControlling {
             listening.isBlocked = true
             // It was launched all the same, so it is not launched again.
             switch error as? ActingError {
-            case .appNotInFront?, .appTooSlow?: listening.done.append((open, false))
+            case .appNotInFront?, .appTooSlow?:
+                listening.isOutOfFront = true
+                listening.done.append((open, false))
             default: break
             }
             return
@@ -363,7 +370,9 @@ final class TaskCoordinator: AssistantControlling {
         if let listening, current == nil {
             listening.isBlocked = true
             listening.stopTimer()
-            if interrupt != .userInput {
+            if interrupt == .userInput {
+                listening.isInterrupted = true
+            } else {
                 listening.isStopped = true
                 hands.stop()
                 presenter?.show(status: .finished("Stopped."))
@@ -459,7 +468,8 @@ final class TaskCoordinator: AssistantControlling {
                 return
             }
         }
-        if let action = InstantCommands.action(for: run.request), await instant(action, run) { return }
+        if run.early?.isOutOfFront != true, let action = InstantCommands.action(for: run.request),
+           await instant(action, run) { return }
         guard isAlive(run) else { return }
         await model.newTask()
         guard isAlive(run) else { return }
