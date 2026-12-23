@@ -32,7 +32,7 @@ final class TaskCoordinator: AssistantControlling {
     /// One task.
     private final class Run {
         let request: String
-        let gate = StepGate()
+        let gate: StepGate
         var practice: Bool
         var session: (any ActionSession)?
         var steps: [TaskStep] = []
@@ -50,7 +50,8 @@ final class TaskCoordinator: AssistantControlling {
         /// The loop, waiting for an answer or for Resume. False when the task is over.
         var waiter: CheckedContinuation<Bool, Never>?
 
-        init(request: String, practice: Bool) {
+        init(request: String, practice: Bool, asksLess: Bool) {
+            gate = StepGate(asksLess: asksLess)
             self.request = request
             self.practice = practice
         }
@@ -74,6 +75,7 @@ final class TaskCoordinator: AssistantControlling {
     private let hands: any AssistantHands
     private let monitor: any InterruptMonitoring
     private let holdKeyModifiers: Set<KeyModifier>
+    private let asksLess: Bool
     private let settle: @Sendable () async -> Void
 
     private var router = ModelRouter()
@@ -91,6 +93,7 @@ final class TaskCoordinator: AssistantControlling {
         hands: any AssistantHands,
         monitor: any InterruptMonitoring,
         holdKeyModifiers: Set<KeyModifier>,
+        asksLess: Bool = false,
         settle: @escaping @Sendable () async -> Void = { try? await Task.sleep(for: .milliseconds(300)) }
     ) {
         self.presenter = presenter
@@ -99,6 +102,7 @@ final class TaskCoordinator: AssistantControlling {
         self.hands = hands
         self.monitor = monitor
         self.holdKeyModifiers = holdKeyModifiers
+        self.asksLess = asksLess
         self.settle = settle
     }
 
@@ -114,7 +118,7 @@ final class TaskCoordinator: AssistantControlling {
             presenter?.show(status: .failed(problem))
             return
         }
-        let run = Run(request: text, practice: isPracticeMode)
+        let run = Run(request: text, practice: isPracticeMode, asksLess: asksLess)
         do {
             run.session = try hands.begin(since: mark)
         } catch {

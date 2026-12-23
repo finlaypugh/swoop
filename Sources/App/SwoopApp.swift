@@ -61,7 +61,7 @@ final class SwoopApp: NSObject, NSApplicationDelegate {
             holdKey: holdKey)
         let coordinator = TaskCoordinator(
             presenter: interface, screen: ScreenReader(), model: client, hands: LiveHands(gate: gate),
-            monitor: monitor, holdKeyModifiers: holdKey.modifiers)
+            monitor: monitor, holdKeyModifiers: holdKey.modifiers, asksLess: true)
         interface.delegate = coordinator
         interface.start()
         self.interface = interface

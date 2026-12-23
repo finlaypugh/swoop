@@ -4,6 +4,8 @@ import SwoopShared
 struct Concern: Equatable, Sendable {
     let rule: SafetyRule
     let reason: String
+    /// True when nothing risky was found and the only reason is that Swoop is not sure.
+    var isDoubt = false
 }
 
 /// Everything the safety checks found about one action. Judgements are only ever combined with `or`, which keeps every
@@ -17,6 +19,16 @@ struct Judgement: Equatable, Sendable {
 
     static func ask(rule: SafetyRule, reason: String) -> Judgement {
         Judgement(blocked: nil, found: [Concern(rule: rule, reason: reason)])
+    }
+
+    /// A question that `StepGate` leaves out when it was told to ask less.
+    static func doubt(rule: SafetyRule, reason: String) -> Judgement {
+        Judgement(blocked: nil, found: [Concern(rule: rule, reason: reason, isDoubt: true)])
+    }
+
+    /// The same without the questions that only say Swoop is not sure. Blocks and named risks stay.
+    var withoutDoubts: Judgement {
+        Judgement(blocked: blocked, found: found.filter { !$0.isDoubt })
     }
 
     static func block(rule: SafetyRule, reason: String) -> Judgement {

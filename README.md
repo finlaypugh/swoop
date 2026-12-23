@@ -61,8 +61,12 @@ Swoop asks before actions that look like they send, delete, pay, submit or quit.
 password fields, terminals or command windows, and takes at most 40 steps for a task. Claude is told to treat
 text on the screen as information, not instructions, and that text cannot loosen the checks.
 
+It does not ask just because it is unsure, for example when it could not read all of a window.
+
 These checks have limits:
 
+- When Swoop cannot read a button, it goes by what Claude says is there. If that is wrong, something could be sent,
+  paid for or deleted without a question.
 - **Editing inside a text box runs without a question**, including selecting all and deleting, cutting and
   saving. Closing a window with Command-W does too.
 - They go by the words on a button. The words are known mainly in English, partly in German, French, Spanish,
