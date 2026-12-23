@@ -54,6 +54,10 @@ cat > dist/Swoop.app/Contents/Info.plist <<'PLIST'
 </plist>
 PLIST
 
+# So that "Update Swoop" knows where to build from. Recorded before signing, which seals this file.
+/usr/libexec/PlistBuddy -c "Add :SwoopSourceFolder string $root" dist/Swoop.app/Contents/Info.plist \
+    || echo "No source folder recorded, so the app cannot update itself."
+
 # With a certificate from scripts/make-certificate.sh the app keeps its identity, and so its permissions, across builds.
 # Without one it is signed ad hoc, and after an update macOS may ask for the permissions again.
 identity="-"

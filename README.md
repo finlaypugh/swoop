@@ -33,6 +33,9 @@ The install command builds Swoop and puts it in the Applications folder. Open it
 command to update. If macOS then ignores a permission that looks granted, remove Swoop from that list in System
 Settings and add it again.
 
+To update later, choose **Update Swoop** in Swoop's menu. It shows what is new on `main`, then builds and installs
+it from the folder you installed from. It runs whatever is on `main`, so keep `main` protected.
+
 There is no Dock icon. Look for Swoop in the menu bar.
 
 ## Permissions

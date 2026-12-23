@@ -38,6 +38,8 @@ public final class InterfaceController: AssistantPresenting {
     private let voice: VoiceSession
     private let permissions: PermissionsMenuEntry?
     private var menuBar: MenuBarController?
+    /// The update entry in the menu, if the App can update itself. Set before `start()`.
+    public var updateEntry: PermissionsMenuEntry?
     private var observers: [(center: NotificationCenter, token: NSObjectProtocol)] = []
     private var isStarted = false
     /// After `shutdown()` nothing opens a window again.
@@ -101,7 +103,9 @@ public final class InterfaceController: AssistantPresenting {
         let menuBar = MenuBarController(
             entries: { [weak self] in
                 guard let self else { return [] }
-                return MenuEntry.menu(for: self.model, permissionsTitle: self.permissions?.title() ?? "Permissions")
+                return MenuEntry.menu(
+                    for: self.model, permissionsTitle: self.permissions?.title() ?? "Permissions",
+                    updateTitle: self.updateEntry?.title())
             },
             perform: { [weak self] command in self?.perform(command) }
         )
@@ -226,6 +230,7 @@ public final class InterfaceController: AssistantPresenting {
         case .practiceMode(let on): model.setPracticeMode(on)
         case .spokenReplies(let on): model.setSpeaksReplies(on)
         case .permissions: permissions?.open()
+        case .update: updateEntry?.open()
         case .quit: NSApplication.shared.terminate(nil)
         }
     }
