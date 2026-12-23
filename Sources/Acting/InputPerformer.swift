@@ -300,7 +300,8 @@ public final class InputPerformer: Sendable {
             case .passwordField: throw ActingError.passwordField
             case .unreadable: throw ActingError.placeUnreadable
             }
-            try checkpoint(run)
+            // The lookup can take seconds, in which a window of Swoop may have opened there.
+            try await mouseCheckpoint(at: point, run)
             down.post()
             defer { up.post() }
             await settle()

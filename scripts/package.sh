@@ -37,6 +37,8 @@ cat > dist/Swoop.app/Contents/Info.plist <<'PLIST'
     <true/>
     <key>NSMicrophoneUsageDescription</key>
     <string>Swoop listens while you hold the talk key.</string>
+    <key>NSScreenCaptureUsageDescription</key>
+    <string>Swoop may take a picture of the screen. It can show the whole display and is sent to Claude.</string>
     <key>NSSpeechRecognitionUsageDescription</key>
     <string>Swoop turns your speech into commands on this Mac.</string>
 </dict>

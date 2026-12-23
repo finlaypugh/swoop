@@ -56,6 +56,8 @@ struct ScreenWindow: Equatable, Sendable {
     var layer: Int
     /// In global display coordinates, origin at the top left.
     var frame: CGRect
+    /// The window server's own menu bar.
+    var isMenuBar = false
 
     /// All visible windows, front to back. Nil when macOS does not say, also about only one. Needs no permission.
     static func onScreen() -> [ScreenWindow]? {
@@ -70,7 +72,11 @@ struct ScreenWindow: Equatable, Sendable {
             else { return nil }
             if info[kCGWindowAlpha as String] as? Double == 0 { continue }
             let layer = info[kCGWindowLayer as String] as? Int ?? 0
-            windows.append(ScreenWindow(number: number, processID: processID, layer: layer, frame: frame))
+            // Only the window server's: another app may put a window on the same layer.
+            let isMenuBar = layer == Int(CGWindowLevelForKey(.mainMenuWindow))
+                && info[kCGWindowOwnerName as String] as? String == "Window Server"
+            windows.append(ScreenWindow(
+                number: number, processID: processID, layer: layer, frame: frame, isMenuBar: isMenuBar))
         }
         return windows
     }
