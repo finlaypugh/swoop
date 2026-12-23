@@ -163,6 +163,21 @@ final class TaskCoordinatorTests: XCTestCase {
         XCTAssertFalse(ignore.ignores(InterruptEvent(kind: .mouseDown, time: 3)))
     }
 
+    /// The monitor reports no key-ups, so the next fresh press has to end the talk key's.
+    func testAPlainSpaceAfterTheTalkKeyCountsAsInput() {
+        let ignore = HoldKeyIgnore(.standard)
+        func space(_ modifiers: Set<KeyModifier>, isRepeat: Bool = false) -> InterruptEvent {
+            InterruptEvent(kind: .keyDown(code: 49, modifiers: modifiers, isRepeat: isRepeat), time: 1)
+        }
+        XCTAssertTrue(ignore.ignores(space([.control, .shift])))
+        // Still held, even with a modifier let go.
+        XCTAssertTrue(ignore.ignores(space([.shift], isRepeat: true)))
+        for modifiers: Set<KeyModifier> in [[], [.shift], [.control]] {
+            XCTAssertTrue(ignore.ignores(space([.control, .shift])))
+            XCTAssertFalse(ignore.ignores(space(modifiers)))
+        }
+    }
+
     func testTheModuleChecksPass() {
         XCTAssertEqual(SelfTest.moduleProblems(), [])
     }
