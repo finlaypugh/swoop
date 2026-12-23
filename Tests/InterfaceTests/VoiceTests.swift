@@ -87,12 +87,36 @@ final class VoiceTests: XCTestCase {
         XCTAssertEqual(rig.delegate.calls, [])
     }
 
-    func testNoRecordingWhileATaskRuns() async {
+    func testTalkingDuringATaskHoldsItAndNewWordsReplaceIt() async {
         let rig = Rig()
         rig.ui.show(status: .acting("Clicking"))
         await rig.hold()
-        XCTAssertEqual(rig.speech.starts, 0)
-        XCTAssertNotNil(rig.model.notice)
+        XCTAssertEqual(rig.delegate.calls, ["talkOver"])
+        XCTAssertEqual(rig.speech.starts, 1)
+        await rig.letGo()
+        XCTAssertEqual(rig.delegate.calls, ["talkOver", "submit open the example app"])
+    }
+
+    func testStopAndContinueSaidOverATask() async {
+        for (word, call) in [("Stop.", "stop"), ("continue", "resume"), ("Resume", "resume")] {
+            let rig = Rig()
+            rig.speech.transcript = word
+            rig.ui.show(status: .paused("example"))
+            await rig.hold()
+            await rig.letGo()
+            XCTAssertEqual(rig.delegate.calls, ["talkOver", call])
+        }
+    }
+
+    func testWordsThatMeanHaltNeverStartANewTask() async {
+        for (word, calls) in [("Wait.", ["talkOver"]), ("never mind", ["talkOver", "stop"])] {
+            let rig = Rig()
+            rig.speech.transcript = word
+            rig.ui.show(status: .paused("example"))
+            await rig.hold()
+            await rig.letGo()
+            XCTAssertEqual(rig.delegate.calls, calls)
+        }
     }
 
     func testTalkingStopsSpeech() async {

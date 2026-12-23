@@ -27,6 +27,8 @@ protocol AssistantHands: AnyObject, Sendable {
     /// Only on the user's say-so. Throws if the user stopped after `mark`.
     func begin(since mark: StopGate.Mark) throws -> any ActionSession
     func stop()
+    /// Ends what may act now. A new `begin` with an earlier mark is still allowed.
+    func pause()
     func setPracticeMode(_ on: Bool)
 }
 
@@ -47,6 +49,10 @@ final class LiveHands: AssistantHands {
 
     func stop() {
         gate.stop()
+    }
+
+    func pause() {
+        gate.pause()
     }
 
     func setPracticeMode(_ on: Bool) {

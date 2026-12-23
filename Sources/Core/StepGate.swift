@@ -68,6 +68,7 @@ public final class StepGate {
     public var lastRule: SafetyRule? { lastRules.first }
 
     private let clock: () -> ContinuousClock.Instant
+    private let asksLess: Bool
     private var pending: Pending?
     /// The screen the current reply was based on, and the app that reply opened last, if any.
     private var replySeen: ScreenSnapshot?
@@ -79,10 +80,22 @@ public final class StepGate {
     static let blindAnswerTime = Duration.seconds(10)
     private static let changed = "The screen has changed, so nothing was done."
 
-    /// `clock` is only there for tests.
-    public init(budget: TaskBudget = TaskBudget(), clock: @escaping () -> ContinuousClock.Instant = { ContinuousClock.now }) {
+    /// With `asksLess` there is no question when nothing risky was found and Swoop is merely not sure. `clock` is only
+    /// there for tests.
+    public init(
+        budget: TaskBudget = TaskBudget(), asksLess: Bool = false,
+        clock: @escaping () -> ContinuousClock.Instant = { ContinuousClock.now }
+    ) {
         self.budget = budget
+        self.asksLess = asksLess
         self.clock = clock
+    }
+
+    private func judge(
+        _ action: Action, _ resolved: ResolvedAction, _ snapshot: ScreenSnapshot, _ riskHint: RiskKind?
+    ) -> Judgement {
+        let found = SafetyPolicy.judge(action, resolved: resolved, snapshot: snapshot, riskHint: riskHint)
+        return asksLess ? found.withoutDoubts : found
     }
 
     /// Call when a new reply from the model starts, before checking its commands. What an earlier reply opened no longer
@@ -155,7 +168,7 @@ public final class StepGate {
                 return refuse([], "The app in front is not the one this was meant for, so nothing was typed.")
             }
         }
-        let judgement = SafetyPolicy.judge(action, resolved: resolved, snapshot: now, riskHint: riskHint)
+        let judgement = judge(action, resolved, now, riskHint)
         if let blocked = judgement.blocked { return refuse([blocked.rule], blocked.reason) }
         let questions = judgement.questions
         let scene = Scene(action, resolved, now)
@@ -198,7 +211,7 @@ public final class StepGate {
                 return refuse([], "The text on the screen has changed since the question, so nothing was done.")
             }
         }
-        let judgement = SafetyPolicy.judge(action, resolved: resolved, snapshot: now, riskHint: asked.riskHint)
+        let judgement = judge(action, resolved, now, asked.riskHint)
         if let blocked = judgement.blocked { return refuse([blocked.rule], blocked.reason) }
         // The user agreed to what was asked, not to anything new.
         let new = judgement.questions.filter { !asked.questions.contains($0) }
@@ -249,7 +262,7 @@ public final class StepGate {
     private static func usesKeyboard(_ action: Action) -> Bool {
         switch action {
         case .type, .key: return true
-        case .click, .scroll, .openApp, .quitApp, .wait: return false
+        case .click, .scroll, .openApp, .quitApp, .openSite, .wait: return false
         }
     }
 
@@ -257,7 +270,7 @@ public final class StepGate {
         switch resolved {
         case let .click(point, _, _): return point
         case let .scroll(_, _, point): return point
-        case .type, .key, .openApp, .quitApp, .wait: return nil
+        case .type, .key, .openApp, .quitApp, .openSite, .wait: return nil
         }
     }
 
@@ -352,7 +365,7 @@ public final class StepGate {
                     return SafetyPolicy.touched(at: focused.frame.center, target: focused, snapshot: snapshot)
                 } ?? []
                 needsApp = true
-            case .scroll(_, _, nil), .openApp, .quitApp, .wait:
+            case .scroll(_, _, nil), .openApp, .quitApp, .openSite, .wait:
                 target = nil
                 elements = []
                 needsApp = false

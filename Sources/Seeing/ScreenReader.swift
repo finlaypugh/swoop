@@ -52,6 +52,13 @@ public actor ScreenReader: ScreenReading {
         return Self.empty(front, isAvailable: allowed, isSecureInputActive: isSecureInputActive)
     }
 
+    /// The front app and the secure input state only. Never complete, and nothing of the window.
+    public func glance() async -> ScreenSnapshot {
+        let front = await system.frontApp()
+        return Self.empty(
+            front, isAvailable: system.isAccessibilityAllowed, isSecureInputActive: system.isSecureInputActive)
+    }
+
     /// A JPEG of what is on screen now, without Swoop's own windows.
     ///
     /// It is cropped to the front window when that is clearly smaller than its display. Otherwise, and when there is no

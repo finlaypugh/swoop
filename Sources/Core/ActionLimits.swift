@@ -27,7 +27,7 @@ public enum ActionLimits {
             return isValidAppName(name) && !isScript ? action : nil
         case let .quitApp(name):
             return isValidAppName(name) ? action : nil
-        case .click, .scroll, .wait:
+        case .click, .scroll, .openSite, .wait:
             return action
         }
     }

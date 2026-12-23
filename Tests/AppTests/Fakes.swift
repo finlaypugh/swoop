@@ -61,6 +61,8 @@ final class FakeHands: AssistantHands, ActionSession, @unchecked Sendable {
     private let lock = NSLock()
     private var done: [ResolvedAction] = []
 
+    /// App names that no app is found for. Set before the hands are used.
+    var unknownApps: Set<String> = []
     var performed: [ResolvedAction] { lock.withLock { done } }
     var mark: StopGate.Mark { gate.mark }
 
@@ -70,9 +72,11 @@ final class FakeHands: AssistantHands, ActionSession, @unchecked Sendable {
     }
 
     func stop() { gate.stop() }
+    func pause() { _ = gate.pause() }
     func setPracticeMode(_ on: Bool) {}
 
     func perform(_ action: ResolvedAction, checkedIn app: AppInfo?) async throws {
+        if case .openApp(let name) = action, unknownApps.contains(name) { throw ActingError.appNotFound(name) }
         lock.withLock { done.append(action) }
     }
 }
@@ -119,7 +123,10 @@ struct Harness {
     let monitor = FakeMonitor()
     let coordinator: TaskCoordinator
 
-    init(_ replies: [[String]?] = [], labels: [String] = ["Play"]) {
+    init(
+        _ replies: [[String]?] = [], labels: [String] = ["Play"],
+        waitForPause: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
+    ) {
         let model = FakeModel(replies)
         let elements = labels.enumerated().map { index, label in
             UIElement(
@@ -132,7 +139,7 @@ struct Harness {
         self.model = model
         coordinator = TaskCoordinator(
             presenter: presenter, screen: FakeScreen(snapshot), model: model, hands: hands, monitor: monitor,
-            holdKeyModifiers: [.control, .shift], settle: {})
+            holdKeyModifiers: [.control, .shift], settle: {}, waitForPause: waitForPause)
     }
 
     /// Waits, for a few seconds at most, until something is true.

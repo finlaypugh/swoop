@@ -28,7 +28,7 @@ extension Action {
         switch self {
         case let .click(target, _, _): return target
         case let .scroll(_, _, target): return target
-        case .type, .key, .openApp, .quitApp, .wait: return nil
+        case .type, .key, .openApp, .quitApp, .openSite, .wait: return nil
         }
     }
 
@@ -37,7 +37,7 @@ extension Action {
         switch self {
         case let .click(_, button, count): return .click(target: .element(id: id), button: button, count: count)
         case let .scroll(direction, amount, _): return .scroll(direction: direction, amount: amount, target: .element(id: id))
-        case .type, .key, .openApp, .quitApp, .wait: return self
+        case .type, .key, .openApp, .quitApp, .openSite, .wait: return self
         }
     }
 }
@@ -71,6 +71,8 @@ public enum ActionResolver {
             return .success(.openApp(name: name))
         case let .quitApp(name):
             return .success(.quitApp(name: name))
+        case let .openSite(site):
+            return .success(.openSite(site))
         case let .wait(seconds):
             return .success(.wait(seconds: seconds))
         }

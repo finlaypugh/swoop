@@ -17,6 +17,7 @@ final class FakeController: AssistantControlling {
     }
     func stop() { calls.append("stop") }
     func resume() { calls.append("resume") }
+    func talkOver() { calls.append("talkOver") }
     func setModelChoice(_ choice: ModelChoice) { calls.append("model \(choice.tag)") }
     func setPracticeMode(_ on: Bool) { calls.append("practice \(on)") }
 }

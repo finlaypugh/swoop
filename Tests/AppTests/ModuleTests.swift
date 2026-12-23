@@ -19,6 +19,14 @@ final class ModuleTests: XCTestCase {
         XCTAssertEqual(SelfTest.problems(bundleID: "app.swoop.Swoop", info: goodInfo), [])
     }
 
+    @MainActor
+    func testThePermissionsTitleNamesWhatIsMissing() {
+        XCTAssertEqual(Permissions.title(missing: []), "Permissions: granted")
+        XCTAssertEqual(
+            Permissions.title(missing: ["Screen Recording", "Input Monitoring"]),
+            "Permissions needed: Screen Recording, Input Monitoring...")
+    }
+
     func testSelfTestReportsWhatIsMissing() {
         XCTAssertEqual(SelfTest.problems(bundleID: nil, info: [:]).count, 4)
         XCTAssertEqual(SelfTest.problems(bundleID: "other", info: goodInfo).count, 1)

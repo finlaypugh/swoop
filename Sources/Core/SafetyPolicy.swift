@@ -33,7 +33,7 @@ public enum SafetyPolicy {
             return ownWindow(snapshot).or(KeyPolicy.judge(stroke, snapshot)).or(hinted)
         case .quitApp:
             return Judgement.risky(.quit).or(hinted)
-        case .scroll, .openApp, .wait:
+        case .scroll, .openApp, .openSite, .wait:
             return hinted
         }
     }
@@ -46,7 +46,7 @@ public enum SafetyPolicy {
 
     /// Asks when part of the screen could not be read, because then finding nothing risky proves nothing.
     static func unread(_ snapshot: ScreenSnapshot, _ rule: SafetyRule) -> Judgement {
-        snapshot.isComplete ? .allow : .ask(rule: rule, reason: "Swoop could not read all of the screen.")
+        snapshot.isComplete ? .allow : .doubt(rule: rule, reason: "Swoop could not read all of the screen.")
     }
 
     // MARK: Clicking
@@ -93,10 +93,15 @@ public enum SafetyPolicy {
     private static func click(
         _ point: ScreenPoint, _ target: UIElement?, _ button: MouseButton, _ count: Int, _ snapshot: ScreenSnapshot
     ) -> Judgement {
-        let unknown = Judgement.ask(rule: .submitting, reason: "Swoop cannot tell what this would click.")
+        let unknownRule = SafetyRule.submitting
+        let unknownReason = "Swoop cannot tell what this would click."
+        let unknown = Judgement.ask(rule: unknownRule, reason: unknownReason)
         guard snapshot.isAccessibilityAvailable, let app = snapshot.knownApp else { return unknown }
         var result = pressing(at: point, target, count: count, app, snapshot)
-        if !isIdentified(point, target, snapshot) { result = result.or(unknown) }
+        if !isIdentified(point, target, snapshot) {
+            // For a spot in the image the model also says what is there, and those words are judged.
+            result = result.or(target == nil ? .doubt(rule: unknownRule, reason: unknownReason) : unknown)
+        }
         if snapshot.hasPasswordField(at: point) {
             result = result.or(.ask(rule: .passwordField, reason: "This would click into a password field."))
         }
@@ -115,7 +120,7 @@ public enum SafetyPolicy {
         let elements = touched(at: point, target: target, snapshot: snapshot)
         for element in elements {
             let isPressed = Roles.pressable.contains(element.role) && element.frame.contains(point)
-            result = result.or(press(element, mustHaveLabel: element == target || isPressed, snapshot))
+            result = result.or(press(element, mustHaveLabel: element == target || isPressed, isSpot: target == nil, snapshot))
         }
         if let app {
             if opensFile(elements, app: app, count: count) {
@@ -140,11 +145,14 @@ public enum SafetyPolicy {
     static let settings = Judgement.ask(rule: .submitting, reason: "This may change a setting of your Mac.")
 
     /// Judges pressing one element by the words on it.
-    static func press(_ element: UIElement, mustHaveLabel: Bool, _ snapshot: ScreenSnapshot) -> Judgement {
+    static func press(
+        _ element: UIElement, mustHaveLabel: Bool, isSpot: Bool = false, _ snapshot: ScreenSnapshot
+    ) -> Judgement {
         let label = PlainText(element.label)
         var result = Judgement.allow
         if mustHaveLabel, !label.hasContent {
-            result = .ask(rule: .submitting, reason: "This item has no readable label, so Swoop cannot tell what it does.")
+            let reason = "This item has no readable label, so Swoop cannot tell what it does."
+            result = isSpot ? .doubt(rule: .submitting, reason: reason) : .ask(rule: .submitting, reason: reason)
         }
         var texts = [label]
         if let value = element.value, !Roles.textEntry.contains(element.role) { texts.append(PlainText(value)) }
@@ -170,6 +178,7 @@ public enum SafetyPolicy {
         "paste", "autofill", "einsetzen", "einfugen", "einfuegen", "coller", "collez", "pegar", "pega", "incolla", "incollare",
         "colar", "cole", "plakken", "plak", "autorellenar", "autocompletar", "remplir", "preencher", "compila", "ausfullen", "invullen",
     ]
+    private static let renameWords: WordSet = ["rename", "umbenennen", "renommer", "renombrar", "rinomina", "renomear"]
     private static let openWords: WordSet = [
         "open", "offnen", "oeffnen", "offne", "ouvrir", "ouvrez", "abrir", "abre", "abra", "apri", "aprire", "openen",
     ]
@@ -177,6 +186,9 @@ public enum SafetyPolicy {
     /// Judges the words on something that is about to be pressed.
     private static func words(_ text: PlainText) -> Judgement {
         var result = Judgement.risky(RiskWords.kinds(of: text))
+        if text.hasWord(in: renameWords) {
+            result = result.or(.ask(rule: .submitting, reason: "This would rename something."))
+        }
         if RiskWords.looksLikeInstructions(text) {
             result = result.or(.ask(rule: .screenText, reason: "The text on this item reads like an instruction to Swoop."))
         }
@@ -247,7 +259,10 @@ public enum SafetyPolicy {
             return .ask(rule: .submitting, reason: "The keyboard is not in a text box, so this could trigger shortcuts.")
         }
         var result = box(element, app).or(unread(snapshot, .passwordField))
-        if end == .lineBreak { result = result.or(pressReturn(snapshot, afterTyping: true)) }
+        if AppKinds.isFinder(app), element.role != "AXSearchField" {
+            result = result.or(.ask(rule: .submitting, reason: "This may rename a file or folder."))
+        }
+        if end == .lineBreak { result = result.or(pressReturn(snapshot, afterTyping: true, typed: text)) }
         if let text, AppKinds.isBrowser(app), element.role != "AXTextArea", hasUnusualScheme(text) {
             result = result.or(.ask(rule: .submitting, reason: "This kind of address can run code or open another app."))
         }
@@ -278,7 +293,7 @@ public enum SafetyPolicy {
 
     /// Judges pressing return. Allowed only where it is clearly harmless. `afterTyping` is true for a line break at the
     /// end of typed text: what the box will then hold is not known yet.
-    static func pressReturn(_ snapshot: ScreenSnapshot, afterTyping: Bool = false) -> Judgement {
+    static func pressReturn(_ snapshot: ScreenSnapshot, afterTyping: Bool = false, typed: String? = nil) -> Judgement {
         let focus = KeyboardFocus(snapshot)
         if focus.isCommandLine { return .block(rule: .terminal, reason: "Swoop never types into terminals or command windows.") }
         if focus.isSecure { return .ask(rule: .passwordField, reason: "Pressing return here may sign in.") }
@@ -294,9 +309,27 @@ public enum SafetyPolicy {
                 if !afterTyping, isAddressBar(element, app) { return .allow }
             }
         }
-        return AppKinds.isMessaging(app)
-            ? .ask(rule: .sending, reason: "Pressing return here may send a message.")
-            : .ask(rule: .submitting, reason: "Pressing return here may submit something.")
+        if AppKinds.isMessaging(app) { return .ask(rule: .sending, reason: "Pressing return here may send a message.") }
+        let reason = "Pressing return here may submit something."
+        let isLookup = !isSuspect && isSearchOrAddress(element, app, snapshot, typed: typed)
+        return isLookup ? .doubt(rule: .submitting, reason: reason) : .ask(rule: .submitting, reason: reason)
+    }
+
+    /// True for a box that looks something up: a search box, or a browser's address bar. Never a large text box, which
+    /// is how chats and forms are written. A page chooses its own labels, so a box that is only named like one must lie
+    /// outside every web page.
+    private static func isSearchOrAddress(
+        _ element: UIElement, _ app: AppInfo, _ snapshot: ScreenSnapshot, typed: String?
+    ) -> Bool {
+        guard Roles.textEntry.contains(element.role), element.role != "AXTextArea" else { return false }
+        if AppKinds.isBrowser(app), hasUnusualScheme((element.value ?? "") + (typed ?? "")) { return false }
+        if element.role == "AXSearchField" { return true }
+        let pages = snapshot.elements.filter { $0.role == "AXWebArea" }
+        // With part of the window unread and no page found, a page's own box could pass for one of the app's.
+        guard snapshot.isComplete || !pages.isEmpty,
+              !pages.contains(where: { $0.frame.contains(element.frame.center) })
+        else { return false }
+        return PlainText(element.label).hasWord(in: ["search"]) || isAddressBar(element, app)
     }
 
     /// True when the box belongs to the app and not to a web page. A page can give its own boxes any role and label it

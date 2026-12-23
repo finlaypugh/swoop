@@ -71,6 +71,7 @@ extension XCTestCase {
         case let .key(stroke): return .key(stroke)
         case let .scroll(direction, amount, target): return .scroll(direction: direction, amount: amount, at: target.map { place($0) })
         case let .openApp(name): return .openApp(name: name)
+        case let .openSite(site): return .openSite(site)
         case let .quitApp(name): return .quitApp(name: name)
         case let .wait(seconds): return .wait(seconds: seconds)
         }

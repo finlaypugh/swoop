@@ -109,6 +109,12 @@ final class VoiceSession {
     /// Receives text that may be incomplete, for the user to check. It must not be sent.
     var onUnfinishedText: (String) -> Void = { _ in }
     var onNotice: (String) -> Void = { _ in }
+    /// The microphone came on.
+    var onBegan: () -> Void = {}
+    /// The words so far, which may still change.
+    var onHeard: (String) -> Void = { _ in }
+    /// The recording is over and nothing was sent. Holds the text left for the user to check, if any.
+    var onDiscarded: (String?) -> Void = { _ in }
 
     init(
         speech: SpeechRecognizing,
@@ -156,6 +162,7 @@ final class VoiceSession {
         state = .idle
         limit?.cancel()
         speech.cancel()
+        onDiscarded(nil)
         onActivity(.off)
     }
 
@@ -169,7 +176,9 @@ final class VoiceSession {
             try speech.start { [weak self] event in
                 guard let self, current == self.generation, self.state == .listening else { return }
                 switch event {
-                case .partial(let text): self.onActivity(.listening(heard: text))
+                case .partial(let text):
+                    self.onActivity(.listening(heard: text))
+                    self.onHeard(text)
                 case .ended: self.end(.recognitionStopped)
                 case .deviceChanged: self.end(.deviceChanged)
                 }
@@ -183,6 +192,7 @@ final class VoiceSession {
         }
         state = .listening
         onActivity(.listening(heard: ""))
+        onBegan()
         // In case the release event is lost, the microphone does not stay on.
         limit = Task { [weak self, waitForLimit] in
             do { try await waitForLimit() } catch { return }
@@ -209,8 +219,10 @@ final class VoiceSession {
             let isHeldAgain = isHeld
             if deliver(spoken, ending) {
                 if isHeldAgain { onNotice(Self.alreadySentNotice) }
-            } else if isHeld, state == .idle {
-                press()
+            } else {
+                let text = spoken.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                onDiscarded(text.isEmpty ? nil : text)
+                if isHeld, state == .idle { press() }
             }
         }
     }

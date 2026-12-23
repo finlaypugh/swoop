@@ -146,6 +146,8 @@ public final class InputPerformer: Sendable {
         case .openApp(let name):
             // The app may turn on secure input itself, which is no reason to call it a failure.
             try await apps.open(named: name, start: { try self.checkpoint(run) }, check: { try self.check(run) })
+        case .openSite(let site):
+            try await apps.visit(site, start: { try self.checkpoint(run) }, check: { try self.check(run) })
         case .quitApp(let name):
             try await apps.quit(named: name, start: { try self.checkpoint(run) }, check: { try self.check(run) })
         case .wait(let seconds):
@@ -230,7 +232,7 @@ public final class InputPerformer: Sendable {
             if !TaskLimits.waitSeconds.contains(seconds) {
                 throw ActingError.invalidAction("the wait is out of range")
             }
-        case .key, .openApp, .quitApp:
+        case .key, .openApp, .quitApp, .openSite:
             break
         }
     }
@@ -412,6 +414,8 @@ public final class InputPerformer: Sendable {
             return "Would scroll \(direction.rawValue) \(amount)" + place
         case .openApp(let name):
             return "Would open \(name)"
+        case .openSite(let site):
+            return "Would open \(site.name)"
         case .quitApp(let name):
             return "Would quit \(name)"
         case .wait(let seconds):

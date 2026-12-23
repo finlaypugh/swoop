@@ -14,6 +14,13 @@ rm -rf dist/Swoop.app
 mkdir -p dist/Swoop.app/Contents/MacOS dist/Swoop.app/Contents/Resources
 cp "$bin/Swoop" dist/Swoop.app/Contents/MacOS/Swoop
 
+# Without an icon the app still works, so a failure here does not stop the build.
+if swift scripts/icon.swift dist/Swoop.iconset \
+    && iconutil -c icns dist/Swoop.iconset -o dist/Swoop.app/Contents/Resources/Swoop.icns; then :; else
+    echo "No app icon was made."
+fi
+rm -rf dist/Swoop.iconset
+
 cat > dist/Swoop.app/Contents/Info.plist <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -24,6 +31,8 @@ cat > dist/Swoop.app/Contents/Info.plist <<'PLIST'
     <key>CFBundleName</key>
     <string>Swoop</string>
     <key>CFBundleExecutable</key>
+    <string>Swoop</string>
+    <key>CFBundleIconFile</key>
     <string>Swoop</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>

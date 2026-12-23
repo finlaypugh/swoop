@@ -1,5 +1,6 @@
 import AppKit
 import os
+import SwoopShared
 
 /// Opens and politely quits apps. `start` is asked right before anything happens and `check` again and again while
 /// waiting for the result. Both throw when the action must end.
@@ -10,6 +11,18 @@ protocol AppControlling: Sendable {
     func quit(
         named name: String, start: @escaping @Sendable () throws -> Void, check: @escaping @Sendable () throws -> Void
     ) async throws
+    /// Opens one of the fixed websites in the browser in front, or else in the default one.
+    func visit(
+        _ site: Website, start: @escaping @Sendable () throws -> Void, check: @escaping @Sendable () throws -> Void
+    ) async throws
+}
+
+extension AppControlling {
+    func visit(
+        _ site: Website, start: @escaping @Sendable () throws -> Void, check: @escaping @Sendable () throws -> Void
+    ) async throws {
+        throw ActingError.appRefused(site.name)
+    }
 }
 
 /// Finds an app bundle by name in the usual folders.
@@ -42,30 +55,74 @@ enum AppLocator {
         one.compare(other, options: .caseInsensitive) == .orderedSame
     }
 
-    /// Looks for the file first, since a listing may leave out Safari, then for the file name in each folder and its
-    /// subfolders, then for the name in the user's language. `listing` returns nil for what is not a readable folder.
+    /// Other names people use for an app. The key is in lower case.
+    static let aliases = [
+        "chrome": "Google Chrome", "word": "Microsoft Word", "excel": "Microsoft Excel",
+        "powerpoint": "Microsoft PowerPoint", "outlook": "Microsoft Outlook", "teams": "Microsoft Teams",
+        "edge": "Microsoft Edge", "vs code": "Visual Studio Code", "vscode": "Visual Studio Code",
+    ]
+
+    /// First the exact name, then the app a known alias stands for, then the one app whose name has these whole words.
+    ///
+    /// For an exact name, looks for the file first, since a listing may leave out Safari, then for the file name in each
+    /// folder and its subfolders, then for the name in the user's language. `listing` returns nil for what is not a
+    /// readable folder.
     static func find(
         _ name: String, in directories: [String],
         exists: (String) -> Bool = { _ in false },
         displayName: (String) -> String? = { _ in nil },
         listing: (String) -> [String]?
     ) -> String? {
-        for directory in directories where exists(directory + "/" + name + ".app") {
-            return directory + "/" + name + ".app"
-        }
-        var bundles: [String] = []
-        for directory in directories {
-            var folders: [String] = []
-            for item in listing(directory) ?? [] {
-                if isBundle(item) { bundles.append(directory + "/" + item) } else { folders.append(item) }
+        var listed: [String]?
+        func bundles() -> [String] {
+            if let listed { return listed }
+            var found: [String] = []
+            for directory in directories {
+                var folders: [String] = []
+                for item in listing(directory) ?? [] {
+                    if isBundle(item) { found.append(directory + "/" + item) } else { folders.append(item) }
+                }
+                for folder in folders {
+                    let path = directory + "/" + folder
+                    found += (listing(path) ?? []).filter(isBundle).map { path + "/" + $0 }
+                }
             }
-            for folder in folders {
-                let path = directory + "/" + folder
-                bundles += (listing(path) ?? []).filter(isBundle).map { path + "/" + $0 }
-            }
+            listed = found
+            return found
         }
-        return bundles.first { isSame(withoutSuffix(($0 as NSString).lastPathComponent), name) }
-            ?? bundles.first { path in displayName(path).map { isSame(withoutSuffix($0), name) } ?? false }
+        for wanted in [name] + (aliases[name.lowercased()].map { [$0] } ?? []) {
+            for directory in directories where exists(directory + "/" + wanted + ".app") {
+                return directory + "/" + wanted + ".app"
+            }
+            let exact = bundles().first { isSame(fileName($0), wanted) }
+                ?? bundles().first { path in displayName(path).map { isSame(withoutSuffix($0), wanted) } ?? false }
+            if let exact { return exact }
+        }
+        return onlyPartial(name, among: bundles())
+    }
+
+    /// The app whose name ends with these whole words, as "Google Chrome" does with "Chrome". Nil when none does, and
+    /// when apps with different names do. The system's own helpers are left out.
+    private static func onlyPartial(_ name: String, among bundles: [String]) -> String? {
+        let wanted = words(name)
+        // Never an uninstaller or the like by a part of its name.
+        let unwanted: Set<String> = ["uninstall", "uninstaller", "installer", "remover", "updater"]
+        guard !wanted.isEmpty, unwanted.isDisjoint(with: wanted) else { return nil }
+        let matches = bundles.filter { path in
+            let all = words(fileName(path))
+            guard !path.contains("/CoreServices/"), all.count > wanted.count else { return false }
+            return Array(all.suffix(wanted.count)) == wanted
+        }
+        guard Set(matches.map { fileName($0).lowercased() }).count == 1 else { return nil }
+        return matches.first
+    }
+
+    private static func words(_ name: String) -> [String] {
+        name.lowercased().split(separator: " ").map(String.init)
+    }
+
+    private static func fileName(_ path: String) -> String {
+        withoutSuffix((path as NSString).lastPathComponent)
     }
 
     private static func isBundle(_ item: String) -> Bool { item.lowercased().hasSuffix(".app") }
@@ -126,7 +183,27 @@ struct WorkspaceApps: AppControlling {
         running: { WorkspaceApps.systemApps() },
         launch: { WorkspaceApps.systemLaunch($0, done: $1) },
         front: { NSWorkspace.shared.frontmostApplication?.processIdentifier },
-        sleep: { try await Task.sleep(for: .seconds($0)) })
+        sleep: { try await Task.sleep(for: .seconds($0)) },
+        browse: { WorkspaceApps.systemBrowse($0, in: $1, done: $2) },
+        frontBrowser: { WorkspaceApps.systemFrontBrowser() })
+
+    /// Like `launch`, for a web address and the browser to use, nil for the default one. Fails unless given, so that no
+    /// test opens a browser by accident.
+    var browse: @MainActor @Sendable (URL, URL?, @escaping @Sendable (LaunchResult) -> Void) -> Void = { _, _, done in
+        done(.failure(CocoaError(.featureUnsupported)))
+    }
+    /// The app in front, when it is a known browser.
+    var frontBrowser: @MainActor @Sendable () -> URL? = { nil }
+
+    private static let browsers = [
+        "com.apple.Safari", "com.google.Chrome", "org.chromium.Chromium", "com.microsoft.edgemac", "com.brave.Browser",
+        "com.operasoftware.Opera", "com.vivaldi.Vivaldi", "org.mozilla.firefox", "company.thebrowser.Browser",
+    ]
+
+    /// A browser itself or one of its release channels, not a website installed as an app of its own.
+    static func isBrowser(_ bundleID: String) -> Bool {
+        !bundleID.contains(".app.") && browsers.contains { bundleID == $0 || bundleID.hasPrefix($0 + ".") }
+    }
 
     @MainActor
     func open(
@@ -151,6 +228,25 @@ struct WorkspaceApps: AppControlling {
         // Whatever comes next is meant for this app, so it must be in front.
         if try await poll(Self.openPolls, check, for: { front() == processID ? true : nil }) == true { return }
         throw ActingError.appNotInFront(clean)
+    }
+
+    @MainActor
+    func visit(
+        _ site: Website, start: @escaping @Sendable () throws -> Void, check: @escaping @Sendable () throws -> Void
+    ) async throws {
+        guard let url = URL(string: site.address), url.scheme == "https" else {
+            throw ActingError.appRefused(site.name)
+        }
+        let outcome = OSAllocatedUnfairLock<LaunchResult?>(initialState: nil)
+        let browser = frontBrowser()
+        try start()
+        browse(url, browser) { result in outcome.withLock { $0 = result } }
+        guard let result = try await poll(Self.launchPolls, check, for: { outcome.withLock { $0 } }) else {
+            throw ActingError.appTooSlow(site.name)
+        }
+        guard case .success(let processID) = result else { throw ActingError.appRefused(site.name) }
+        if try await poll(Self.openPolls, check, for: { front() == processID ? true : nil }) == true { return }
+        throw ActingError.appNotInFront(site.name)
     }
 
     @MainActor
@@ -200,6 +296,31 @@ struct WorkspaceApps: AppControlling {
             RunningApp(
                 processID: app.processIdentifier, name: app.localizedName, bundleURL: app.bundleURL,
                 terminate: { app.terminate() }, isTerminated: { app.isTerminated })
+        }
+    }
+
+    @MainActor
+    private static func systemFrontBrowser() -> URL? {
+        guard let app = NSWorkspace.shared.frontmostApplication, let bundleID = app.bundleIdentifier,
+              isBrowser(bundleID) else { return nil }
+        return app.bundleURL
+    }
+
+    @MainActor
+    private static func systemBrowse(_ url: URL, in browser: URL?, done: @escaping @Sendable (LaunchResult) -> Void) {
+        let finish: @Sendable (NSRunningApplication?, (any Error)?) -> Void = { app, error in
+            if let app {
+                done(.success(app.processIdentifier))
+            } else {
+                done(.failure(error ?? CocoaError(.fileNoSuchFile)))
+            }
+        }
+        let configuration = NSWorkspace.OpenConfiguration()
+        if let browser {
+            NSWorkspace.shared.open(
+                [url], withApplicationAt: browser, configuration: configuration, completionHandler: finish)
+        } else {
+            NSWorkspace.shared.open(url, configuration: configuration, completionHandler: finish)
         }
     }
 
