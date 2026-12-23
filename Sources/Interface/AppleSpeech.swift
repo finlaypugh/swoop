@@ -85,11 +85,15 @@ final class Transcript {
         waiter = nil
     }
 
-    /// The final text, or what has arrived after `timeout`, marked as not final. Call it once.
-    func result(timeout: Duration) async -> SpokenText {
+    /// The final text, or what has arrived after `timeout`, marked as not final. It does not wait past `sooner` when
+    /// the words heard by then are already enough. Call it once.
+    func result(
+        timeout: Duration, sooner: Duration = .zero, isEnough: @escaping @MainActor @Sendable (String) -> Bool = { _ in false }
+    ) async -> SpokenText {
         if let ending { return ending }
         let timer = Task {
-            try? await Task.sleep(for: timeout)
+            try? await Task.sleep(for: sooner)
+            if !isEnough(text) { try? await Task.sleep(for: timeout - sooner) }
             if ending == nil, !Task.isCancelled { doubt = "no final answer in time" }
             end(isFinal: false)
         }
@@ -247,10 +251,11 @@ final class AppleSpeechRecognizer: SpeechRecognizing {
         self.recording = recording
     }
 
-    func finish() async -> SpokenText {
+    func finish(hurryIf isEnough: @escaping @MainActor @Sendable (String) -> Bool) async -> SpokenText {
         guard let current = recording else { return SpokenText(text: "", isFinal: false) }
         current.endAudio()
-        let result = await current.transcript.result(timeout: .seconds(2))
+        let result = await current.transcript.result(
+            timeout: .seconds(2), sooner: .milliseconds(400), isEnough: isEnough)
         doubt = current.transcript.doubt
         current.close()
         // A newer recording may have started while waiting; leave that one alone.

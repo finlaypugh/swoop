@@ -119,6 +119,31 @@ final class VoiceTests: XCTestCase {
         }
     }
 
+    func testOnlyAWholeSoundingNameIsNotWaitedFor() {
+        for text in ["open Chrome", "open Google Chrome.", "open Chrome and open Spotify"] {
+            XCTAssertFalse(VoiceSession.mayGoOn(text), text)
+        }
+        for text in ["open Google", "Open Google.", "open google please", "open Chrome and", "open Chrome then"] {
+            XCTAssertTrue(VoiceSession.mayGoOn(text), text)
+        }
+    }
+
+    func testOnlyWordsThatMayRunUnfinishedAreHurried() async {
+        for (allowed, text, hurried) in [
+            (true, "open Chrome", true), (true, "open Google", false), (false, "open Chrome", false),
+        ] {
+            let speech = FakeSpeech()
+            speech.transcript = text
+            let session = VoiceSession(speech: speech)
+            session.mayRunUnfinished = { _ in allowed }
+            session.press()
+            await session.work?.value
+            session.release()
+            await session.work?.value
+            XCTAssertEqual(speech.wasHurried, hurried, text)
+        }
+    }
+
     func testTalkingStopsSpeech() async {
         let rig = Rig()
         await rig.hold()
