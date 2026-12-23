@@ -88,7 +88,8 @@ final class Transcript {
     /// The final text, or what has arrived after `timeout`, marked as not final. It does not wait past `sooner` when
     /// the words heard by then are already enough. Call it once.
     func result(
-        timeout: Duration, sooner: Duration = .zero, isEnough: @escaping @MainActor @Sendable (String) -> Bool = { _ in false }
+        timeout: Duration, sooner: Duration = .zero,
+        isEnough: @escaping @MainActor @Sendable (String) -> Bool = { _ in false }
     ) async -> SpokenText {
         if let ending { return ending }
         let timer = Task {

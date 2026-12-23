@@ -58,6 +58,16 @@ final class AppsTests: XCTestCase {
         XCTAssertEqual(translated, "/one/Calc.app")
     }
 
+    func testAnAliasFileIsFoundWithoutListingAnyFolder() {
+        let found = AppLocator.find(
+            "chrome", in: ["/one"], exists: { $0 == "/one/Google Chrome.app" },
+            listing: { _ in
+                XCTFail("listed a folder")
+                return nil
+            })
+        XCTAssertEqual(found, "/one/Google Chrome.app")
+    }
+
     func testRunningAppsMatchBothNames() {
         let calculator = app(1, name: "Rechner", file: "Calculator")
         XCTAssertTrue(calculator.isCalled("rechner"))

@@ -73,9 +73,9 @@ enum AppLocator {
 
     /// First the exact name, then the app a known alias stands for, then the one app whose name has these whole words.
     ///
-    /// For an exact name, looks for the file first, since a listing may leave out Safari, then for the file name in each
-    /// folder and its subfolders, then for the name in the user's language. `listing` returns nil for what is not a
-    /// readable folder.
+    /// Looks for the file of the exact name and then of the alias first, since a listing may leave out Safari. Only then
+    /// are the folders and their subfolders listed, for the file name and then the name in the user's language. `listing`
+    /// returns nil for what is not a readable folder.
     static func find(
         _ name: String, in directories: [String],
         exists: (String) -> Bool = { _ in false },
@@ -100,10 +100,14 @@ enum AppLocator {
             listed = found
             return found
         }
-        for wanted in [name] + (aliases[name.lowercased()].map { [$0] } ?? []) {
+        let names = [name] + (aliases[name.lowercased()].map { [$0] } ?? [])
+        // Looking for a file costs far less than listing every folder, so that comes first, for every name.
+        for wanted in names {
             for directory in directories where exists(directory + "/" + wanted + ".app") {
                 return directory + "/" + wanted + ".app"
             }
+        }
+        for wanted in names {
             let exact = bundles().first { isSame(fileName($0), wanted) }
                 ?? bundles().first { path in displayName(path).map { isSame(withoutSuffix($0), wanted) } ?? false }
             if let exact { return exact }
@@ -174,11 +178,12 @@ struct RunningApp {
 struct WorkspaceApps: AppControlling {
     typealias LaunchResult = Result<Int32, any Error>
 
-    static let pollInterval = 0.1
-    /// How often to look for the end of a launch, for an opened app in front, and for the end of an app that was asked
-    /// to quit. A launch may wait for a question to the user.
-    static let launchPolls = 300
-    static let openPolls = 50
+    static let launchInterval = 0.03
+    static let quitInterval = 0.1
+    /// How often to look for the end of a launch (30 seconds in all), for an opened app in front (5), and for the end of
+    /// an app that was asked to quit (2). A launch may wait for a question to the user.
+    static let launchPolls = 1000
+    static let openPolls = 167
     static let quitPolls = 20
 
     var locate: @Sendable (String) async throws -> String?
@@ -277,7 +282,7 @@ struct WorkspaceApps: AppControlling {
             let isAccepted = app.terminate()
             if !isAccepted { isRefused = true }
         }
-        let isDone = try await poll(Self.quitPolls, check, for: {
+        let isDone = try await poll(Self.quitPolls, every: Self.quitInterval, check, for: {
             matches.allSatisfy { $0.isTerminated() } ? true : nil
         })
         if isDone == true { return }
@@ -287,12 +292,13 @@ struct WorkspaceApps: AppControlling {
     /// Looks for a value until there is one, a last time after the last pause.
     @MainActor
     private func poll<Value: Sendable>(
-        _ times: Int, _ check: @Sendable () throws -> Void, for value: @MainActor () -> Value?
+        _ times: Int, every interval: Double = WorkspaceApps.launchInterval, _ check: @Sendable () throws -> Void,
+        for value: @MainActor () -> Value?
     ) async throws -> Value? {
         for _ in 0..<times {
             try check()
             if let found = value() { return found }
-            try await sleep(Self.pollInterval)
+            try await sleep(interval)
         }
         try check()
         return value()

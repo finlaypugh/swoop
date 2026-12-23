@@ -129,7 +129,8 @@ struct Harness {
     init(
         _ replies: [[String]?] = [], labels: [String] = ["Play"],
         waitForPause: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
-        installed: Set<String> = ["Chrome", "Spotify", "Missing"]
+        installed: Set<String> = ["Chrome", "Spotify", "Missing"],
+        settle: @escaping @Sendable () async -> Void = {}
     ) {
         let model = FakeModel(replies)
         let elements = labels.enumerated().map { index, label in
@@ -143,7 +144,7 @@ struct Harness {
         self.model = model
         coordinator = TaskCoordinator(
             presenter: presenter, screen: FakeScreen(snapshot), model: model, hands: hands, monitor: monitor,
-            holdKeyModifiers: [.control, .shift], settle: {}, waitForPause: waitForPause,
+            holdKeyModifiers: [.control, .shift], settle: settle, waitForPause: waitForPause,
             isInstalled: { installed.contains($0) })
     }
 
