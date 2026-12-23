@@ -17,15 +17,15 @@ the models take to answer. Start in practice mode, and try it first where nothin
   folders, such as `~/.local/bin` and `/opt/homebrew/bin`, but not in `~/.claude`, and it has no setting for
   another place.
 
-## Build and open
+## Install
 
 ```bash
-bash scripts/package.sh
+bash scripts/install.sh
 ```
 
-```bash
-open dist/Swoop.app
-```
+This builds Swoop and puts it in the Applications folder. Open it from Launchpad or Spotlight. Run the same
+command to update. If macOS then ignores a permission that looks granted, remove Swoop from that list in System
+Settings and add it again.
 
 There is no Dock icon. Look for Swoop in the menu bar.
 
