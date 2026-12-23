@@ -60,19 +60,27 @@ enum ClickPlace: Equatable, Sendable {
         }
     }
 
+    /// Asks only the app whose window is in front at the point, Swoop left out. Never the system-wide element: that
+    /// would reach Swoop's click marker, and AppKit would then answer for Swoop's own views off the main thread.
+    /// Windows of Swoop that do not let clicks through were ruled out before.
+    static func frontHit<Element>(
+        at point: CGPoint, except ownProcessID: Int32, windows: [ScreenWindow]?, display: CGRect?,
+        ask: (Int32) -> Element?
+    ) -> Element? {
+        guard let windows,
+              let front = ScreenWindow.front(
+                at: point, except: ownProcessID, windows: windows, display: display)
+        else { return nil }
+        return ask(front.processID)
+    }
+
     private static func look(at point: ScreenPoint) -> ClickPlace {
-        guard var hit = element(in: AXUIElementCreateSystemWide(), at: point) else { return .unreadable }
-        if processID(of: hit) == SwoopWindows.ownProcessID {
-            // The click marker, which lets clicks through. Windows of Swoop that do not were ruled out before.
-            let place = CGPoint(x: point.x, y: point.y)
-            guard let windows = ScreenWindow.onScreen(),
-                  let below = ScreenWindow.front(
-                    at: place, except: SwoopWindows.ownProcessID, windows: windows,
-                    display: ScreenWindow.displayBounds(at: place)),
-                  let next = element(in: AXUIElementCreateApplication(below.processID), at: point)
-            else { return .unreadable }
-            hit = next
-        }
+        let place = CGPoint(x: point.x, y: point.y)
+        guard let hit = frontHit(
+            at: place, except: SwoopWindows.ownProcessID, windows: ScreenWindow.onScreen(),
+            display: ScreenWindow.displayBounds(at: place),
+            ask: { element(in: AXUIElementCreateApplication($0), at: point) })
+        else { return .unreadable }
         return judge(
             hit,
             isSecure: { isSecure([text(kAXSubroleAttribute, of: $0), text(kAXRoleAttribute, of: $0)]) },
@@ -91,11 +99,6 @@ enum ClickPlace: Equatable, Sendable {
         var found: AXUIElement?
         let result = AXUIElementCopyElementAtPosition(root, Float(point.x), Float(point.y), &found)
         return result == .success ? found : nil
-    }
-
-    private static func processID(of element: AXUIElement) -> pid_t? {
-        var processID: pid_t = 0
-        return AXUIElementGetPid(element, &processID) == .success ? processID : nil
     }
 
     private static func text(_ attribute: String, of element: AXUIElement) -> Answer<String> {
