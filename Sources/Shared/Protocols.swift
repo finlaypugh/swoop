@@ -153,6 +153,9 @@ public protocol AssistantControlling: AnyObject {
     func voiceHeard(_ words: String)
     /// The recording is over and nothing was submitted. `unsent` is text left for the user to check.
     func voiceEnded(unsent: String?)
+    /// Whether words that may be missing their end can be submitted all the same, because nothing lost from them
+    /// could change what they do into something harmful.
+    func mayRunUnfinished(_ text: String) -> Bool
 }
 
 extension AssistantControlling {
@@ -160,4 +163,5 @@ extension AssistantControlling {
     public func voiceBegan() {}
     public func voiceHeard(_ words: String) {}
     public func voiceEnded(unsent: String?) {}
+    public func mayRunUnfinished(_ text: String) -> Bool { false }
 }

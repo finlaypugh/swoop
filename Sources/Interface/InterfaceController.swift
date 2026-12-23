@@ -85,6 +85,7 @@ public final class InterfaceController: AssistantPresenting {
         model.host = self
         voice.onActivity = { [weak self] activity in self?.voiceChanged(activity) }
         voice.onTranscript = { [weak self] text in self?.send(spoken: text) ?? false }
+        voice.mayRunUnfinished = { [weak model] text in model?.delegate?.mayRunUnfinished(text) ?? false }
         voice.onUnfinishedText = { [weak model] text in model?.keepForChecking(text) }
         voice.onNotice = { [weak model] text in model?.notify(text) }
         voice.onBegan = { [weak model] in model?.delegate?.voiceBegan() }
