@@ -85,6 +85,29 @@ final class ClaudeClientTests: XCTestCase {
         XCTAssertEqual(launcher.processes.count, 3)
     }
 
+    func testWarmingChangesTheSpareButForgetsNoRefusal() async {
+        let launcher = FakeLauncher()
+        let client = ClaudeClient(launcher: launcher)
+        client.warm(tier: .haiku)
+        client.warm(tier: .haiku)
+        client.warm(tier: .fable)
+        client.warm(tier: .sonnet)
+        client.settle()
+        XCTAssertEqual(launcher.processes.map(\.tier), [.haiku, .sonnet])
+        XCTAssertTrue(launcher.processes[0].isTerminated)
+
+        let refused = FakeLauncher([[Fixture.setUp(key: "ANTHROPIC_API_KEY")]])
+        let unsafe = ClaudeClient(launcher: refused)
+        _ = await collect(unsafe.send(request()))
+        unsafe.settle()
+        let started = refused.processes.count
+        unsafe.warm(tier: .opus)
+        unsafe.settle()
+        XCTAssertEqual(refused.processes.count, started)
+        let reply = await collect(unsafe.send(request()))
+        XCTAssertEqual(reply.error as? BrainError, .apiKeyInUse)
+    }
+
     func testCancelStopsTheReplyAndDropsUnreadLines() async {
         let launcher = FakeLauncher([[Fixture.start + Fixture.delta("a\nb\n")], [Fixture.reply("c")]])
         let client = ClaudeClient(launcher: launcher)

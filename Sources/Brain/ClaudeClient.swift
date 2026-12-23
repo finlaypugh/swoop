@@ -182,6 +182,23 @@ public final class ClaudeClient: ModelClient, @unchecked Sendable {
         }
     }
 
+    /// Has a warm spare of this tier ready, for a request that is likely to come soon. Unlike `prepare`, it tries nothing
+    /// again: it does nothing for a model known not to work, or a program refused for an unsafe start. Fable is never
+    /// kept warm.
+    public func warm(tier: ModelTier) {
+        worker.async {
+            let change: (isWanted: Bool, unwanted: Slot?) = self.state.withLock {
+                guard !self.isShutDown, tier != .fable, self.startProblem == nil, !self.unavailable.contains(tier)
+                else { return (false, nil) }
+                self.spareTier = tier
+                return (true, self.spare?.tier == tier ? nil : self.spare)
+            }
+            guard change.isWanted else { return }
+            self.retire(change.unwanted)
+            self.warmSpare()
+        }
+    }
+
     /// Stops every process and waits up to a second for them to end. Call when the app quits.
     public func shutdown() {
         state.withLock { isShutDown = true }

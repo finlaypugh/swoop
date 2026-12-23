@@ -9,6 +9,7 @@ protocol AssistantModel: AnyObject, Sendable {
     func cancel() async
     func availableTiers() async -> [ModelTier]
     func prepare(tier: ModelTier)
+    func warm(tier: ModelTier)
 }
 
 extension ClaudeClient: AssistantModel {}
