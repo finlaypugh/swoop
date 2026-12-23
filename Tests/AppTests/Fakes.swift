@@ -21,6 +21,7 @@ final class FakeModel: AssistantModel, @unchecked Sendable {
     private let lock = NSLock()
     private var replies: [[String]?]
     private var sent: [ModelRequest] = []
+    private var warming: [ModelTier] = []
     private var open: AsyncThrowingStream<String, Error>.Continuation?
 
     /// A nil reply stays open until the test writes to it.
@@ -54,6 +55,8 @@ final class FakeModel: AssistantModel, @unchecked Sendable {
     func cancel() async {}
     func availableTiers() async -> [ModelTier] { ModelTier.allCases }
     func prepare(tier: ModelTier) {}
+    func warm(tier: ModelTier) { lock.withLock { warming.append(tier) } }
+    var warmed: [ModelTier] { lock.withLock { warming } }
 }
 
 final class FakeHands: AssistantHands, ActionSession, @unchecked Sendable {

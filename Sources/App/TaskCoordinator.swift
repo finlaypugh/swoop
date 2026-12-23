@@ -47,6 +47,8 @@ final class TaskCoordinator: AssistantControlling {
         var missing: Set<String> = []
         /// The latest words heard.
         var words = ""
+        /// The model last warmed for these words.
+        var warmed: ModelTier?
         var done: [(open: SpokenOpen, practised: Bool)] = []
         /// No more early opens.
         var isBlocked = false
@@ -234,7 +236,9 @@ final class TaskCoordinator: AssistantControlling {
     }
 
     func voiceHeard(_ words: String) {
-        guard let listening, !listening.isBlocked else { return }
+        guard let listening else { return }
+        warmModel(for: words, listening)
+        guard !listening.isBlocked else { return }
         listening.words = words
         var last: SpokenOpen?
         for open in SpokenOpens.read(words).opens
@@ -261,6 +265,15 @@ final class TaskCoordinator: AssistantControlling {
             listening.timed = nil
             self.openSoon(last, listening)
         }
+    }
+
+    /// Starts the model these words would most likely go to, so that it is ready when the key is let go. Routed on a
+    /// copy, so nothing about the choice of model changes, and nothing is sent.
+    private func warmModel(for words: String, _ listening: Listening) {
+        var likely = router
+        guard case .use(let tier) = likely.startTask(words).decision, tier != listening.warmed else { return }
+        listening.warmed = tier
+        model.warm(tier: tier)
     }
 
     /// Only short "open ..." commands: whatever was lost from the end, opening these does no harm. A long name is
