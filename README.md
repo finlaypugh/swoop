@@ -23,9 +23,18 @@ the models take to answer. Start in practice mode, and try it first where nothin
 bash scripts/install.sh
 ```
 
-This builds Swoop and puts it in the Applications folder. Open it from Launchpad or Spotlight. Run the same
+To keep its permissions across updates, first run this once. It makes a signing certificate that stays on your Mac:
+
+```bash
+bash scripts/make-certificate.sh
+```
+
+The install command builds Swoop and puts it in the Applications folder. Open it from Launchpad or Spotlight. Run the same
 command to update. If macOS then ignores a permission that looks granted, remove Swoop from that list in System
 Settings and add it again.
+
+To update later, choose **Update Swoop** in Swoop's menu. It shows what is new on `main`, then builds and installs
+it from the folder you installed from. It runs whatever is on `main`, so keep `main` protected.
 
 There is no Dock icon. Look for Swoop in the menu bar.
 
@@ -43,7 +52,7 @@ Choose the permissions entry in Swoop's menu for the first three.
 With each request Claude is also sent the front app's name, window title and what is in that window,
 **including text in fields and documents** (not what is in password fields). This happens in practice mode too.
 
-The app is signed without a developer certificate, so after you rebuild it macOS may ask for these again.
+Without the certificate from the install steps, macOS may ask for these again after each rebuild.
 
 ## Using it
 

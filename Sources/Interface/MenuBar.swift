@@ -21,6 +21,7 @@ enum MenuCommand: Equatable {
     case practiceMode(Bool)
     case spokenReplies(Bool)
     case permissions
+    case update
     case quit
 }
 
@@ -35,10 +36,13 @@ struct MenuEntry: Equatable {
     static let separator = MenuEntry(title: "", isSeparator: true)
 
     @MainActor
-    static func menu(for model: AssistantViewModel, permissionsTitle: String) -> [MenuEntry] {
+    static func menu(
+        for model: AssistantViewModel, permissionsTitle: String, updateTitle: String? = nil
+    ) -> [MenuEntry] {
         let models = model.modelOptions.map {
             MenuEntry(title: $0.title, command: .choose($0.choice), isOn: $0.choice == model.modelChoice)
         }
+        let updates = updateTitle.map { [MenuEntry(title: $0, command: .update)] } ?? []
         return [
             MenuEntry(title: "Open command bar", command: .openCommandBar),
             .separator,
@@ -55,6 +59,7 @@ struct MenuEntry: Equatable {
             ),
             .separator,
             MenuEntry(title: permissionsTitle, command: .permissions),
+        ] + updates + [
             MenuEntry(title: "Quit Swoop", command: .quit),
         ]
     }
