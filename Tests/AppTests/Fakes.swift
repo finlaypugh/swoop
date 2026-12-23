@@ -119,7 +119,10 @@ struct Harness {
     let monitor = FakeMonitor()
     let coordinator: TaskCoordinator
 
-    init(_ replies: [[String]?] = [], labels: [String] = ["Play"]) {
+    init(
+        _ replies: [[String]?] = [], labels: [String] = ["Play"],
+        waitForPause: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
+    ) {
         let model = FakeModel(replies)
         let elements = labels.enumerated().map { index, label in
             UIElement(
@@ -132,7 +135,7 @@ struct Harness {
         self.model = model
         coordinator = TaskCoordinator(
             presenter: presenter, screen: FakeScreen(snapshot), model: model, hands: hands, monitor: monitor,
-            holdKeyModifiers: [.control, .shift], settle: {})
+            holdKeyModifiers: [.control, .shift], settle: {}, waitForPause: waitForPause)
     }
 
     /// Waits, for a few seconds at most, until something is true.

@@ -23,7 +23,9 @@ public enum InstantCommands {
 
         if words.count > 1, ["open", "launch", "quit"].contains(first) {
             guard let name = appName(Array(words.dropFirst())) else { return nil }
-            return ActionLimits.checked(first == "quit" ? .quitApp(name: name) : .openApp(name: name))
+            if first == "quit" { return ActionLimits.checked(.quitApp(name: name)) }
+            if let site = Website(spoken: name) { return .openSite(site) }
+            return ActionLimits.checked(.openApp(name: name))
         }
         let phrase = words.map { $0.lowercased() }.joined(separator: " ")
         return fixed[phrase] ?? scroll(phrase) ?? press(phrase)

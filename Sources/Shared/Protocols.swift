@@ -121,6 +121,12 @@ public protocol AssistantPresenting: AnyObject {
     func showAvailableModels(_ tiers: [ModelTier])
     func showMarker(at point: ScreenPoint, label: String)
     func hideMarker()
+    /// Something was done while the user was still speaking. Must not disturb the recording.
+    func showEarly(_ note: String)
+}
+
+extension AssistantPresenting {
+    public func showEarly(_ note: String) {}
 }
 
 /// Receives commands from the user interface.
@@ -132,4 +138,16 @@ public protocol AssistantControlling: AnyObject {
     func resume()
     func setModelChoice(_ choice: ModelChoice)
     func setPracticeMode(_ on: Bool)
+    /// The microphone came on.
+    func voiceBegan()
+    /// All the words recognised so far. They may still change.
+    func voiceHeard(_ words: String)
+    /// The recording is over and nothing was submitted. `unsent` is text left for the user to check.
+    func voiceEnded(unsent: String?)
+}
+
+extension AssistantControlling {
+    public func voiceBegan() {}
+    public func voiceHeard(_ words: String) {}
+    public func voiceEnded(unsent: String?) {}
 }

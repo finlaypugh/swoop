@@ -48,6 +48,9 @@ The app is signed without a developer certificate, so after you rebuild it macOS
 ## Using it
 
 - Talk: hold **Control+Shift+Space**, speak, let go.
+- While you are still talking, Swoop already acts on a leading "open ..." for an app, or for YouTube, Google,
+  Gmail, Google Maps or Google Calendar, for example "open Chrome and open YouTube". Everything else waits until
+  you let go.
 - Type: choose **Open command bar** in the menu.
 - Stop: press **Escape twice**.
 - Using the mouse or keyboard pauses a task. **Resume** carries on.

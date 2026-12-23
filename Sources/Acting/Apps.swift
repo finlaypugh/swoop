@@ -1,5 +1,6 @@
 import AppKit
 import os
+import SwoopShared
 
 /// Opens and politely quits apps. `start` is asked right before anything happens and `check` again and again while
 /// waiting for the result. Both throw when the action must end.
@@ -10,6 +11,18 @@ protocol AppControlling: Sendable {
     func quit(
         named name: String, start: @escaping @Sendable () throws -> Void, check: @escaping @Sendable () throws -> Void
     ) async throws
+    /// Opens one of the fixed websites in the default browser.
+    func visit(
+        _ site: Website, start: @escaping @Sendable () throws -> Void, check: @escaping @Sendable () throws -> Void
+    ) async throws
+}
+
+extension AppControlling {
+    func visit(
+        _ site: Website, start: @escaping @Sendable () throws -> Void, check: @escaping @Sendable () throws -> Void
+    ) async throws {
+        throw ActingError.appRefused(site.name)
+    }
 }
 
 /// Finds an app bundle by name in the usual folders.
@@ -126,7 +139,13 @@ struct WorkspaceApps: AppControlling {
         running: { WorkspaceApps.systemApps() },
         launch: { WorkspaceApps.systemLaunch($0, done: $1) },
         front: { NSWorkspace.shared.frontmostApplication?.processIdentifier },
-        sleep: { try await Task.sleep(for: .seconds($0)) })
+        sleep: { try await Task.sleep(for: .seconds($0)) },
+        browse: { WorkspaceApps.systemBrowse($0, done: $1) })
+
+    /// Like `launch`, for a web address. Fails unless given, so that no test opens a browser by accident.
+    var browse: @MainActor @Sendable (URL, @escaping @Sendable (LaunchResult) -> Void) -> Void = { _, done in
+        done(.failure(CocoaError(.featureUnsupported)))
+    }
 
     @MainActor
     func open(
@@ -151,6 +170,24 @@ struct WorkspaceApps: AppControlling {
         // Whatever comes next is meant for this app, so it must be in front.
         if try await poll(Self.openPolls, check, for: { front() == processID ? true : nil }) == true { return }
         throw ActingError.appNotInFront(clean)
+    }
+
+    @MainActor
+    func visit(
+        _ site: Website, start: @escaping @Sendable () throws -> Void, check: @escaping @Sendable () throws -> Void
+    ) async throws {
+        guard let url = URL(string: site.address), url.scheme == "https" else {
+            throw ActingError.appRefused(site.name)
+        }
+        let outcome = OSAllocatedUnfairLock<LaunchResult?>(initialState: nil)
+        try start()
+        browse(url) { result in outcome.withLock { $0 = result } }
+        guard let result = try await poll(Self.launchPolls, check, for: { outcome.withLock { $0 } }) else {
+            throw ActingError.appTooSlow(site.name)
+        }
+        guard case .success(let processID) = result else { throw ActingError.appRefused(site.name) }
+        if try await poll(Self.openPolls, check, for: { front() == processID ? true : nil }) == true { return }
+        throw ActingError.appNotInFront(site.name)
     }
 
     @MainActor
@@ -200,6 +237,17 @@ struct WorkspaceApps: AppControlling {
             RunningApp(
                 processID: app.processIdentifier, name: app.localizedName, bundleURL: app.bundleURL,
                 terminate: { app.terminate() }, isTerminated: { app.isTerminated })
+        }
+    }
+
+    @MainActor
+    private static func systemBrowse(_ url: URL, done: @escaping @Sendable (LaunchResult) -> Void) {
+        NSWorkspace.shared.open(url, configuration: NSWorkspace.OpenConfiguration()) { app, error in
+            if let app {
+                done(.success(app.processIdentifier))
+            } else {
+                done(.failure(error ?? CocoaError(.fileNoSuchFile)))
+            }
         }
     }
 

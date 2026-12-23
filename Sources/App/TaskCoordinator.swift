@@ -13,6 +13,7 @@ import SwoopShared
 /// - Nothing runs while a question is open or the task is paused.
 /// - In practice mode nothing is handed to the mouse and keyboard at all.
 /// - After any await, a task that was stopped or replaced does nothing more.
+/// - While the user is still speaking, only apps and the fixed websites are opened, through the same gate.
 @MainActor
 final class TaskCoordinator: AssistantControlling {
     /// Most requests to the model in one task.
@@ -29,9 +30,44 @@ final class TaskCoordinator: AssistantControlling {
     static let resumedText = "The user used the mouse or keyboard, so the task paused, and has now resumed. "
         + "Part of the last step may not have been done. Look before going on."
 
+    /// One recording, and what was opened while it went on.
+    @MainActor
+    private final class Listening {
+        /// Shared with the task that follows, so that early steps count towards its limit.
+        let gate: StepGate
+        let mark: StopGate.Mark
+        /// Opens that were started or are waiting their turn. None is started a second time.
+        var tried: [SpokenOpen] = []
+        var done: [(open: SpokenOpen, practised: Bool)] = []
+        /// No more early opens.
+        var isBlocked = false
+        var isStopped = false
+        /// Waits for the last name to stay the same.
+        var timer: Task<Void, Never>?
+        var timed: SpokenOpen?
+        var chain: Task<Void, Never>?
+
+        init(gate: StopGate, mark: StopGate.Mark) {
+            self.gate = gate
+            self.mark = mark
+        }
+
+        func stopTimer() {
+            timer?.cancel()
+            timer = nil
+            timed = nil
+        }
+    }
+
     /// One task.
     private final class Run {
-        let request: String
+        /// What is still to be done.
+        var request: String
+        /// Swoop's note to the model about what was done while the user was speaking.
+        var note = ""
+        var early: Listening?
+        /// Taken when the user asked.
+        var mark: StopGate.Mark?
         let gate: StepGate
         var practice: Bool
         var session: (any ActionSession)?
@@ -50,8 +86,8 @@ final class TaskCoordinator: AssistantControlling {
         /// The loop, waiting for an answer or for Resume. False when the task is over.
         var waiter: CheckedContinuation<Bool, Never>?
 
-        init(request: String, practice: Bool, asksLess: Bool) {
-            gate = StepGate(asksLess: asksLess)
+        init(request: String, practice: Bool, gate: StepGate) {
+            self.gate = gate
             self.request = request
             self.practice = practice
         }
@@ -77,7 +113,11 @@ final class TaskCoordinator: AssistantControlling {
     private let holdKeyModifiers: Set<KeyModifier>
     private let asksLess: Bool
     private let settle: @Sendable () async -> Void
+    private let waitForPause: @Sendable (Duration) async throws -> Void
 
+    private var listening: Listening?
+    /// A recording whose text was left for the user to check, so that sending it opens nothing twice.
+    private var unsent: (text: String, listening: Listening)?
     private var router = ModelRouter()
     private var isPracticeMode = false
     private var isMonitoring = false
@@ -94,7 +134,8 @@ final class TaskCoordinator: AssistantControlling {
         monitor: any InterruptMonitoring,
         holdKeyModifiers: Set<KeyModifier>,
         asksLess: Bool = false,
-        settle: @escaping @Sendable () async -> Void = { try? await Task.sleep(for: .milliseconds(300)) }
+        settle: @escaping @Sendable () async -> Void = { try? await Task.sleep(for: .milliseconds(300)) },
+        waitForPause: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
     ) {
         self.presenter = presenter
         self.screen = screen
@@ -104,6 +145,7 @@ final class TaskCoordinator: AssistantControlling {
         self.holdKeyModifiers = holdKeyModifiers
         self.asksLess = asksLess
         self.settle = settle
+        self.waitForPause = waitForPause
     }
 
     var isRunning: Bool { current != nil }
@@ -112,18 +154,35 @@ final class TaskCoordinator: AssistantControlling {
 
     func submit(_ text: String) {
         if let old = current { end(old, with: .idle) }
+        var early = listening
+        let isFromRecording = early != nil
+        listening = nil
+        early?.stopTimer()
+        if early == nil, unsent?.text == text { early = unsent?.listening }
+        unsent = nil
+        if early?.isStopped == true, isFromRecording {
+            hands.stop()
+            presenter?.show(status: .finished("Stopped."))
+            return
+        }
         // Taken now, so that a stop from here on keeps the task from ever acting.
-        let mark = hands.mark
+        let mark = (isFromRecording ? early?.mark : nil) ?? hands.mark
         if let problem = startMonitoring() {
             presenter?.show(status: .failed(problem))
             return
         }
-        let run = Run(request: text, practice: isPracticeMode, asksLess: asksLess)
-        do {
-            run.session = try hands.begin(since: mark)
-        } catch {
-            presenter?.show(status: .failed(Self.message(error)))
-            return
+        let run = Run(
+            request: text, practice: isPracticeMode, gate: early?.gate ?? StepGate(asksLess: asksLess))
+        run.early = early
+        run.mark = mark
+        // An early open may still be under way, and beginning now would cut it off.
+        if early?.chain == nil {
+            do {
+                run.session = try hands.begin(since: mark)
+            } catch {
+                presenter?.show(status: .failed(Self.message(error)))
+                return
+            }
         }
         current = run
         presenter?.show(status: .thinking)
@@ -132,6 +191,115 @@ final class TaskCoordinator: AssistantControlling {
             await earlier?.value
             await self?.perform(run)
         }
+    }
+
+    // MARK: While the user is speaking
+
+    func voiceBegan() {
+        listening?.stopTimer()
+        listening = nil
+        // Without double Escape nothing is opened early. Submitting reports the problem.
+        guard current == nil, startMonitoring() == nil else { return }
+        listening = Listening(gate: StepGate(asksLess: asksLess), mark: hands.mark)
+    }
+
+    func voiceHeard(_ words: String) {
+        guard let listening, !listening.isBlocked else { return }
+        var last: SpokenOpen?
+        for open in SpokenOpens.read(words).opens where !listening.tried.contains(where: { $0.isSame(as: open) }) {
+            if open.isComplete {
+                openSoon(open, listening)
+            } else {
+                last = open
+            }
+        }
+        guard let last else {
+            listening.stopTimer()
+            return
+        }
+        // The same name as before: its pause goes on.
+        if listening.timed == last { return }
+        listening.stopTimer()
+        listening.timed = last
+        let waitForPause = self.waitForPause
+        listening.timer = Task { [weak self] in
+            do { try await waitForPause(last.pause) } catch { return }
+            guard let self, self.listening === listening, listening.timed == last, !listening.isBlocked else { return }
+            listening.timed = nil
+            self.openSoon(last, listening)
+        }
+    }
+
+    func voiceEnded(unsent text: String?) {
+        guard let ended = listening else { return }
+        listening = nil
+        ended.stopTimer()
+        ended.isBlocked = true
+        if let text, ended.chain != nil { unsent = (text, ended) }
+    }
+
+    private func openSoon(_ open: SpokenOpen, _ listening: Listening) {
+        listening.tried.append(open)
+        let before = listening.chain
+        listening.chain = Task { [weak self] in
+            await before?.value
+            await self?.openEarly(open, listening)
+        }
+    }
+
+    /// Whether an early open may still go ahead.
+    private func mayOpen(_ listening: Listening) -> Bool {
+        // A recording that was sent goes on with what it had started on.
+        let isWanted = self.listening === listening || current?.early === listening
+        return isWanted && !listening.isStopped && current?.isPaused != true
+    }
+
+    private func openEarly(_ open: SpokenOpen, _ listening: Listening) async {
+        await cleanup?.value
+        guard mayOpen(listening) else { return }
+        let now = await screen.snapshot()
+        guard mayOpen(listening) else { return }
+        guard case .run(let resolved) = listening.gate.check(instant: open.action, now: now) else {
+            listening.isBlocked = true
+            return
+        }
+        let title = ActionDescriber.describe(open.action, snapshot: now, point: nil)
+        if isPracticeMode {
+            listening.done.append((open, true))
+            presenter?.showEarly("Practice: \(title)")
+            return
+        }
+        do {
+            let session = try hands.begin(since: listening.mark)
+            try await session.perform(resolved, checkedIn: now.app)
+        } catch {
+            listening.isBlocked = true
+            // It was launched all the same, so it is not launched again.
+            switch error as? ActingError {
+            case .appNotInFront?, .appTooSlow?: listening.done.append((open, false))
+            default: break
+            }
+            return
+        }
+        listening.done.append((open, false))
+        presenter?.showEarly("\(title): done.")
+    }
+
+    /// Takes what was already opened out of the task. False when that leaves nothing to do.
+    private func leaveOutEarly(_ run: Run) -> Bool {
+        guard let early = run.early else { return true }
+        // What was only practised was not done, if this task is real.
+        let done = early.done.filter { run.practice || !$0.practised }.map { $0.open }
+        guard let rest = SpokenOpens.read(run.request).rest(without: done) else { return true }
+        for open in done {
+            run.steps.append(TaskStep(open.action))
+            if run.practice { run.practised.append("Open \(open.name)") }
+        }
+        let names = done.map(\.name).joined(separator: ", ")
+        run.note = " (Note from Swoop: the whole request was \"\(run.request)\". Already opened: \(names). "
+            + "Do not open that again; do only the rest.)"
+        run.request = rest
+        return !rest.isEmpty
     }
 
     func confirm(_ id: UUID, approved: Bool) {
@@ -147,6 +315,9 @@ final class TaskCoordinator: AssistantControlling {
     }
 
     func stop() {
+        listening?.isStopped = true
+        listening?.isBlocked = true
+        listening?.stopTimer()
         if let run = current {
             end(run, with: .finished("Stopped."))
         } else {
@@ -189,6 +360,15 @@ final class TaskCoordinator: AssistantControlling {
 
     func interrupted(_ interrupt: UserInterrupt) {
         if interrupt == .monitoringLost { isMonitoring = false }
+        if let listening, current == nil {
+            listening.isBlocked = true
+            listening.stopTimer()
+            if interrupt != .userInput {
+                listening.isStopped = true
+                hands.stop()
+                presenter?.show(status: .finished("Stopped."))
+            }
+        }
         guard let run = current else { return }
         switch interrupt {
         case .stop:
@@ -263,6 +443,22 @@ final class TaskCoordinator: AssistantControlling {
 
     private func perform(_ run: Run) async {
         guard isAlive(run) else { return }
+        if let chain = run.early?.chain {
+            await chain.value
+            guard isAlive(run) else { return }
+        }
+        guard leaveOutEarly(run) else {
+            finish(run, "Done.")
+            return
+        }
+        if run.session == nil, !run.isPaused, let mark = run.mark {
+            do {
+                run.session = try hands.begin(since: mark)
+            } catch {
+                end(run, with: .failed(Self.message(error)))
+                return
+            }
+        }
         if let action = InstantCommands.action(for: run.request), await instant(action, run) { return }
         guard isAlive(run) else { return }
         await model.newTask()
@@ -273,7 +469,7 @@ final class TaskCoordinator: AssistantControlling {
             finish(run, "The model is now \(Self.name(choice)).")
             return
         }
-        var text = route.text
+        var text = route.text + run.note
         while isAlive(run) {
             let pauses = run.pauses
             if run.isPaused {
@@ -376,7 +572,7 @@ final class TaskCoordinator: AssistantControlling {
         let request = ModelRequest(
             text: text, snapshot: seen, image: image, tier: tier,
             taskSummary: run.rounds > 1 || !run.steps.isEmpty
-                ? TaskSummary.make(request: run.request, steps: run.steps) : nil)
+                ? TaskSummary.make(request: run.request + run.note, steps: run.steps) : nil)
 
         run.gate.beginReply()
         var reader = ReplyReader()
@@ -513,7 +709,7 @@ final class TaskCoordinator: AssistantControlling {
         switch resolved {
         case .click(let place, _, _): point = place
         case .scroll(_, _, let place): point = place
-        case .type, .key, .openApp, .quitApp, .wait: point = nil
+        case .type, .key, .openApp, .quitApp, .openSite, .wait: point = nil
         }
         let title = ActionDescriber.describe(action, snapshot: now, point: point)
         show(.acting(run.practice ? "Practice: \(title)" : title), for: run)
@@ -587,7 +783,10 @@ final class TaskCoordinator: AssistantControlling {
             finish(run, "Done.")
         case .failure(_, let message):
             // "open Gmail" may name no app; the model can find another way.
-            if case .openApp = action { return false }
+            switch action {
+            case .openApp, .openSite: return false
+            default: break
+            }
             end(run, with: .failed(message))
         case .again:
             end(run, with: .failed("That was interrupted, so it may not have been done."))

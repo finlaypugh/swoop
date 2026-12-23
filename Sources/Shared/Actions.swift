@@ -94,6 +94,35 @@ public enum ClickTarget: Equatable, Sendable {
     }
 }
 
+/// The only websites Swoop opens by itself. A fixed list, so that no words from anywhere can name another address.
+public enum Website: String, CaseIterable, Sendable {
+    case youtube = "YouTube"
+    case google = "Google"
+    case gmail = "Gmail"
+    case googleMaps = "Google Maps"
+    case googleCalendar = "Google Calendar"
+
+    public var name: String { rawValue }
+
+    /// Always https.
+    public var address: String {
+        switch self {
+        case .youtube: return "https://www.youtube.com"
+        case .google: return "https://www.google.com"
+        case .gmail: return "https://mail.google.com"
+        case .googleMaps: return "https://maps.google.com"
+        case .googleCalendar: return "https://calendar.google.com"
+        }
+    }
+
+    /// The website with exactly this name, whatever the capitals and spaces.
+    public init?(spoken: String) {
+        func bare(_ text: String) -> String { text.lowercased().filter { !$0.isWhitespace } }
+        guard let site = Website.allCases.first(where: { bare($0.name) == bare(spoken) }) else { return nil }
+        self = site
+    }
+}
+
 /// An action as requested by the model, not yet resolved to screen coordinates.
 /// An action for which `isWithinLimits` is false is broken: reject it, do not clamp it.
 public enum Action: Equatable, Sendable {
@@ -108,6 +137,8 @@ public enum Action: Equatable, Sendable {
     case scroll(direction: ScrollDirection, amount: Int, target: ClickTarget?)
     case openApp(name: String)
     case quitApp(name: String)
+    /// Only from the user's own words, never from the model.
+    case openSite(Website)
     /// See `TaskLimits.waitSeconds`.
     case wait(seconds: Double)
 
@@ -119,7 +150,7 @@ public enum Action: Equatable, Sendable {
             return stroke.canonicalKey == "return"
         case .type(let text):
             return text.unicodeScalars.contains { CharacterSet.newlines.contains($0) }
-        case .click, .scroll, .openApp, .quitApp, .wait:
+        case .click, .scroll, .openApp, .quitApp, .openSite, .wait:
             return false
         }
     }
@@ -143,6 +174,8 @@ public enum Action: Equatable, Sendable {
             return TaskLimits.scrollSteps.contains(amount) && (target?.isWellFormed ?? true)
         case .openApp(let name), .quitApp(let name):
             return !ScreenText.clean(name).isEmpty
+        case .openSite:
+            return true
         case .wait(let seconds):
             return TaskLimits.waitSeconds.contains(seconds)
         }
@@ -157,6 +190,7 @@ public enum ResolvedAction: Equatable, Sendable {
     case scroll(direction: ScrollDirection, amount: Int, at: ScreenPoint?)
     case openApp(name: String)
     case quitApp(name: String)
+    case openSite(Website)
     case wait(seconds: Double)
 }
 

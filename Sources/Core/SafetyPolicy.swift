@@ -33,7 +33,7 @@ public enum SafetyPolicy {
             return ownWindow(snapshot).or(KeyPolicy.judge(stroke, snapshot)).or(hinted)
         case .quitApp:
             return Judgement.risky(.quit).or(hinted)
-        case .scroll, .openApp, .wait:
+        case .scroll, .openApp, .openSite, .wait:
             return hinted
         }
     }

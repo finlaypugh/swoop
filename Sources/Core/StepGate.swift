@@ -262,7 +262,7 @@ public final class StepGate {
     private static func usesKeyboard(_ action: Action) -> Bool {
         switch action {
         case .type, .key: return true
-        case .click, .scroll, .openApp, .quitApp, .wait: return false
+        case .click, .scroll, .openApp, .quitApp, .openSite, .wait: return false
         }
     }
 
@@ -270,7 +270,7 @@ public final class StepGate {
         switch resolved {
         case let .click(point, _, _): return point
         case let .scroll(_, _, point): return point
-        case .type, .key, .openApp, .quitApp, .wait: return nil
+        case .type, .key, .openApp, .quitApp, .openSite, .wait: return nil
         }
     }
 
@@ -365,7 +365,7 @@ public final class StepGate {
                     return SafetyPolicy.touched(at: focused.frame.center, target: focused, snapshot: snapshot)
                 } ?? []
                 needsApp = true
-            case .scroll(_, _, nil), .openApp, .quitApp, .wait:
+            case .scroll(_, _, nil), .openApp, .quitApp, .openSite, .wait:
                 target = nil
                 elements = []
                 needsApp = false

@@ -9,6 +9,7 @@ public enum TaskStep: String, CaseIterable, Sendable {
     case scrolled = "scrolled"
     case openedApp = "opened an app"
     case quitApp = "quit an app"
+    case openedSite = "opened a website"
     case waited = "waited"
     case looked = "looked at the screen"
     case failed = "a step failed"
@@ -22,6 +23,7 @@ public enum TaskStep: String, CaseIterable, Sendable {
         case .scroll: self = .scrolled
         case .openApp: self = .openedApp
         case .quitApp: self = .quitApp
+        case .openSite: self = .openedSite
         case .wait: self = .waited
         }
     }

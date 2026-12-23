@@ -25,6 +25,8 @@ public enum ActionDescriber {
             return "Open \(ScreenText.clean(name, limit: longestLabel))"
         case let .quitApp(name):
             return "Quit \(ScreenText.clean(name, limit: longestLabel))"
+        case let .openSite(site):
+            return "Open \(site.name)"
         case let .wait(seconds):
             return seconds == 1 ? "Wait 1 second" : "Wait \(String(format: "%g", seconds)) seconds"
         }

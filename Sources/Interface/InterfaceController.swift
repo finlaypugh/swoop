@@ -83,6 +83,9 @@ public final class InterfaceController: AssistantPresenting {
         voice.onTranscript = { [weak model] text in model?.submitSpoken(text) ?? false }
         voice.onUnfinishedText = { [weak model] text in model?.keepForChecking(text) }
         voice.onNotice = { [weak model] text in model?.notify(text) }
+        voice.onBegan = { [weak model] in model?.delegate?.voiceBegan() }
+        voice.onHeard = { [weak model] text in model?.delegate?.voiceHeard(text) }
+        voice.onDiscarded = { [weak model] text in model?.delegate?.voiceEnded(unsent: text) }
     }
 
     /// Adds the menu bar item and registers the talk key. A second call does nothing.
@@ -262,6 +265,11 @@ public final class InterfaceController: AssistantPresenting {
 
     public func hideMarker() {
         windows.hideMarker()
+    }
+
+    public func showEarly(_ note: String) {
+        guard !isShutDown else { return }
+        model.notify(note)
     }
 }
 
