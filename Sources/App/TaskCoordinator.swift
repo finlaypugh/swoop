@@ -817,7 +817,7 @@ final class TaskCoordinator: AssistantControlling {
     }
 
     private func confirmThenAct(
-        _ action: Action, _ request: ConfirmationRequest, _ marker: StepMarker?, _ run: Run
+        _ action: Action, _ request: ConfirmationRequest, _ marker: StepMarker?, _ run: Run, settles: Bool = true
     ) async -> Outcome {
         if let marker { presenter?.showMarker(at: marker.point, label: marker.label) }
         guard let approved = await ask(request, run) else { return .over }
@@ -833,7 +833,7 @@ final class TaskCoordinator: AssistantControlling {
         if run.isPaused { return .again(Self.resumedText) }
         switch run.gate.confirm(request.id, approved: true, now: now) {
         case .run(let resolved):
-            return await act(action, resolved, now: now, run)
+            return await act(action, resolved, now: now, run, settles: settles)
         case .refused(let reason):
             return refused(reason, run)
         case .needsConfirmation, .budgetExhausted, .notAnAction:
@@ -858,7 +858,10 @@ final class TaskCoordinator: AssistantControlling {
         }
     }
 
-    private func act(_ action: Action, _ resolved: ResolvedAction, now: ScreenSnapshot, _ run: Run) async -> Outcome {
+    /// `settles` gives the screen time to change before it is read again.
+    private func act(
+        _ action: Action, _ resolved: ResolvedAction, now: ScreenSnapshot, _ run: Run, settles: Bool = true
+    ) async -> Outcome {
         let point: ScreenPoint?
         switch resolved {
         case .click(let place, _, _): point = place
@@ -901,7 +904,7 @@ final class TaskCoordinator: AssistantControlling {
         guard isAlive(run) else { return .over }
         run.steps.append(TaskStep(action))
         run.refusals = 0
-        await settle()
+        if settles { await settle() }
         return isAlive(run) ? .carryOn : .over
     }
 
@@ -949,13 +952,14 @@ final class TaskCoordinator: AssistantControlling {
         let outcome: Outcome
         switch run.gate.check(instant: action, now: now) {
         case .run(let resolved):
-            outcome = await act(action, resolved, now: now, run)
+            // Nothing reads the window after this, so there is nothing to wait for.
+            outcome = await act(action, resolved, now: now, run, settles: false)
         case .needsConfirmation(let request, let marker):
             if run.practice {
                 run.practised.append("ask before: \(request.title)")
                 outcome = .carryOn
             } else {
-                outcome = await confirmThenAct(action, request, marker, run)
+                outcome = await confirmThenAct(action, request, marker, run, settles: false)
             }
         case .refused(let reason):
             end(run, with: .failed(reason))

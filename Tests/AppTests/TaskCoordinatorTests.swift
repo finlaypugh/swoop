@@ -1,4 +1,5 @@
 import XCTest
+import os
 import SwoopActing
 import SwoopShared
 @testable import Swoop
@@ -48,6 +49,15 @@ final class TaskCoordinatorTests: XCTestCase {
         await harness.run("open Chrome and Spotify")
         XCTAssertEqual(harness.hands.performed, [])
         XCTAssertEqual(harness.model.requests.count, 0)
+    }
+
+    func testOnlyModelTasksWaitForTheScreenAfterAnAction() async {
+        let settles = OSAllocatedUnfairLock(initialState: 0)
+        let harness = Harness([[scrollLine, #"{"cmd":"done"}"#]], settle: { settles.withLock { $0 += 1 } })
+        await harness.run("scroll down")
+        XCTAssertEqual(settles.withLock { $0 }, 0)
+        await harness.run("go further down the page")
+        XCTAssertEqual(settles.withLock { $0 }, 1)
     }
 
     func testAModelCommandIsCarriedOut() async {
