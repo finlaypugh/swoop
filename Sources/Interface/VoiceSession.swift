@@ -246,7 +246,9 @@ final class VoiceSession {
         var said = words.lowercased().split(whereSeparator: \.isWhitespace)
             .map { $0.trimmingCharacters(in: CharacterSet(charactersIn: ".,!?")) }
         while said.last == "please" { said.removeLast() }
-        return ["google", "and", "then"].contains(said.last ?? "")
+        // First words of longer app names, which recognition may not have finished.
+        let starts = ["google", "system", "activity", "microsoft", "visual", "app"]
+        return (starts + ["and", "then"]).contains(said.last ?? "")
     }
 
     /// Sends the text only if it is complete and the user ended the recording. True if it was sent.

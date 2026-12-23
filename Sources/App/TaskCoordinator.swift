@@ -558,7 +558,12 @@ final class TaskCoordinator: AssistantControlling {
         if let opens = chain {
             let done = openedEarly(run)
             record(done, run)
-            let left = opens.filter { open in !done.contains { $0.isSame(as: open) } }
+            // Each early open accounts for one name only: "Notes" and "Sticky Notes" are two apps.
+            var left = opens
+            for early in done {
+                let exact = left.firstIndex { $0.name.lowercased() == early.name.lowercased() }
+                if let index = exact ?? left.firstIndex(where: { $0.isSame(as: early) }) { left.remove(at: index) }
+            }
             chain = left
             if left.isEmpty {
                 finish(run, "Done.")
@@ -980,6 +985,11 @@ final class TaskCoordinator: AssistantControlling {
             }
             end(run, with: .failed(message))
         case .again:
+            // Opening an app twice does no harm, so after a pause it is tried again and the rest still follows.
+            if case .openApp = action, run.isPaused {
+                guard await wait(run) else { return .over }
+                return await carryOut(action, run)
+            }
             end(run, with: .failed("That was interrupted, so it may not have been done."))
         case .over:
             break
