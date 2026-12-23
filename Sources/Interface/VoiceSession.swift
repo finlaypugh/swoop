@@ -35,8 +35,9 @@ protocol SpeechRecognizing: AnyObject {
     func requestPermission() async -> VoicePermission
     /// `onEvent` is called in the order things happened.
     func start(onEvent: @escaping @MainActor @Sendable (SpeechEvent) -> Void) throws
-    /// Stops the microphone at once, then returns the text.
-    func finish() async -> SpokenText
+    /// Stops the microphone at once, then returns the text. It may stop waiting for the final text early when `hurryIf`
+    /// is true of the words heard so far.
+    func finish(hurryIf: @escaping @MainActor @Sendable (String) -> Bool) async -> SpokenText
     /// Why the last text did not count as final, in a few words for the user. Holds none of what was said.
     var doubt: String? { get }
     /// Stops the microphone and throws the audio away.
@@ -218,8 +219,12 @@ final class VoiceSession {
         generation += 1
         let current = generation
         onActivity(.finishing)
+        let mayHurry = ending == .released
         work = Task {
-            let spoken = await speech.finish()
+            let spoken = await speech.finish { [weak self] words in
+                guard mayHurry, let self, current == self.generation else { return false }
+                return self.mayRunUnfinished(words) && !Self.mayGoOn(words)
+            }
             guard current == generation else { return }
             state = .idle
             onActivity(.off)
@@ -233,6 +238,15 @@ final class VoiceSession {
                 if isHeld, state == .idle { press() }
             }
         }
+    }
+
+    /// Whether words that could be sent as they are may still be short of something that changes them: "Google" is often
+    /// the start of "Google Chrome", and after "and" or "then" more is coming.
+    static func mayGoOn(_ words: String) -> Bool {
+        var said = words.lowercased().split(whereSeparator: \.isWhitespace)
+            .map { $0.trimmingCharacters(in: CharacterSet(charactersIn: ".,!?")) }
+        while said.last == "please" { said.removeLast() }
+        return ["google", "and", "then"].contains(said.last ?? "")
     }
 
     /// Sends the text only if it is complete and the user ended the recording. True if it was sent.

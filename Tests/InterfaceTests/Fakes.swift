@@ -88,7 +88,11 @@ final class FakeSpeech: SpeechRecognizing {
         isRecording = true
         event = onEvent
     }
-    func finish() async -> SpokenText {
+    /// Whether the last finish would have been hurried for the words it gave.
+    private(set) var wasHurried = false
+
+    func finish(hurryIf: @escaping @MainActor @Sendable (String) -> Bool) async -> SpokenText {
+        wasHurried = hurryIf(transcript)
         isRecording = false
         let result = SpokenText(text: transcript, isFinal: isFinal)
         if pausesFinish { await withCheckedContinuation { finishWaiter = $0 } }
