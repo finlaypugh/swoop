@@ -16,18 +16,16 @@
 # - A second job, without Claude, posts the review for exactly the commit that was labelled. It approves only when the
 #   first line of the verdict is exactly APPROVE, both CI checks passed on that commit, no review thread is open and the
 #   pull request has not moved on. Anything missing or unclear never approves.
-# - GitHub runs this file as it is in the pull request, so a pull request could rewrite its own approver.
-#   `pull_request_target` would not help: it only runs a workflow that is already on the default branch, so the pull
-#   request that adds this file could never be approved, and as long as Actions may approve at all, any branch could
-#   bring another workflow that approves. What protects this instead is the owner: for every pull request that touches
-#   .github/ or .claude/, the one that adds this file included, the owner reads those files and then adds the label in
-#   person.
-# - Follow-up once this file is on main: move to `pull_request_target`, and keep the token in an environment that only
-#   main may use. Then a branch can no longer read the token or change its reviewer. It could still bring another
-#   workflow that approves, so the owner keeps reading .github/ and .claude/.
+# - `pull_request_target` runs this file as it is on the default branch, so a pull request cannot rewrite its own
+#   reviewer. It never checks out or runs anything from the pull request; keep it that way.
+# - It never approves a pull request that touches .github/ or .claude/. The owner reads those and approves in person.
+# - Keep CLAUDE_CODE_OAUTH_TOKEN as a secret of the "approval" environment, limited to the default branch, and nowhere
+#   else. Then a branch cannot read it.
+# - Left open: while the setting lets Actions approve, a branch can bring a new workflow of its own that approves with
+#   the Actions token. Such a change is under .github/, so read any pull request that touches it before merging.
 name: Claude approval
 on:
-  pull_request:
+  pull_request_target:
     types: [labeled]
 permissions: {}
 jobs:
@@ -39,6 +37,7 @@ jobs:
       github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    environment: approval
     permissions:
       contents: read
       pull-requests: read
@@ -174,6 +173,14 @@ jobs:
           settled=$(jq '.data.repository.pullRequest.reviewThreads
             | .totalCount == (.nodes | length) and all(.nodes[]; .isResolved == true)' <<< "$threads")
           [ "$settled" = true ] || hold "There are open review threads."
+
+          # The old name of a moved file counts too. GitHub lists at most 3000 files, so a longer list is not complete.
+          files=$(gh api --paginate "repos/$REPO/pulls/$PR/files?per_page=100" \
+            --jq '.[] | [.filename, .previous_filename // ""] | @tsv')
+          if grep -qE $'(^|\t)\\.(github|claude)/' <<< "$files"; then
+            hold "It touches .github/ or .claude/, so the owner has to read and approve it."
+          fi
+          [ "$(grep -c . <<< "$files")" -lt 3000 ] || hold "It changes too many files to check."
 
           # Last, so that as little as possible can happen between this and the review.
           current=$(gh api "repos/$REPO/pulls/$PR" --jq .head.sha)

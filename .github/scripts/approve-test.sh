@@ -17,6 +17,7 @@ case "$*" in
   "api graphql -f query=q -f owner=o -f name=r -F pr=7") echo "$THREADS" ;;
   "api repos/o/r/commits/abc/check-runs?per_page=100") echo "$CHECKS" ;;
   "api repos/o/r/pulls/7 --jq .head.sha") echo "$CURRENT" ;;
+  "api --paginate repos/o/r/pulls/7/files?per_page=100 --jq "*) printf '%b\n' "${FILES:-Sources/a.swift}" ;;
   *) echo "unexpected call: gh $*" >&2; exit 1 ;;
 esac
 GH
@@ -67,6 +68,16 @@ expect APPROVE "resolved thread" "$ok" "$good_checks" "$(threads 1 '{"isResolved
 expect REQUEST_CHANGES "open thread" "$ok" "$good_checks" "$(threads 1 '{"isResolved":false}')"
 expect REQUEST_CHANGES "threads that were not listed" "$ok" "$good_checks" "$(threads 101 '{"isResolved":true}')"
 expect NOTHING "new commit during the review" "$ok" "$good_checks" "$no_threads" def
+export FILES
+for FILES in '.github/workflows/x.yml\t' 'Sources/a.swift\t\n.claude/settings.json\t' 'docs/x.yml\t.github/workflows/x.yml'; do
+  expect REQUEST_CHANGES "protected file '$FILES'" "$ok"
+done
+FILES='docs/.github.md\t\nSources/claude/a.swift\t'
+expect APPROVE "similar names that are not protected" "$ok"
+FILES=$(printf 'Sources/%s.swift\\n' $(seq 3000))
+expect REQUEST_CHANGES "too many files to check" "$ok"
+unset FILES
+
 export GH_BROKEN=1
 expect NOTHING "GitHub cannot be reached" "$ok"
 unset GH_BROKEN
@@ -94,4 +105,7 @@ with:
 ref: ${{ github.event.repository.default_branch }}
 fetch-depth: 0
 persist-credentials: false' "$(grep -A4 'actions/checkout' "$tmp/review.yml" | sed 's/^ *- //')"
+grep -q '^  pull_request_target:$' "$here/../workflows/claude-approve.yml" || weak "can be rewritten by the pull request"
+grep -q '^  pull_request:$' "$here/../workflows/claude-approve.yml" && weak "also runs from the pull request's copy"
+grep -q '^    environment: approval$' "$tmp/review.yml" || weak "does not use the approval environment"
 echo "Approval test passed"
