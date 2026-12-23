@@ -251,6 +251,14 @@ final class TaskCoordinator: AssistantControlling {
         }
     }
 
+    /// Only short "open ..." commands: whatever was lost from the end, opening these does no harm. A long name is
+    /// more likely other words run into it.
+    func mayRunUnfinished(_ text: String) -> Bool {
+        let spoken = SpokenOpens.read(text)
+        return !spoken.opens.isEmpty && spoken.tail.isEmpty
+            && spoken.opens.allSatisfy { $0.name.split(separator: " ").count <= 3 }
+    }
+
     func voiceEnded(unsent text: String?) {
         guard let ended = listening else { return }
         listening = nil

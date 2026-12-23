@@ -21,6 +21,8 @@ final class Transcript {
     private var earlier = ""
     private var latest = ""
     private var latestTime: ContinuousClock.Instant?
+    /// Why the result is not final, if it is not.
+    private(set) var doubt: String?
     private var text: String { earlier.isEmpty ? latest : earlier + " " + latest }
     private var ending: SpokenText?
     private var waiter: CheckedContinuation<SpokenText, Never>?
@@ -33,6 +35,13 @@ final class Transcript {
         let lostWords = (newText ?? "").isEmpty && !text.isEmpty
         if let newText, !newText.isEmpty { take(newText, at: time) }
         guard isFinal || failed else { return .partial(text) }
+        if failed {
+            doubt = "speech recognition reported an error"
+        } else if lostWords {
+            doubt = "the ending came back empty"
+        } else if !earlier.isEmpty {
+            doubt = "speech recognition started the text again"
+        }
         end(isFinal: isFinal && !failed && !lostWords && earlier.isEmpty)
         return .ended
     }
@@ -81,6 +90,7 @@ final class Transcript {
         if let ending { return ending }
         let timer = Task {
             try? await Task.sleep(for: timeout)
+            if ending == nil, !Task.isCancelled { doubt = "no final answer in time" }
             end(isFinal: false)
         }
         defer { timer.cancel() }
@@ -218,6 +228,7 @@ private final class Recording {
 final class AppleSpeechRecognizer: SpeechRecognizing {
     private var recognizer: SFSpeechRecognizer?
     private var recording: Recording?
+    private(set) var doubt: String?
 
     var isOnDeviceSupported: Bool { onDeviceRecognizer() != nil }
 
@@ -240,6 +251,7 @@ final class AppleSpeechRecognizer: SpeechRecognizing {
         guard let current = recording else { return SpokenText(text: "", isFinal: false) }
         current.endAudio()
         let result = await current.transcript.result(timeout: .seconds(2))
+        doubt = current.transcript.doubt
         current.close()
         // A newer recording may have started while waiting; leave that one alone.
         if recording === current { recording = nil }

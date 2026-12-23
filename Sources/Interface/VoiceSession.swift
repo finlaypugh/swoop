@@ -37,6 +37,8 @@ protocol SpeechRecognizing: AnyObject {
     func start(onEvent: @escaping @MainActor @Sendable (SpeechEvent) -> Void) throws
     /// Stops the microphone at once, then returns the text.
     func finish() async -> SpokenText
+    /// Why the last text did not count as final, in a few words for the user. Holds none of what was said.
+    var doubt: String? { get }
     /// Stops the microphone and throws the audio away.
     func cancel()
 }
@@ -48,6 +50,10 @@ enum VoiceActivity: Equatable, Sendable {
     case listening(heard: String)
     /// The microphone is off and the last words are being worked out.
     case finishing
+}
+
+extension SpeechRecognizing {
+    var doubt: String? { nil }
 }
 
 /// The hold-to-talk state machine. The microphone is on only in `.listening`, which is only
@@ -115,6 +121,8 @@ final class VoiceSession {
     var onHeard: (String) -> Void = { _ in }
     /// The recording is over and nothing was sent. Holds the text left for the user to check, if any.
     var onDiscarded: (String?) -> Void = { _ in }
+    /// True when text that may be incomplete is harmless to send.
+    var mayRunUnfinished: (String) -> Bool = { _ in false }
 
     init(
         speech: SpeechRecognizing,
@@ -230,9 +238,10 @@ final class VoiceSession {
     /// Sends the text only if it is complete and the user ended the recording. True if it was sent.
     private func deliver(_ spoken: SpokenText, _ ending: Ending) -> Bool {
         let text = spoken.text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if ending == .released, spoken.isFinal, !text.isEmpty { return onTranscript(text) }
+        if ending == .released, !text.isEmpty, spoken.isFinal || mayRunUnfinished(text) { return onTranscript(text) }
         if !text.isEmpty { onUnfinishedText(text) }
-        onNotice(ending.notice(hasText: !text.isEmpty))
+        let why = ending == .released && !text.isEmpty ? speech.doubt.map { " (\($0))" } ?? "" : ""
+        onNotice(ending.notice(hasText: !text.isEmpty) + why)
         return false
     }
 }
