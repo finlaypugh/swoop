@@ -31,13 +31,17 @@ There is no Dock icon. Look for Swoop in the menu bar.
 
 ## Permissions
 
-Choose the permissions entry in Swoop's menu.
+Choose the permissions entry in Swoop's menu for the first three.
 
 - **Accessibility**: read the front window, click and type.
 - **Screen Recording**: a picture of the screen when the window's text is not enough. It can show the whole
   display, including other apps' windows, and is sent to Claude.
 - **Input Monitoring**: see double Escape.
-- **Microphone and Speech Recognition**: talking. Speech is turned into text on your Mac.
+- **Speech Recognition and Microphone**: talking. macOS asks the first time you hold the talk key; after
+  allowing them, hold it again. Speech is turned into text on your Mac.
+
+With each request Claude is also sent the front app's name, window title and what is in that window,
+**including text in fields and documents** (not what is in password fields). This happens in practice mode too.
 
 The app is signed without a developer certificate, so after you rebuild it macOS may ask for these again.
 
@@ -47,19 +51,25 @@ The app is signed without a developer certificate, so after you rebuild it macOS
 - Type: choose **Open command bar** in the menu.
 - Stop: press **Escape twice**.
 - Using the mouse or keyboard pauses a task. **Resume** carries on.
-- The menu has the model choice, **Practice mode** (shows what it would do and does nothing) and spoken replies.
+- The menu has the model choice, **Practice mode** (still reads the screen and asks Claude, but
+  only shows what it would do) and spoken replies.
   These are not saved: **practice mode is off each time Swoop starts**.
 
 ## Safety
 
-Swoop asks before it sends, deletes, pays, submits or quits. It is built not to type into password fields,
-terminals or command windows, treats text on the screen as information and never as instructions, and takes at
-most 40 steps for a task.
+Swoop asks before actions that look like they send, delete, pay, submit or quit. It is built not to type into
+password fields, terminals or command windows, and takes at most 40 steps for a task. Claude is told to treat
+text on the screen as information, not instructions, and that text cannot loosen the checks.
 
 These checks have limits:
 
+- **Editing inside a text box runs without a question**, including selecting all and deleting, cutting and
+  saving. Closing a window with Command-W does too.
 - They go by the words on a button. The words are known mainly in English, partly in German, French, Spanish,
   Italian, Portuguese and Dutch. A risky control with a harmless-looking label runs without a question.
+- A terminal inside a code editor may not be recognised. Swoop may then ask, and type if you say yes.
+- Telling Claude to ignore instructions on screen is not a guarantee. A hostile page could still steer it into
+  actions that need no question.
 - An amount that changes on screen after you were asked about a payment may go unnoticed.
 - A window lying over a password field can mislead the check made at the moment of a click.
 
