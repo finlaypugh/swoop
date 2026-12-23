@@ -88,7 +88,6 @@ final class FakeSpeech: SpeechRecognizing {
         isRecording = true
         event = onEvent
     }
-    var soFar: SpokenText { SpokenText(text: transcript, isFinal: isFinal) }
     func finish() async -> SpokenText {
         isRecording = false
         let result = SpokenText(text: transcript, isFinal: isFinal)

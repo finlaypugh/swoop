@@ -101,15 +101,17 @@ enum AppLocator {
         return onlyPartial(name, among: bundles())
     }
 
-    /// The app whose name holds these whole words, in this order. Nil when none does, and when apps with different
-    /// names do. The system's own helpers are left out.
+    /// The app whose name ends with these whole words, as "Google Chrome" does with "Chrome". Nil when none does, and
+    /// when apps with different names do. The system's own helpers are left out.
     private static func onlyPartial(_ name: String, among bundles: [String]) -> String? {
         let wanted = words(name)
-        guard !wanted.isEmpty else { return nil }
+        // Never an uninstaller or the like by a part of its name.
+        let unwanted: Set<String> = ["uninstall", "uninstaller", "installer", "remover", "updater"]
+        guard !wanted.isEmpty, unwanted.isDisjoint(with: wanted) else { return nil }
         let matches = bundles.filter { path in
             let all = words(fileName(path))
             guard !path.contains("/CoreServices/"), all.count > wanted.count else { return false }
-            return (0...(all.count - wanted.count)).contains { Array(all[$0..<($0 + wanted.count)]) == wanted }
+            return Array(all.suffix(wanted.count)) == wanted
         }
         guard Set(matches.map { fileName($0).lowercased() }).count == 1 else { return nil }
         return matches.first
@@ -297,7 +299,6 @@ struct WorkspaceApps: AppControlling {
         }
     }
 
-    @MainActor
     @MainActor
     private static func systemFrontBrowser() -> URL? {
         guard let app = NSWorkspace.shared.frontmostApplication, let bundleID = app.bundleIdentifier,

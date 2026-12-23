@@ -108,6 +108,17 @@ final class VoiceTests: XCTestCase {
         }
     }
 
+    func testWordsThatMeanHaltNeverStartANewTask() async {
+        for (word, calls) in [("Wait.", ["talkOver"]), ("never mind", ["talkOver", "stop"])] {
+            let rig = Rig()
+            rig.speech.transcript = word
+            rig.ui.show(status: .paused("example"))
+            await rig.hold()
+            await rig.letGo()
+            XCTAssertEqual(rig.delegate.calls, calls)
+        }
+    }
+
     func testTalkingStopsSpeech() async {
         let rig = Rig()
         await rig.hold()

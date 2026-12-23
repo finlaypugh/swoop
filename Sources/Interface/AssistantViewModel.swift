@@ -192,8 +192,11 @@ public final class AssistantViewModel {
         guard pendingConfirmation == nil else { return false }
         let words = text.lowercased().split { !$0.isLetter }.filter { $0 != "please" }.joined(separator: " ")
         switch words {
-        case "stop", "stop it", "stop that":
+        case "stop", "stop it", "stop that", "no stop", "cancel", "cancel that", "never mind", "nevermind":
             if canStop { stop() }
+        case "wait", "pause", "hold on", "um", "uh", "er":
+            // The task stays as it is, held by the talk key.
+            break
         case "continue", "resume":
             if canResume { resume() }
         default:

@@ -46,6 +46,8 @@ public final class InterfaceController: AssistantPresenting {
     private var isBarClosedForTask = false
     /// The talk key went down while a task was under way.
     private var isTalkingOver = false
+    /// The task is being held for the talk key, so its pause is not read out into the microphone.
+    private var isHoldingTask = false
     /// What to read out once the microphone is off.
     private var heldAnnouncements: [String] = []
 
@@ -179,7 +181,9 @@ public final class InterfaceController: AssistantPresenting {
         if isTalkingOver {
             // The last words are dropped, so that they cannot resume the task while the key is down.
             if model.isFinishing { voice.cancel() }
+            isHoldingTask = true
             delegate?.talkOver()
+            isHoldingTask = false
         }
         voice.press()
     }
@@ -251,7 +255,7 @@ public final class InterfaceController: AssistantPresenting {
             announce(text)
             if model.speaksReplies, !isMicrophoneBusy { speaker.speak(text) }
         case .paused:
-            announce(text)
+            if !isHoldingTask { announce(text) }
         case .idle, .listening, .thinking, .acting, .awaitingConfirmation:
             break
         }
