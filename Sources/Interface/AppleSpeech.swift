@@ -10,8 +10,7 @@ enum SpeechUpdate: Equatable, Sendable {
 
 /// The text of one recognition. A text counts as final only when Speech said so without an error.
 ///
-/// Speech may start its text again after a pause and drop the earlier words. Those are kept here, and the
-/// result is then never final, so the user checks it before it is sent.
+/// Speech may start its text again after a pause and drop the earlier words. Those are kept here and put in front.
 @MainActor
 final class Transcript {
     /// Longer without news than this counts as a pause.
@@ -33,7 +32,7 @@ final class Transcript {
         let lostWords = (newText ?? "").isEmpty && !text.isEmpty
         if let newText, !newText.isEmpty { take(newText, at: time) }
         guard isFinal || failed else { return .partial(text) }
-        end(isFinal: isFinal && !failed && !lostWords && earlier.isEmpty)
+        end(isFinal: isFinal && !failed && !lostWords)
         return .ended
     }
 
@@ -75,6 +74,9 @@ final class Transcript {
         waiter?.resume(returning: result)
         waiter = nil
     }
+
+    /// The text so far, or the result once recognition has ended.
+    var soFar: SpokenText { ending ?? SpokenText(text: text, isFinal: false) }
 
     /// The final text, or what has arrived after `timeout`, marked as not final. Call it once.
     func result(timeout: Duration) async -> SpokenText {
@@ -235,6 +237,8 @@ final class AppleSpeechRecognizer: SpeechRecognizing {
         try recording.start(with: recognizer)
         self.recording = recording
     }
+
+    var soFar: SpokenText { recording?.transcript.soFar ?? SpokenText(text: "", isFinal: false) }
 
     func finish() async -> SpokenText {
         guard let current = recording else { return SpokenText(text: "", isFinal: false) }

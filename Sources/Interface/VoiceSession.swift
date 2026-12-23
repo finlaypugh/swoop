@@ -35,6 +35,8 @@ protocol SpeechRecognizing: AnyObject {
     func requestPermission() async -> VoicePermission
     /// `onEvent` is called in the order things happened.
     func start(onEvent: @escaping @MainActor @Sendable (SpeechEvent) -> Void) throws
+    /// The text of this recording so far. Final when recognition ended by itself without losing anything.
+    var soFar: SpokenText { get }
     /// Stops the microphone at once, then returns the text.
     func finish() async -> SpokenText
     /// Stops the microphone and throws the audio away.
@@ -91,7 +93,16 @@ final class VoiceSession {
     static let nothingHeardNotice = "Swoop did not hear anything. Hold the key while you talk."
     static let alreadySentNotice = "Swoop is working on what you just said. Stop it before giving a new command."
 
+    /// Most times recognition is started again while the key stays down, so that a broken one cannot go round for ever.
+    static let maxRestarts = 10
+
     private(set) var state: State = .idle
+    /// Words from recognitions that ended by themselves while the key was held, and whether none may be missing.
+    private var carried = ""
+    private var isCarriedComplete = true
+    /// Counts the recognitions of one recording, so that an ended one is not heard from again.
+    private var segment = 0
+    private var restarts = 0
     /// The key went down again and has not come up since.
     private var isHeld = false
     /// Changes when a session is cancelled, so late results are ignored.
@@ -172,17 +183,9 @@ final class VoiceSession {
     }
 
     private func begin(_ current: Int) {
+        (carried, isCarriedComplete, restarts) = ("", true, 0)
         do {
-            try speech.start { [weak self] event in
-                guard let self, current == self.generation, self.state == .listening else { return }
-                switch event {
-                case .partial(let text):
-                    self.onActivity(.listening(heard: text))
-                    self.onHeard(text)
-                case .ended: self.end(.recognitionStopped)
-                case .deviceChanged: self.end(.deviceChanged)
-                }
-            }
+            try listen(current)
         } catch SpeechError.recognitionUnavailable {
             fail(Self.unavailableNotice)
             return
@@ -201,6 +204,56 @@ final class VoiceSession {
         }
     }
 
+    private func listen(_ current: Int) throws {
+        segment += 1
+        let part = segment
+        try speech.start { [weak self] event in
+            guard let self, current == self.generation, part == self.segment, self.state == .listening else { return }
+            switch event {
+            case .partial(let text):
+                let words = self.joined(text)
+                self.onActivity(.listening(heard: words))
+                self.onHeard(words)
+            case .ended:
+                if self.isHeld, self.restarts < Self.maxRestarts {
+                    self.restart(current)
+                } else {
+                    self.end(.recognitionStopped)
+                }
+            case .deviceChanged: self.end(.deviceChanged)
+            }
+        }
+    }
+
+    /// Keeps what was heard and listens again, because the key is still down.
+    private func restart(_ current: Int) {
+        restarts += 1
+        let spoken = speech.soFar
+        let words = spoken.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !words.isEmpty {
+            carried = joined(words)
+            if !spoken.isFinal { isCarriedComplete = false }
+        }
+        do {
+            try listen(current)
+        } catch {
+            // What was heard is already kept, and the failed start has thrown the old text away.
+            end(.recognitionStopped)
+        }
+    }
+
+    /// The new words after the ones carried over.
+    private func joined(_ text: String) -> String {
+        [carried, text].filter { !$0.isEmpty }.joined(separator: " ")
+    }
+
+    /// The whole recording. A last part with no words in it takes nothing from what was carried over.
+    private func whole(_ last: SpokenText) -> SpokenText {
+        guard !carried.isEmpty else { return last }
+        let words = last.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return SpokenText(text: joined(words), isFinal: isCarriedComplete && (words.isEmpty || last.isFinal))
+    }
+
     private func end(_ ending: Ending) {
         // Only a new press may start another recording.
         isHeld = false
@@ -211,8 +264,9 @@ final class VoiceSession {
         let current = generation
         onActivity(.finishing)
         work = Task {
-            let spoken = await speech.finish()
+            let last = await speech.finish()
             guard current == generation else { return }
+            let spoken = whole(last)
             state = .idle
             onActivity(.off)
             // Read first, because sending a command cancels voice, which forgets the key.

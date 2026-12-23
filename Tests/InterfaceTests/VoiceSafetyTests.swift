@@ -35,11 +35,32 @@ final class VoiceSafetyTests: XCTestCase {
         XCTAssertEqual(rig.model.draft, "open the example")
     }
 
-    func testRecognitionThatStopsByItselfTurnsTheMicrophoneOff() async {
-        for (event, notice) in [
-            (SpeechEvent.ended, VoiceSession.stoppedNotice),
-            (.deviceChanged, VoiceSession.deviceNotice),
-        ] {
+    func testRecognitionThatEndsWhileTheKeyIsHeldStartsAgain() async {
+        let rig = Rig()
+        rig.speech.transcript = "open the example app"
+        await rig.hold()
+        rig.speech.event?(.ended)
+        XCTAssertEqual(rig.speech.starts, 2)
+        XCTAssertTrue(rig.model.isListening)
+        rig.speech.transcript = "and scroll down"
+        await rig.letGo()
+        XCTAssertEqual(rig.delegate.calls, ["submit open the example app and scroll down"])
+    }
+
+    func testWordsLostBeforeARestartAreNeverSent() async {
+        let rig = Rig()
+        rig.speech.isFinal = false
+        await rig.hold()
+        rig.speech.event?(.ended)
+        rig.speech.isFinal = true
+        rig.speech.transcript = ""
+        await rig.letGo()
+        XCTAssertEqual(rig.delegate.calls, [])
+        XCTAssertEqual(rig.model.draft, "open the example app")
+    }
+
+    func testADeviceChangeTurnsTheMicrophoneOff() async {
+        for (event, notice) in [(SpeechEvent.deviceChanged, VoiceSession.deviceNotice)] {
             let rig = Rig()
             await rig.hold()
             rig.speech.event?(event)
@@ -212,7 +233,7 @@ final class VoiceSafetyTests: XCTestCase {
 
     // MARK: Apple Speech, without a microphone
 
-    func testWordsDroppedAfterAPauseAreKeptAndNotFinal() async {
+    func testWordsDroppedAfterAPauseAreKeptAndSent() async {
         for (before, after) in [("don't delete the drafts", "archive them"), ("don't", "delete the drafts")] {
             let transcript = Transcript()
             let start = ContinuousClock.now
@@ -223,7 +244,7 @@ final class VoiceSafetyTests: XCTestCase {
             XCTAssertEqual(event, .partial(before + " " + after))
             _ = transcript.apply(.recognised(text: after, isFinal: true, failed: false), at: start + .seconds(4))
             let result = await transcript.result(timeout: .milliseconds(10))
-            XCTAssertEqual(result, SpokenText(text: before + " " + after, isFinal: false))
+            XCTAssertEqual(result, SpokenText(text: before + " " + after, isFinal: true))
         }
     }
 
