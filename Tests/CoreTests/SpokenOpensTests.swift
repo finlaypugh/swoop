@@ -42,6 +42,18 @@ final class SpokenOpensTests: XCTestCase {
         XCTAssertNil(SpokenOpens.read("open Notes").rest(without: done))
     }
 
+    func testAChainIsNothingButOpens() {
+        for text in ["open Chrome and Spotify", "open Chrome and open Spotify", "Open Chrome, Spotify.",
+                     "please open Chrome then Spotify please", "open Chrome. Open Spotify."] {
+            XCTAssertEqual(OpenChain.read(text)?.map(\.name), ["Chrome", "Spotify"], text)
+        }
+        XCTAssertEqual(OpenChain.read("open Chrome and YouTube")?.last?.action, .openSite(.youtube))
+        for text in ["open Chrome", "open Chrome and", "open Chrome and scroll down", "open Chrome. Spotify",
+                     "open Chrome and send the email", "open Chrome and quit Music", "Chrome and Spotify"] {
+            XCTAssertNil(OpenChain.read(text), text)
+        }
+    }
+
     func testTheGoogleWebsiteDoesNotStandForGoogleChrome() {
         let done = SpokenOpens.read("open Google").opens
         XCTAssertNil(SpokenOpens.read("open Google Chrome").rest(without: done))

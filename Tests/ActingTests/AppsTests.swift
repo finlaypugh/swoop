@@ -217,6 +217,14 @@ final class AppNameTests: XCTestCase {
         XCTAssertEqual(find("Chrome", among: ["Chrome", "Google Chrome"]), "/apps/Chrome.app")
     }
 
+    func testAPartOfANameCanBeLeftOut() {
+        let listing: (String) -> [String]? = { $0 == "/apps" ? ["Activity Monitor.app", "Google Chrome.app"] : nil }
+        XCTAssertNil(AppLocator.find("Monitor", in: ["/apps"], allowsPartial: false, listing: listing))
+        XCTAssertEqual(
+            AppLocator.find("Chrome", in: ["/apps"], allowsPartial: false, listing: listing),
+            "/apps/Google Chrome.app")
+    }
+
     func testAnUnclearOrPartWordNameOpensNothing() {
         XCTAssertNil(find("Player", among: ["First Player", "Second Player"]))
         XCTAssertNil(find("Chrom", among: ["Google Chrome"]))

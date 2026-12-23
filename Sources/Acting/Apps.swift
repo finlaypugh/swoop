@@ -25,6 +25,15 @@ extension AppControlling {
     }
 }
 
+/// What is installed, for telling an app's name from other words.
+public enum InstalledApps {
+    /// Whether there is an app of this name, or one that a known alias stands for. A part of a name does not count.
+    public static func has(_ name: String) async -> Bool {
+        guard let clean = AppLocator.cleanName(name) else { return false }
+        return (try? await AppLocator.locate(clean, allowsPartial: false)) != nil
+    }
+}
+
 /// Finds an app bundle by name in the usual folders.
 enum AppLocator {
     static var standardDirectories: [String] {
@@ -71,6 +80,7 @@ enum AppLocator {
         _ name: String, in directories: [String],
         exists: (String) -> Bool = { _ in false },
         displayName: (String) -> String? = { _ in nil },
+        allowsPartial: Bool = true,
         listing: (String) -> [String]?
     ) -> String? {
         var listed: [String]?
@@ -98,7 +108,7 @@ enum AppLocator {
                 ?? bundles().first { path in displayName(path).map { isSame(withoutSuffix($0), wanted) } ?? false }
             if let exact { return exact }
         }
-        return onlyPartial(name, among: bundles())
+        return allowsPartial ? onlyPartial(name, among: bundles()) : nil
     }
 
     /// The app whose name ends with these whole words, as "Google Chrome" does with "Chrome". Nil when none does, and
@@ -128,12 +138,13 @@ enum AppLocator {
     private static func isBundle(_ item: String) -> Bool { item.lowercased().hasSuffix(".app") }
 
     /// Searches the real disk.
-    static func locate(_ name: String) async throws -> String? {
+    static func locate(_ name: String, allowsPartial: Bool = true) async throws -> String? {
         let files = FileManager.default
         let found = find(
             name, in: standardDirectories,
             exists: { files.fileExists(atPath: $0) },
             displayName: { files.displayName(atPath: $0) },
+            allowsPartial: allowsPartial,
             listing: { try? files.contentsOfDirectory(atPath: $0) })
         if let found { return found }
         for directory in standardDirectories where files.fileExists(atPath: directory) {

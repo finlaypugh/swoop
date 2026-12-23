@@ -122,6 +122,15 @@ final class TaskCoordinator: AssistantControlling {
         case over
     }
 
+    /// How an action that needs no model ended.
+    private enum Simple {
+        case done
+        /// Nothing was opened, and the model may find another way.
+        case forTheModel
+        /// The task is over.
+        case over
+    }
+
     private weak var presenter: (any AssistantPresenting)?
     private let screen: any ScreenReading
     private let model: any AssistantModel
@@ -131,6 +140,7 @@ final class TaskCoordinator: AssistantControlling {
     private let asksLess: Bool
     private let settle: @Sendable () async -> Void
     private let waitForPause: @Sendable (Duration) async throws -> Void
+    private let isInstalled: @Sendable (String) async -> Bool
 
     private var listening: Listening?
     /// A recording whose text was left for the user to check, so that sending it opens nothing twice.
@@ -152,7 +162,8 @@ final class TaskCoordinator: AssistantControlling {
         holdKeyModifiers: Set<KeyModifier>,
         asksLess: Bool = false,
         settle: @escaping @Sendable () async -> Void = { try? await Task.sleep(for: .milliseconds(300)) },
-        waitForPause: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
+        waitForPause: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
+        isInstalled: @escaping @Sendable (String) async -> Bool = { _ in false }
     ) {
         self.presenter = presenter
         self.screen = screen
@@ -163,6 +174,7 @@ final class TaskCoordinator: AssistantControlling {
         self.asksLess = asksLess
         self.settle = settle
         self.waitForPause = waitForPause
+        self.isInstalled = isInstalled
     }
 
     var isRunning: Bool { current != nil }
@@ -324,19 +336,41 @@ final class TaskCoordinator: AssistantControlling {
 
     /// Takes what was already opened out of the task. False when that leaves nothing to do.
     private func leaveOutEarly(_ run: Run) -> Bool {
-        guard let early = run.early else { return true }
-        // What was only practised was not done, if this task is real.
-        let done = early.done.filter { run.practice || !$0.practised }.map { $0.open }
+        let done = openedEarly(run)
         guard let rest = SpokenOpens.read(run.request).rest(without: done) else { return true }
+        record(done, run)
+        run.note = Self.openedNote(run.request, done)
+        run.request = rest
+        return !rest.isEmpty
+    }
+
+    private func openedEarly(_ run: Run) -> [SpokenOpen] {
+        // What was only practised was not done, if this task is real.
+        (run.early?.done ?? []).filter { run.practice || !$0.practised }.map { $0.open }
+    }
+
+    /// Counts what was opened while the user spoke as part of the task.
+    private func record(_ done: [SpokenOpen], _ run: Run) {
         for open in done {
             run.steps.append(TaskStep(open.action))
             if run.practice { run.practised.append("Open \(open.name)") }
         }
+    }
+
+    private static func openedNote(_ request: String, _ done: [SpokenOpen]) -> String {
         let names = done.map(\.name).joined(separator: ", ")
-        run.note = " (Note from Swoop: the whole request was \"\(run.request)\". Already opened: \(names). "
+        return " (Note from Swoop: the whole request was \"\(request)\". Already opened: \(names). "
             + "Do not open that again; do only the rest.)"
-        run.request = rest
-        return !rest.isEmpty
+    }
+
+    /// The things to open when the request is nothing but those and every app among them is installed.
+    private func openChain(_ request: String) async -> [SpokenOpen]? {
+        guard let opens = OpenChain.read(request) else { return nil }
+        for open in opens {
+            guard case .openApp(let name) = open.action else { continue }
+            guard await isInstalled(name) else { return nil }
+        }
+        return opens
     }
 
     func confirm(_ id: UUID, approved: Bool) {
@@ -501,7 +535,23 @@ final class TaskCoordinator: AssistantControlling {
             await chain.value
             guard isAlive(run) else { return }
         }
-        guard leaveOutEarly(run) else {
+        // After an app that never came to the front, the model has to look before the rest is done.
+        let isOutOfFront = run.early?.isOutOfFront == true
+        var chain: [SpokenOpen]?
+        if !isOutOfFront {
+            chain = await openChain(run.request)
+            guard isAlive(run) else { return }
+        }
+        if let opens = chain {
+            let done = openedEarly(run)
+            record(done, run)
+            let left = opens.filter { open in !done.contains { $0.isSame(as: open) } }
+            chain = left
+            if left.isEmpty {
+                finish(run, "Done.")
+                return
+            }
+        } else if !leaveOutEarly(run) {
             finish(run, "Done.")
             return
         }
@@ -513,8 +563,11 @@ final class TaskCoordinator: AssistantControlling {
                 return
             }
         }
-        if run.early?.isOutOfFront != true, let action = InstantCommands.action(for: run.request),
-           await instant(action, run) { return }
+        if let chain {
+            if await openEach(chain, run) { return }
+        } else if !isOutOfFront, let action = InstantCommands.action(for: run.request), await instant(action, run) {
+            return
+        }
         guard isAlive(run) else { return }
         await model.newTask()
         guard isAlive(run) else { return }
@@ -843,11 +896,42 @@ final class TaskCoordinator: AssistantControlling {
 
     /// Carries out a simple request. False when the model should have it after all.
     private func instant(_ action: Action, _ run: Run) async -> Bool {
+        switch await carryOut(action, run) {
+        case .done: finish(run, "Done.")
+        case .forTheModel: return false
+        case .over: break
+        }
+        return true
+    }
+
+    /// Opens one thing after another, each as a step of its own. False when the model should have what is left.
+    private func openEach(_ opens: [SpokenOpen], _ run: Run) async -> Bool {
+        for (index, open) in opens.enumerated() {
+            switch await carryOut(open.action, run) {
+            case .done:
+                continue
+            case .over:
+                return true
+            case .forTheModel:
+                let done = openedEarly(run) + opens[..<index]
+                if !done.isEmpty {
+                    run.note = Self.openedNote(run.request, done)
+                    run.request = opens[index...].map { "open " + $0.name }.joined(separator: " and ")
+                }
+                return false
+            }
+        }
+        finish(run, "Done.")
+        return true
+    }
+
+    /// One action that needs no model: looked at, checked by the gate, asked about if need be, then done.
+    private func carryOut(_ action: Action, _ run: Run) async -> Simple {
         let now = await look(for: action)
-        guard isAlive(run) else { return true }
+        guard isAlive(run) else { return .over }
         if run.isPaused {
-            guard await wait(run) else { return true }
-            return await instant(action, run)
+            guard await wait(run) else { return .over }
+            return await carryOut(action, run)
         }
         let outcome: Outcome
         switch run.gate.check(instant: action, now: now) {
@@ -862,19 +946,19 @@ final class TaskCoordinator: AssistantControlling {
             }
         case .refused(let reason):
             end(run, with: .failed(reason))
-            return true
+            return .over
         case .budgetExhausted, .notAnAction:
             end(run, with: .failed("Swoop could not do that."))
-            return true
+            return .over
         }
-        guard isAlive(run) else { return true }
+        guard isAlive(run) else { return .over }
         switch outcome {
         case .carryOn:
-            finish(run, "Done.")
+            return .done
         case .failure(_, let message):
             // "open Gmail" may name no app; the model can find another way.
             switch action {
-            case .openApp, .openSite: return false
+            case .openApp, .openSite: return .forTheModel
             default: break
             }
             end(run, with: .failed(message))
@@ -883,7 +967,7 @@ final class TaskCoordinator: AssistantControlling {
         case .over:
             break
         }
-        return true
+        return .over
     }
 
     // MARK: Words
