@@ -12,10 +12,10 @@ Declared in Package.swift. Everything depends on Sources/Shared (the contract).
 - Design: SwiftUI and AppKit building blocks (colours, buttons, floating panel, confirmation card).
 - Seeing: reads the screen (Accessibility tree, screenshots).
 - Acting: mouse, keyboard and app control, stop and practice controls.
-- Core: safety checks and task control. Still a stub: PR 7 is open.
-- Brain: link to the `claude` program. Still a stub: PR 6 is open.
-- Interface: the user-facing views. Still a stub: PR 8 is open.
-- App (Sources/App): entry point. Full assembly is PR 9, still open.
+- Core: safety checks and task control.
+- Brain: link to the `claude` program.
+- Interface: the user-facing views.
+- App (Sources/App): entry point and assembly.
 
 ## Build and test
 - Scripts are in .github/scripts. CI runs them on a Mac: build.sh, test.sh, coverage.sh, safety-tests.sh, smoke.sh.
@@ -38,7 +38,7 @@ Declared in Package.swift. Everything depends on Sources/Shared (the contract).
 - Run `bash .github/scripts/scan.sh` before every push.
 
 ## Repository rules
-- Main needs a PR, an approval and both checks: "Secret scan" and "Build, test, package".
+- Main needs a PR, an approval and passing checks. CI runs "Secret scan" and "Build, test, package".
 - Never edit .github, Package.swift, Sources/Shared or another module's folder unless the owner asks.
 - Never push empty commits. Never force-push or amend pushed commits.
 - Commit messages end with `Co-Authored-By: Claude <noreply@anthropic.com>`.
