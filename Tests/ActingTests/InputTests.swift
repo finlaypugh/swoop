@@ -162,6 +162,45 @@ final class InputTests: XCTestCase {
         XCTAssertEqual(rig.poster.events, [.mouseMoved(to: point)])
     }
 
+    func testNoClickOnAWindowOfSwoopThatOpensWhileThePlaceIsRead() async {
+        for button in [MouseButton.left, .right] {
+            let rig = Rig()
+            let surroundings = OSAllocatedUnfairLock<FakeSurroundings?>(initialState: rig.surroundings)
+            // Two questions about Swoop's own windows come first, then the place.
+            rig.surroundings.setHook { if $0 == 3 { surroundings.withLock { $0 }?.setOwn(true) } }
+            await assertThrows(.ownWindow, rig, .click(at: point, button: button, count: 1))
+            XCTAssertEqual(rig.poster.events, [.mouseMoved(to: point)])
+        }
+    }
+
+    func testAStopDuringTheQuestionAfterThePlacePreventsTheClick() async {
+        let gate = openGate()
+        let rig = Rig(gate: gate)
+        rig.surroundings.setHook { if $0 == 4 { gate.stop() } }
+        await assertThrows(.stopped, rig, .click(at: point, button: .left, count: 1))
+        XCTAssertEqual(rig.poster.events, [.mouseMoved(to: point)])
+    }
+
+    func testThePlaceIsNeverAskedOfSwoop() {
+        let frame = CGRect(x: 0, y: 0, width: 100, height: 100)
+        let marker = ScreenWindow(number: 1, processID: 7, layer: 25, frame: frame)
+        let other = ScreenWindow(number: 2, processID: 8, layer: 0, frame: frame)
+        func asked(_ windows: [ScreenWindow]?) -> [Int32] {
+            var asked: [Int32] = []
+            let hit: Int32? = ClickPlace.frontHit(
+                at: CGPoint(x: 10, y: 20), except: 7, windows: windows, display: nil,
+                ask: {
+                    asked.append($0)
+                    return $0
+                })
+            XCTAssertEqual(hit, asked.first)
+            return asked
+        }
+        XCTAssertEqual(asked([marker, other]), [8])
+        XCTAssertEqual(asked([marker]), [])
+        XCTAssertEqual(asked(nil), [])
+    }
+
     func testWhatCountsAsAPasswordField() {
         /// Elements are numbers, and each lies inside the next one.
         func judge(secure: Int?, unreadable: Int? = nil, last: Int, isCutOff: Bool = false) -> ClickPlace {
