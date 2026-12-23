@@ -54,8 +54,12 @@ cat > dist/Swoop.app/Contents/Info.plist <<'PLIST'
 </plist>
 PLIST
 
-# Ad-hoc signing: there is no developer certificate. The app's identity changes with every build, so after an update macOS
-# may ask for Accessibility, Screen Recording and Microphone again. The setup guide must say so.
-codesign --force --sign - dist/Swoop.app
+# With a certificate from scripts/make-certificate.sh the app keeps its identity, and so its permissions, across builds.
+# Without one it is signed ad hoc, and after an update macOS may ask for the permissions again.
+identity="-"
+if security find-identity -v -p codesigning 2>/dev/null | grep -q '"Swoop Local Signing"'; then
+    identity="Swoop Local Signing"
+fi
+codesign --force --sign "$identity" dist/Swoop.app
 codesign --verify --strict --verbose=2 dist/Swoop.app
 echo "Built dist/Swoop.app"
