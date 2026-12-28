@@ -51,10 +51,11 @@ final class Transcript {
     }
 
     /// Carries on after a change of microphone. False once there are words, because the ones that follow could then
-    /// read as if nothing were missing between them.
-    func startAgain() -> Bool {
+    /// read as if nothing were missing between them. Before the user was told that Swoop is listening, nothing counts
+    /// as lost.
+    func startAgain(isListening: Bool) -> Bool {
         guard ending == nil, text.isEmpty else { return false }
-        hasLostStart = true
+        if isListening { hasLostStart = true }
         return true
     }
 
@@ -147,12 +148,18 @@ private final class Recording {
     /// A headset can change the audio format just after its microphone comes on, which stops the engine.
     private static let mostRestarts = 5
     private static let restartDelay = Duration.milliseconds(300)
+    /// How long the engine must run without a change. A headset's change comes about 100 ms after the start.
+    private static let steadyTime = Duration.milliseconds(300)
 
     let transcript = Transcript()
     private var request = AppleSpeechRecognizer.makeRequest()
     private var recognizer: SFSpeechRecognizer?
     private var restarts = 0
     private var restart: Task<Void, Never>?
+    /// The user has been told that Swoop is listening.
+    private var isSteady = false
+    /// Closed, or ended by itself.
+    private var isOver = false
     private let onEvent: @MainActor @Sendable (SpeechEvent) -> Void
     private var engine: AVAudioEngine?
     private var task: SFSpeechRecognitionTask?
@@ -191,6 +198,20 @@ private final class Recording {
         task = Self.recognise(request, with: recognizer, into: sink)
     }
 
+    func waitUntilSteady() async throws {
+        // Every restart takes at most two looks, so this ends.
+        for _ in 0..<(2 * Self.mostRestarts + 4) {
+            let before = restarts
+            try await Task.sleep(for: Self.steadyTime)
+            if isOver { break }
+            if restart == nil, restarts == before, engine?.isRunning == true {
+                isSteady = true
+                return
+            }
+        }
+        throw SpeechError.noMicrophone
+    }
+
     func endAudio() {
         // Between two attempts there is nothing to wait for.
         if restart != nil { transcript.end(isFinal: false) }
@@ -200,6 +221,7 @@ private final class Recording {
     }
 
     func close() {
+        isOver = true
         restart?.cancel()
         stopMicrophone()
         task?.cancel()
@@ -215,12 +237,21 @@ private final class Recording {
         if update == .deviceChanged {
             // The engine stops itself when a change matters.
             if engine?.isRunning ?? true { return }
-            if restarts < Self.mostRestarts, transcript.startAgain() {
+            if restarts < Self.mostRestarts, transcript.startAgain(isListening: isSteady) {
                 startOver()
                 return
             }
         }
-        if let event = transcript.apply(update) { onEvent(event) }
+        report(update)
+    }
+
+    private func report(_ update: SpeechUpdate) {
+        guard let event = transcript.apply(update) else { return }
+        switch event {
+        case .partial: break
+        case .ended, .deviceChanged: isOver = true
+        }
+        onEvent(event)
     }
 
     private func startOver() {
@@ -238,7 +269,7 @@ private final class Recording {
             do {
                 try self.start(with: recognizer)
             } catch {
-                if let event = self.transcript.apply(.deviceChanged) { self.onEvent(event) }
+                self.report(.deviceChanged)
             }
         }
     }
@@ -302,6 +333,11 @@ final class AppleSpeechRecognizer: SpeechRecognizing {
         let recording = Recording(onEvent: onEvent)
         try recording.start(with: recognizer)
         self.recording = recording
+    }
+
+    func waitUntilSteady() async throws {
+        guard let recording else { throw SpeechError.noMicrophone }
+        try await recording.waitUntilSteady()
     }
 
     func finish(hurryIf isEnough: @escaping @MainActor @Sendable (String) -> Bool) async -> SpokenText {

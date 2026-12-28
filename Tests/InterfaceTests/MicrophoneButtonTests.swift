@@ -316,7 +316,7 @@ final class MicrophoneButtonTests: XCTestCase {
     }
 
     func testStopListeningAfterAPauseNeedsNoAnd() async {
-        for (pause, isOff) in [(Duration.seconds(2), true), (.milliseconds(200), false)] {
+        for (pause, isOff) in [(Duration.seconds(2), true), (Duration.milliseconds(200), false)] {
             let speech = FakeSpeech()
             speech.transcript = "open Chrome stop listening"
             var time = ContinuousClock.now
@@ -366,6 +366,120 @@ final class MicrophoneButtonTests: XCTestCase {
         XCTAssertEqual(unfinished, [speech.transcript])
     }
 
+    func testSayingStopListeningAndClickingSendsOnlyTheRest() async {
+        for (words, calls) in [
+            ("open Chrome and stop listening", ["submit open Chrome"]), ("stop listening", [String]()),
+            ("tell Sam to stop listening", ["submit tell Sam to stop listening"]),
+            ("tell Sam I am late and stop listening", ["submit tell Sam I am late and stop listening"]),
+        ] {
+            let rig = Rig()
+            rig.speech.transcript = words
+            await click(rig)
+            await click(rig)
+            XCTAssertEqual(rig.delegate.calls, calls, words)
+            XCTAssertEqual(rig.model.draft, "", words)
+            XCTAssertNil(rig.model.notice, words)
+        }
+    }
+
+    func testTheTalkKeySendsStopListeningAsItIs() async {
+        let rig = Rig()
+        rig.speech.transcript = "open Chrome and stop listening"
+        await rig.hold()
+        await rig.letGo()
+        XCTAssertEqual(rig.delegate.calls, ["submit open Chrome and stop listening"])
+    }
+
+    func testAClickJustAfterStopListeningDoesNotTurnItOnAgain() async {
+        for status in [AssistantStatus.idle, .paused("you moved the mouse")] {
+            let rig = Rig()
+            rig.speech.pausesFinish = true
+            rig.speech.transcript = "stop listening"
+            rig.ui.show(status: status)
+            await click(rig)
+            rig.speech.partial("stop listening")
+            let isFinishing = await until { rig.speech.isFinishing }
+            XCTAssertTrue(isFinishing)
+            rig.model.toggleMicrophone()
+            let finishing = rig.ui.voiceWork
+            rig.speech.completeFinish()
+            await finishing?.value
+            await rig.ui.voiceWork?.value
+            XCTAssertEqual(rig.speech.starts, 1)
+            XCTAssertFalse(rig.model.isListening)
+            await click(rig)
+            XCTAssertTrue(rig.model.isListening, "a later click works")
+        }
+    }
+
+    // MARK: Coming on
+
+    func testListeningIsShownOnlyOnceTheMicrophoneIsSteady() async {
+        let rig = Rig()
+        rig.speech.pausesSteady = true
+        rig.model.toggleMicrophone()
+        let isSettling = await until { rig.speech.isSettling }
+        XCTAssertTrue(isSettling)
+        XCTAssertFalse(rig.model.isListening)
+        rig.speech.becomeSteady()
+        await rig.ui.voiceWork?.value
+        XCTAssertTrue(rig.model.isListening)
+        XCTAssertEqual(rig.speech.starts, 1)
+    }
+
+    func testAClickBeforeTheMicrophoneIsSteadyCancels() async {
+        let rig = Rig()
+        rig.speech.pausesSteady = true
+        rig.model.toggleMicrophone()
+        _ = await until { rig.speech.isSettling }
+        rig.model.toggleMicrophone()
+        XCTAssertFalse(rig.speech.isRecording)
+        rig.speech.becomeSteady()
+        await rig.ui.voiceWork?.value
+        XCTAssertFalse(rig.model.isListening)
+        XCTAssertEqual(rig.delegate.calls, [])
+        XCTAssertNil(rig.model.notice)
+    }
+
+    func testAMicrophoneThatNeverSettlesIsTurnedOff() async {
+        let rig = Rig()
+        rig.speech.failsToSettle = true
+        await click(rig)
+        XCTAssertFalse(rig.speech.isRecording)
+        XCTAssertFalse(rig.model.isListening)
+        XCTAssertEqual(rig.model.notice, VoiceSession.failedNotice)
+    }
+
+    // MARK: Locking the screen
+
+    /// With a made-up name, so that no other app takes the screen to be locked.
+    func testALockIsHeardUntilStopped() async {
+        let name = "swoop.example.lock"
+        var locks = 0
+        let watcher = LockWatcher(names: [name]) { locks += 1 }
+        let center = DistributedNotificationCenter.default()
+        center.postNotificationName(Notification.Name(name), object: nil, userInfo: nil, deliverImmediately: true)
+        let isHeard = await until { locks == 1 }
+        XCTAssertTrue(isHeard)
+        watcher.stop()
+        center.postNotificationName(Notification.Name(name), object: nil, userInfo: nil, deliverImmediately: true)
+        try? await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(locks, 1)
+        XCTAssertEqual(LockWatcher.lockNames, ["com.apple.screenIsLocked", "com.apple.screensaver.didstart"])
+    }
+
+    func testLockingTheScreenThrowsTheRecordingAway() async {
+        let rig = Rig()
+        rig.ui.start()
+        await click(rig)
+        rig.ui.lockWatcher?.locked(Notification(name: Notification.Name("com.apple.screenIsLocked")))
+        XCTAssertFalse(rig.speech.isRecording)
+        XCTAssertFalse(rig.model.isListening)
+        XCTAssertEqual(rig.delegate.calls, [])
+        rig.ui.shutdown()
+        XCTAssertNil(rig.ui.lockWatcher)
+    }
+
     // MARK: Signs, clicks and the device
 
     func testOnlyTheLastAnnouncementsAreKept() async {
@@ -400,14 +514,22 @@ final class MicrophoneButtonTests: XCTestCase {
 
     func testAMicrophoneThatChangedAtTheStartNeverGivesAFinalText() async {
         let transcript = Transcript()
-        XCTAssertTrue(transcript.startAgain())
+        XCTAssertTrue(transcript.startAgain(isListening: true))
         XCTAssertEqual(
             transcript.apply(.recognised(text: "delete the drafts", isFinal: false, failed: false)),
             .partial("delete the drafts"))
-        XCTAssertFalse(transcript.startAgain(), "words were heard, so what is missing could change them")
+        XCTAssertFalse(transcript.startAgain(isListening: true), "words were heard, so what is missing could change them")
         _ = transcript.apply(.recognised(text: "delete the drafts", isFinal: true, failed: false))
         let result = await transcript.result(timeout: .milliseconds(10))
         XCTAssertEqual(result, SpokenText(text: "delete the drafts", isFinal: false))
         XCTAssertNotNil(transcript.doubt)
+    }
+
+    func testAMicrophoneThatChangedBeforeListeningWasShownLosesNothing() async {
+        let transcript = Transcript()
+        XCTAssertTrue(transcript.startAgain(isListening: false))
+        _ = transcript.apply(.recognised(text: "open the example app", isFinal: true, failed: false))
+        let result = await transcript.result(timeout: .milliseconds(10))
+        XCTAssertEqual(result, SpokenText(text: "open the example app", isFinal: true))
     }
 }

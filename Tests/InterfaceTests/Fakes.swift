@@ -66,6 +66,8 @@ final class FakeSpeech: SpeechRecognizing {
     var isFinal = true
     var pausesPermission = false
     var pausesFinish = false
+    var pausesSteady = false
+    var failsToSettle = false
     var permissionRequests = 0
     var starts = 0
     var cancels = 0
@@ -73,9 +75,11 @@ final class FakeSpeech: SpeechRecognizing {
     private(set) var event: (@MainActor @Sendable (SpeechEvent) -> Void)?
     private var permissionWaiter: CheckedContinuation<Void, Never>?
     private var finishWaiter: CheckedContinuation<Void, Never>?
+    private var steadyWaiter: CheckedContinuation<Void, Never>?
 
     var isAskingPermission: Bool { permissionWaiter != nil }
     var isFinishing: Bool { finishWaiter != nil }
+    var isSettling: Bool { steadyWaiter != nil }
 
     func requestPermission() async -> VoicePermission {
         permissionRequests += 1
@@ -87,6 +91,14 @@ final class FakeSpeech: SpeechRecognizing {
         starts += 1
         isRecording = true
         event = onEvent
+    }
+    func waitUntilSteady() async throws {
+        if pausesSteady { await withCheckedContinuation { steadyWaiter = $0 } }
+        if failsToSettle { throw SpeechError.noMicrophone }
+    }
+    func becomeSteady() {
+        steadyWaiter?.resume()
+        steadyWaiter = nil
     }
     /// Whether the last finish would have been hurried for the words it gave.
     private(set) var wasHurried = false

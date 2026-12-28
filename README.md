@@ -60,7 +60,7 @@ Without the certificate from the install steps, macOS may ask for these again af
 - Or click the **microphone** in the command bar, speak, and click it again. It is filled while the microphone is on,
   and the menu bar shows a microphone too. Saying "stop listening" at the end, or after "and" or a pause, does the same
   as the second click. The microphone also goes off after 30 seconds without words, or after a minute in all; what you
-  said is then put in the text field and not sent.
+  said is then put in the text field and not sent. Locking the screen turns it off and drops what you said.
 - While you are still talking, Swoop already acts on a leading "open ..." for an app, or for YouTube, Google,
   Gmail, Google Maps or Google Calendar, for example "open Chrome and open YouTube". Everything else waits until
   you let go or click again.
