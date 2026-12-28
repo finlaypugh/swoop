@@ -4,10 +4,12 @@ import SwoopShared
 /// Simple requests that need no model. The result still goes through `StepGate` like any other action.
 public enum InstantCommands {
     static let scrollAmount = 3
+    /// Other ways to ask for an app or a website to be brought to the front.
+    static let reachVerbs = ["switch over to", "switch to", "go to", "bring up"]
 
     /// The action the user asked for, or nil when the request is not one simple thing Swoop is sure about.
-    /// "open Gmail" gives an app to open even if there is no such app; when opening it fails, give the request to the
-    /// model instead. `request` must be the user's own words, never text from the screen.
+    /// "open Gmail" or "switch to Mail" gives an app to open even if there is no such app; when opening it fails, give
+    /// the request to the model instead. `request` must be the user's own words, never text from the screen.
     public static func action(for request: String) -> Action? {
         guard request.unicodeScalars.count <= 300,
               !request.unicodeScalars.contains(where: { Scalars.isControl($0) || Scalars.isLineBreak($0) }) else { return nil }
@@ -20,6 +22,8 @@ public enum InstantCommands {
         if words.first?.lowercased() == "please" { words.removeFirst() }
         if words.last?.lowercased() == "please" { words.removeLast() }
         guard let first = words.first?.lowercased() else { return nil }
+        let phrase = words.map { $0.lowercased() }.joined(separator: " ")
+        if let action = fixed[phrase] { return action }
 
         if words.count > 1, ["open", "launch", "quit"].contains(first) {
             guard let name = appName(Array(words.dropFirst())) else { return nil }
@@ -27,8 +31,31 @@ public enum InstantCommands {
             if let site = Website(spoken: name) { return .openSite(site) }
             return ActionLimits.checked(.openApp(name: name))
         }
-        let phrase = words.map { $0.lowercased() }.joined(separator: " ")
-        return fixed[phrase] ?? scroll(phrase) ?? press(phrase)
+        for verb in reachVerbs where phrase.hasPrefix(verb + " ") {
+            let rest = Array(words.dropFirst(verb.split(separator: " ").count))
+            return reach(rest, isSwitch: verb.hasPrefix("switch"))
+        }
+        return scroll(phrase) ?? press(phrase)
+    }
+
+    /// Words that after "go to" or "switch to" more likely mean a place inside an app, a setting or a choice of model
+    /// than an app. Some of them are also the end of an app's name, which would be opened by that word alone.
+    private static let notDestinations: Set<String> = [
+        "settings", "preferences", "options", "home", "inbox", "downloads", "documents", "desktop", "applications",
+        "trash", "bin", "sent", "drafts", "spam", "junk", "archive", "library", "history", "bookmarks", "favorites",
+        "favourites", "profile", "account", "checkout", "cart", "basket", "top", "bottom", "end", "beginning", "start",
+        "back", "forward", "previous", "other", "one", "same", "line", "here", "there", "me", "him", "her", "them", "us",
+        "sleep", "bed", "work", "mode", "view", "screen", "fullscreen", "full", "dark", "light", "private", "incognito",
+        "volume", "brightness", "code", "editor", "player", "monitor", "access", "utility", "assistant",
+        "haiku", "sonnet", "opus", "fable", "auto", "automatic", "model",
+    ]
+
+    /// "switch to" a website more likely means a tab that is already open, so the model looks for it.
+    private static func reach(_ words: [String], isSwitch: Bool) -> Action? {
+        guard !words.contains(where: { notDestinations.contains($0.lowercased()) }),
+              let name = appName(words) else { return nil }
+        if let site = Website(spoken: name) { return isSwitch ? nil : .openSite(site) }
+        return ActionLimits.checked(.openApp(name: name))
     }
 
     /// The text in: type "hello". The quotes must wrap everything after "type".
@@ -67,7 +94,7 @@ public enum InstantCommands {
         let amount: Int
         switch words.joined(separator: " ") {
         case "": amount = scrollAmount
-        case "a bit", "a little": amount = 1
+        case "a bit", "a little", "a little bit": amount = 1
         case "a lot", "more": amount = 10
         default: return nil
         }
@@ -102,6 +129,9 @@ public enum InstantCommands {
             "cut": command("x"), "undo": command("z"), "undo that": command("z"),
             "redo": command("z", [.shift]), "redo that": command("z", [.shift]),
             "select all": command("a"), "save": command("s"),
+            "new tab": command("t"), "open a new tab": command("t"),
+            "go back": command("["), "go back a page": command("["),
+            "go forward": command("]"), "go forward a page": command("]"),
         ]
     }()
 }

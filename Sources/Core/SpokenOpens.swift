@@ -86,7 +86,7 @@ public struct SpokenOpens: Equatable, Sendable {
     }
 }
 
-/// A request that is nothing but two or more things to open, as "open Chrome and Spotify" is.
+/// A request that is nothing but two or more things to open or bring up, as "open Chrome and Spotify" is.
 public enum OpenChain {
     /// Nil when anything else is in the request. A name after "and" may not be an app at all, so the caller must check
     /// that every app named here is installed, and give the whole request to the model if not. `text` must be the
@@ -98,20 +98,30 @@ public enum OpenChain {
         let words = tokens.map { $0.trimmingCharacters(in: SpokenOpens.punctuation).lowercased() }
         var index = 0
         while index < words.count, words[index] == "please" { index += 1 }
-        guard index < words.count, SpokenOpens.verbs.contains(words[index]) else { return nil }
+        /// The verb that starts at this word, and how many words it has.
+        func verb(at start: Int) -> (text: String, length: Int)? {
+            if SpokenOpens.verbs.contains(words[start]) { return (words[start], 1) }
+            for reach in InstantCommands.reachVerbs {
+                let parts = reach.split(separator: " ").map(String.init)
+                if words[start...].starts(with: parts) { return (reach, parts.count) }
+            }
+            return nil
+        }
+        guard index < words.count, verb(at: index) != nil else { return nil }
         var opens: [SpokenOpen] = []
-        // A name without "open" counts only after "and", "then" or a comma.
+        // A name without a verb of its own goes with the one before it, and counts only after "and", "then" or a comma.
+        var said = "open"
         var isJoined = false
         while index < words.count {
-            if SpokenOpens.verbs.contains(words[index]) {
-                index += 1
+            if let found = verb(at: index) {
+                said = found.text
+                index += found.length
             } else if !isJoined {
                 return nil
             }
             isJoined = false
             var name: [String] = []
-            while index < words.count, !SpokenOpens.connectors.contains(words[index]),
-                  !SpokenOpens.verbs.contains(words[index]) {
+            while index < words.count, !SpokenOpens.connectors.contains(words[index]), verb(at: index) == nil {
                 name.append(tokens[index].trimmingCharacters(in: SpokenOpens.punctuation))
                 let last = tokens[index].last
                 index += 1
@@ -122,7 +132,7 @@ public enum OpenChain {
                 if last.map({ ".!?".contains($0) }) ?? false { break }
             }
             let spoken = name.joined(separator: " ")
-            guard !spoken.isEmpty, let action = InstantCommands.action(for: "open " + spoken) else { return nil }
+            guard !spoken.isEmpty, let action = InstantCommands.action(for: said + " " + spoken) else { return nil }
             switch action {
             case .openApp, .openSite: break
             default: return nil
