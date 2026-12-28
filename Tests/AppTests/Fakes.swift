@@ -17,6 +17,16 @@ final class FakeScreen: ScreenReading, @unchecked Sendable {
     func stop() async {}
 }
 
+/// Time passes only when the test says so.
+final class FakeClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private let start = ContinuousClock.now
+    private var passed = Duration.zero
+
+    var now: ContinuousClock.Instant { lock.withLock { start.advanced(by: passed) } }
+    func advance(_ duration: Duration) { lock.withLock { passed += duration } }
+}
+
 final class FakeModel: AssistantModel, @unchecked Sendable {
     private let lock = NSLock()
     private var replies: [[String]?]
@@ -130,7 +140,8 @@ struct Harness {
         _ replies: [[String]?] = [], labels: [String] = ["Play"],
         waitForPause: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
         installed: Set<String> = ["Chrome", "Spotify", "Missing"],
-        settle: @escaping @Sendable () async -> Void = {}
+        settle: @escaping @Sendable () async -> Void = {},
+        now: @escaping @Sendable () -> ContinuousClock.Instant = { ContinuousClock.now }
     ) {
         let model = FakeModel(replies)
         let elements = labels.enumerated().map { index, label in
@@ -145,7 +156,7 @@ struct Harness {
         coordinator = TaskCoordinator(
             presenter: presenter, screen: FakeScreen(snapshot), model: model, hands: hands, monitor: monitor,
             holdKeyModifiers: [.control, .shift], settle: settle, waitForPause: waitForPause,
-            isInstalled: { installed.contains($0) })
+            isInstalled: { installed.contains($0) }, now: now)
     }
 
     /// Waits, for a few seconds at most, until something is true.

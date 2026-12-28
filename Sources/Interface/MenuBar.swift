@@ -37,12 +37,15 @@ struct MenuEntry: Equatable {
 
     @MainActor
     static func menu(
-        for model: AssistantViewModel, permissionsTitle: String, updateTitle: String? = nil
+        for model: AssistantViewModel, permissionsTitle: String, updateTitle: String? = nil,
+        timingTitle: String? = nil
     ) -> [MenuEntry] {
         let models = model.modelOptions.map {
             MenuEntry(title: $0.title, command: .choose($0.choice), isOn: $0.choice == model.modelChoice)
         }
         let updates = updateTitle.map { [MenuEntry(title: $0, command: .update)] } ?? []
+        // No command, so the row is only there to be read.
+        let timings = timingTitle.map { [MenuEntry(title: $0)] } ?? []
         return [
             MenuEntry(title: "Open command bar", command: .openCommandBar),
             .separator,
@@ -59,7 +62,7 @@ struct MenuEntry: Equatable {
             ),
             .separator,
             MenuEntry(title: permissionsTitle, command: .permissions),
-        ] + updates + [
+        ] + updates + timings + [
             MenuEntry(title: "Quit Swoop", command: .quit),
         ]
     }
