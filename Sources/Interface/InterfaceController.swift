@@ -40,6 +40,12 @@ public final class InterfaceController: AssistantPresenting {
     private var menuBar: MenuBarController?
     /// The update entry in the menu, if the App can update itself. Set before `start()`.
     public var updateEntry: PermissionsMenuEntry?
+    /// How long the last task took, for the menu. Read each time the menu opens.
+    public var timingTitle: (@MainActor () -> String?)?
+    /// Called when the talk key is let go of.
+    public var onTalkKeyReleased: (() -> Void)?
+    /// Called once what was said has been dealt with, whether or not it was a request.
+    public var onSpokenHandled: (() -> Void)?
     private var observers: [(center: NotificationCenter, token: NSObjectProtocol)] = []
     private var isStarted = false
     /// After `shutdown()` nothing opens a window again.
@@ -105,7 +111,7 @@ public final class InterfaceController: AssistantPresenting {
                 guard let self else { return [] }
                 return MenuEntry.menu(
                     for: self.model, permissionsTitle: self.permissions?.title() ?? "Permissions",
-                    updateTitle: self.updateEntry?.title())
+                    updateTitle: self.updateEntry?.title(), timingTitle: self.timingTitle?())
             },
             perform: { [weak self] command in self?.perform(command) }
         )
@@ -137,7 +143,10 @@ public final class InterfaceController: AssistantPresenting {
         let registered = hotKey.register(
             holdKey,
             onPress: { [weak self] in self?.holdKeyPressed() },
-            onRelease: { [weak self] in self?.voice.release() }
+            onRelease: { [weak self] in
+                self?.onTalkKeyReleased?()
+                self?.voice.release()
+            }
         )
         model.setHoldKeyNotice(
             registered ? nil : "\(holdKey.displayName) is in use by another app, so hold-to-talk is off."
@@ -193,8 +202,10 @@ public final class InterfaceController: AssistantPresenting {
         voice.press()
     }
 
-    private func send(spoken text: String) -> Bool {
-        isTalkingOver ? model.submitOverTask(text) : model.submitSpoken(text)
+    func send(spoken text: String) -> Bool {
+        let isDealtWith = isTalkingOver ? model.submitOverTask(text) : model.submitSpoken(text)
+        onSpokenHandled?()
+        return isDealtWith
     }
 
     private func voiceChanged(_ activity: VoiceActivity) {

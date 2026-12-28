@@ -27,6 +27,41 @@ final class InstantCommandTests: XCTestCase {
         for (request, action) in expected { XCTAssertEqual(InstantCommands.action(for: request), action, request) }
     }
 
+    func testOtherWaysToBringSomethingUp() {
+        let expected: [(String, Action)] = [
+            ("switch to Mail", .openApp(name: "Mail")),
+            ("Switch over to Google Chrome.", .openApp(name: "Google Chrome")),
+            ("bring up Notes", .openApp(name: "Notes")),
+            ("please go to Claude", .openApp(name: "Claude")),
+            ("go to YouTube", .openSite(.youtube)),
+            ("bring up Google Calendar", .openSite(.googleCalendar)),
+            ("scroll down a little bit", .scroll(direction: .down, amount: 1, target: nil)),
+            ("new tab", .key(KeyStroke(key: "t", modifiers: [.command]))),
+            ("Open a new tab.", .key(KeyStroke(key: "t", modifiers: [.command]))),
+            ("go back", .key(KeyStroke(key: "[", modifiers: [.command]))),
+            ("go back a page please", .key(KeyStroke(key: "[", modifiers: [.command]))),
+            ("go forward", .key(KeyStroke(key: "]", modifiers: [.command]))),
+        ]
+        for (request, action) in expected { XCTAssertEqual(InstantCommands.action(for: request), action, request) }
+    }
+
+    func testUnclearPlacesGoToTheModel() {
+        let requests = [
+            "go to the second email", "go to settings", "go to my inbox", "go to Downloads", "go to the bottom",
+            "go to page 3", "go to example.com", "go to sleep", "go back to Mail", "go back twice", "go to",
+            "switch to", "switch to YouTube", "switch to Opus", "switch to auto", "switch to dark mode",
+            "switch to the other one", "switch tabs", "bring up volume", "bring it up", "new tab in Safari",
+        ]
+        for request in requests { XCTAssertNil(InstantCommands.action(for: request), request) }
+    }
+
+    func testNewKeyCommandsGetTheSameChecks() throws {
+        for request in ["new tab", "go back"] {
+            let action = try XCTUnwrap(InstantCommands.action(for: request))
+            assertRefused(action, Fixtures.screen(Fixtures.terminal), .terminal)
+        }
+    }
+
     func testAnythingElseGoesToTheModel() {
         let requests = [
             "", "   ", "please", "scroll", "scroll down and click send", "scroll down then up", "scroll down, click send",

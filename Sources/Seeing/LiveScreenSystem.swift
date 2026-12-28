@@ -61,6 +61,12 @@ struct LiveScreenSystem: ScreenSystem {
         )
     }
 
+    func windowTitle(processID: Int32) -> String? {
+        guard isAccessibilityAllowed else { return nil }
+        let app = AXNode(AXUIElementCreateApplication(processID))
+        return focusedWindow(of: app, processID: processID).found?.info().title
+    }
+
     /// Falls back to another window only when the app says that none has focus, and only to one that is on screen.
     private func focusedWindow(of app: AXNode, processID: Int32) -> Reading<AXNode> {
         let focused = app.node(kAXFocusedWindowAttribute)

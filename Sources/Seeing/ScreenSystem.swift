@@ -32,4 +32,10 @@ protocol ScreenSystem: Sendable {
     /// The front window of the app, including any open menus, in global points. Blocks like `readWindow`, for at most
     /// a few requests.
     func windowFrame(processID: Int32) -> ScreenRect?
+    /// The title of the front window. Blocks like `windowFrame`.
+    func windowTitle(processID: Int32) -> String?
+}
+
+extension ScreenSystem {
+    func windowTitle(processID: Int32) -> String? { nil }
 }

@@ -190,11 +190,13 @@ public final class AssistantViewModel {
     /// other words take its place. It can never answer a confirmation. True if it was dealt with.
     func submitOverTask(_ text: String) -> Bool {
         guard pendingConfirmation == nil else { return false }
-        let words = text.lowercased().split { !$0.isLetter }.filter { $0 != "please" }.joined(separator: " ")
-        switch words {
-        case "stop", "stop it", "stop that", "no stop", "cancel", "cancel that", "never mind", "nevermind":
+        var said = text.lowercased().split { !$0.isLetter }.filter { $0 != "please" }
+        // "no, stop it" and "actually, cancel" mean what follows the first words.
+        while let first = said.first, first == "no" || first == "actually" { said.removeFirst() }
+        switch said.joined(separator: " ") {
+        case "stop", "stop it", "stop that", "cancel", "cancel it", "cancel that", "never mind", "nevermind":
             if canStop { stop() }
-        case "wait", "pause", "hold on", "um", "uh", "er":
+        case "", "wait", "pause", "hold on", "um", "uh", "er":
             // The task stays as it is, held by the talk key.
             break
         case "continue", "resume":

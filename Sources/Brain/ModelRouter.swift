@@ -87,6 +87,17 @@ public struct ModelRouter: Sendable {
         return TaskRoute(decision: decide(), text: request)
     }
 
+    /// Carries the current task on with changed words. The choice and the tier stay, unless the words name a model,
+    /// which then holds for this task.
+    public mutating func amendTask(_ text: String) -> TaskRoute {
+        var request = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let spoken = ModelPhrase.parse(text) {
+            taskChoice = spoken.choice
+            if !spoken.remaining.isEmpty { request = spoken.remaining }
+        }
+        return TaskRoute(decision: decide(), text: request)
+    }
+
     /// The decision for the next request of the current task.
     public mutating func decide() -> RouteDecision {
         let wanted: ModelTier

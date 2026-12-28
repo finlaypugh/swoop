@@ -54,6 +54,35 @@ final class SpokenOpensTests: XCTestCase {
         }
     }
 
+    func testAChainMayUseOtherVerbs() {
+        for text in ["switch to Mail and Notes", "go to Mail then bring up Notes", "open Mail, switch to Notes."] {
+            XCTAssertEqual(OpenChain.read(text)?.map(\.name), ["Mail", "Notes"], text)
+        }
+        XCTAssertEqual(OpenChain.read("open Chrome and go to YouTube")?.last?.action, .openSite(.youtube))
+        for text in ["switch to Mail", "open Chrome and go to the second email", "open Mail and go to settings",
+                     "switch to Mail and YouTube", "open Chrome and go back", "open Chrome and open a new tab",
+                     "go to Mail and", "switch to Sonnet and open Mail"] {
+            XCTAssertNil(OpenChain.read(text), text)
+        }
+    }
+
+    func testLooserVerbsStartWhileTheUserSpeaks() {
+        let spoken = SpokenOpens.read("open Chrome, then switch to Mail, and go to YouTube")
+        XCTAssertEqual(spoken.opens.map(\.name), ["Chrome", "Mail", "YouTube"])
+        XCTAssertEqual(spoken.opens.map(\.verb), ["open", "switch to", "go to"])
+        XCTAssertEqual(spoken.opens.map(\.isComplete), [true, true, false])
+        XCTAssertEqual(spoken.tail, "")
+        let rest = spoken.rest(without: Array(spoken.opens.prefix(1)))
+        XCTAssertEqual(rest, "switch to Mail and go to YouTube")
+    }
+
+    func testEarlyReadingStopsAtTheFirstClauseItDoesNotUnderstand() {
+        for text in ["go to the second email and open Mail", "switch to YouTube and open Mail",
+                     "scroll down and open Mail", "go back and open Mail", "open a new tab and open Mail"] {
+            XCTAssertEqual(SpokenOpens.read(text).opens, [], text)
+        }
+    }
+
     func testTheGoogleWebsiteDoesNotStandForGoogleChrome() {
         let done = SpokenOpens.read("open Google").opens
         XCTAssertNil(SpokenOpens.read("open Google Chrome").rest(without: done))

@@ -205,4 +205,12 @@ final class ModelRouterTests: XCTestCase {
         XCTAssertEqual(router.decide(), .use(.opus), "picking it again tries it again")
         XCTAssertNil(router.replacedTier)
     }
+
+    func testAChangedTaskKeepsItsTierUnlessAModelIsNamed() {
+        var router = ModelRouter()
+        _ = router.startTask("start the music")
+        _ = router.escalate()
+        XCTAssertEqual(router.amendTask("no, the other one").decision, .use(.sonnet))
+        XCTAssertEqual(router.amendTask("no, use opus for this").decision, .use(.opus))
+    }
 }
