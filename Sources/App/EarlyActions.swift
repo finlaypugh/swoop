@@ -3,8 +3,8 @@ import SwoopActing
 import SwoopCore
 import SwoopShared
 
-/// What happens while the user is still speaking: only apps and the fixed websites are opened, through the same gate
-/// as every other action.
+/// What happens while the user is still speaking: only apps and the fixed websites are opened or brought to the
+/// front, through the same gate as every other action. No keys or scrolls: the talk key is still down.
 extension TaskCoordinator {
     /// One recording, and what was opened while it went on.
     @MainActor
@@ -23,6 +23,8 @@ extension TaskCoordinator {
         var done: [(open: SpokenOpen, practised: Bool)] = []
         /// No more early opens.
         var isBlocked = false
+        /// Something asked for could not be done, so nothing asked for after it is done early.
+        var isAbandoned = false
         var isStopped = false
         /// The mouse or keyboard was used while speaking: nothing more is opened early.
         var isInterrupted = false
@@ -71,9 +73,13 @@ extension TaskCoordinator {
         guard !listening.isBlocked else { return }
         listening.words = words
         var last: SpokenOpen?
-        for open in SpokenOpens.read(words).opens
-        where !listening.tried.contains(where: { $0.isSame(as: open) })
-            && !listening.missing.contains(open.name.lowercased()) {
+        for open in SpokenOpens.read(words).opens {
+            if listening.missing.contains(open.name.lowercased()) {
+                // What comes after "go to" something unknown may belong inside an app.
+                if open.isReach { break }
+                continue
+            }
+            if listening.tried.contains(where: { $0.isSame(as: open) }) { continue }
             if open.isComplete {
                 openSoon(open, listening)
             } else {
@@ -118,7 +124,7 @@ extension TaskCoordinator {
     func mayRunUnfinished(_ text: String) -> Bool {
         let spoken = SpokenOpens.read(text)
         return !spoken.opens.isEmpty && spoken.tail.isEmpty
-            && spoken.opens.allSatisfy { $0.name.split(separator: " ").count <= 3 }
+            && spoken.opens.allSatisfy { !$0.isReach && $0.name.split(separator: " ").count <= 3 }
     }
 
     func voiceEnded(unsent text: String?) {
@@ -144,11 +150,24 @@ extension TaskCoordinator {
     private func mayOpen(_ listening: Listening) -> Bool {
         // A recording that was sent goes on with what it had started on.
         let isWanted = self.listening === listening || current?.early === listening
-        return isWanted && !listening.isStopped && !listening.isInterrupted && current?.isPaused != true
+        return isWanted && !listening.isAbandoned && !listening.isStopped && !listening.isInterrupted && current?.isPaused != true
     }
 
     private func openEarly(_ open: SpokenOpen, _ listening: Listening) async {
         await cleanup?.value
+        guard mayOpen(listening) else { return }
+        if open.isReach, case .openApp(let name) = open.action, !(await isInstalled(name)) {
+            if open.isComplete {
+                listening.isBlocked = true
+                listening.isAbandoned = true
+            } else {
+                // The name may still be growing.
+                listening.tried.removeAll { $0 == open }
+                listening.missing.insert(open.name.lowercased())
+                if self.listening === listening { voiceHeard(listening.words) }
+            }
+            return
+        }
         guard mayOpen(listening) else { return }
         let now = await screen.glance()
         guard mayOpen(listening) else { return }
