@@ -114,6 +114,7 @@ final class FakeMonitor: InterruptMonitoring, @unchecked Sendable {
 @MainActor
 final class FakePresenter: AssistantPresenting {
     private(set) var statuses: [AssistantStatus] = []
+    private(set) var markers: [ScreenPoint] = []
 
     var last: AssistantStatus? { statuses.last }
     var question: ConfirmationRequest? {
@@ -124,7 +125,7 @@ final class FakePresenter: AssistantPresenting {
     func show(status: AssistantStatus) { statuses.append(status) }
     func showModel(_ tier: ModelTier) {}
     func showAvailableModels(_ tiers: [ModelTier]) {}
-    func showMarker(at point: ScreenPoint, label: String) {}
+    func showMarker(at point: ScreenPoint, label: String) { markers.append(point) }
     func hideMarker() {}
 }
 
@@ -142,7 +143,8 @@ struct Harness {
         installed: Set<String> = ["Chrome", "Spotify", "Missing"],
         settle: @escaping @Sendable () async -> Void = {},
         now: @escaping @Sendable () -> ContinuousClock.Instant = { ContinuousClock.now },
-        screen: (any ScreenReading)? = nil
+        screen: (any ScreenReading)? = nil,
+        pointer: @escaping () -> ScreenPoint? = { nil }
     ) {
         let model = FakeModel(replies)
         let elements = labels.enumerated().map { index, label in
@@ -157,7 +159,7 @@ struct Harness {
         coordinator = TaskCoordinator(
             presenter: presenter, screen: screen ?? FakeScreen(snapshot), model: model, hands: hands, monitor: monitor,
             holdKeyModifiers: [.control, .shift], settle: settle, waitForPause: waitForPause,
-            isInstalled: { installed.contains($0) }, now: now)
+            isInstalled: { installed.contains($0) }, now: now, pointer: pointer)
     }
 
     /// Waits, for a few seconds at most, until something is true.

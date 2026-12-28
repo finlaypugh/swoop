@@ -4,7 +4,7 @@ import SwoopShared
 /// Swoop's user interface. Create one, set `delegate`, then call `start()`.
 ///
 /// Only a click or keyboard activation on the confirmation card approves an action; speech never
-/// does. While a card is up, `isShowingConfirmation` is true and the talk key does nothing.
+/// does. While a card is up, `isShowingConfirmation` is true, and the talk key and microphone button do nothing.
 ///
 /// What the App must do:
 /// - Send no synthetic input while `isShowingConfirmation` is true. `onConfirmationShowingChanged(true)` comes
@@ -13,6 +13,7 @@ import SwoopShared
 ///   Hiding the marker before the click could put the bar under it.
 /// - Answer every `submit`, `confirm`, `stop` and `resume` with a new status.
 /// - Give every `ConfirmationRequest` a new id. A request equal to the one last answered is not shown again.
+/// - Call `cancelButtonMicrophone()` on double Escape: no key is held then, so nothing else would turn it off.
 /// - Pass the user's keyboard events through a `HoldKeyFilter` before treating them as an interruption.
 /// - Before quitting, call `shutdown()` while `delegate` is still set. It refuses a question on screen.
 @MainActor
@@ -42,7 +43,7 @@ public final class InterfaceController: AssistantPresenting {
     public var updateEntry: PermissionsMenuEntry?
     /// How long the last task took, for the menu. Read each time the menu opens.
     public var timingTitle: (@MainActor () -> String?)?
-    /// Called when the talk key is let go of.
+    /// Called when the talk key is let go of, or the microphone button is clicked off.
     public var onTalkKeyReleased: (() -> Void)?
     /// Called once what was said has been dealt with, whether or not it was a request.
     public var onSpokenHandled: (() -> Void)?
@@ -52,11 +53,11 @@ public final class InterfaceController: AssistantPresenting {
     private var isShutDown = false
     /// The user closed the command bar during this task, so its next steps do not open it again.
     private var isBarClosedForTask = false
-    /// The talk key went down while a task was under way.
+    /// The talk key went down, or the microphone was clicked on, while a task was under way.
     private var isTalkingOver = false
-    /// The task is being held for the talk key, so its pause is not read out into the microphone.
+    /// The task is being held for what the user says, so its pause is not read out into the microphone.
     private var isHoldingTask = false
-    /// What to read out once the microphone is off.
+    /// What to read out once the microphone is off: the last few only, because it can stay on for long.
     private var heldAnnouncements: [String] = []
 
     /// The interface with real windows, microphone and hot key. Nothing prompts for permission
@@ -122,6 +123,8 @@ public final class InterfaceController: AssistantPresenting {
         let workspace = NSWorkspace.shared.notificationCenter
         observe(NSWorkspace.willSleepNotification, in: workspace) { $0.cancelVoice() }
         observe(NSWorkspace.sessionDidResignActiveNotification, in: workspace) { $0.cancelVoice() }
+        // Nobody would see that the button left the microphone on.
+        observe(NSWorkspace.screensDidSleepNotification, in: workspace) { $0.cancelVoice() }
         observe(NSApplication.didChangeScreenParametersNotification, in: .default) { $0.windows.displaysChanged() }
     }
 
@@ -142,10 +145,15 @@ public final class InterfaceController: AssistantPresenting {
     func registerHoldKey() {
         let registered = hotKey.register(
             holdKey,
-            onPress: { [weak self] in self?.holdKeyPressed() },
+            onPress: { [weak self] in
+                // The button turned the microphone on, so only the button turns it off.
+                guard let self, !self.voice.isOn(from: .button) else { return }
+                self.startTalking(from: .key)
+            },
             onRelease: { [weak self] in
-                self?.onTalkKeyReleased?()
-                self?.voice.release()
+                guard let self, !self.voice.isOn(from: .button) else { return }
+                self.onTalkKeyReleased?()
+                self.voice.release()
             }
         )
         model.setHoldKeyNotice(
@@ -187,7 +195,12 @@ public final class InterfaceController: AssistantPresenting {
         model.restore(modelChoice: modelChoice, practiceMode: practiceMode, speaksReplies: speaksReplies)
     }
 
-    private func holdKeyPressed() {
+    /// Throws away what the microphone button is recording, and turns the microphone off. The talk key is left alone.
+    public func cancelButtonMicrophone() {
+        voice.cancelButton()
+    }
+
+    private func startTalking(from source: TalkSource) {
         guard !isShutDown, !isShowingConfirmation else { return }
         // Otherwise the microphone would hear Swoop.
         speaker.stopSpeaking()
@@ -199,7 +212,7 @@ public final class InterfaceController: AssistantPresenting {
             delegate?.talkOver()
             isHoldingTask = false
         }
-        voice.press()
+        voice.press(from: source)
     }
 
     func send(spoken text: String) -> Bool {
@@ -210,6 +223,7 @@ public final class InterfaceController: AssistantPresenting {
 
     private func voiceChanged(_ activity: VoiceActivity) {
         model.apply(voice: activity)
+        menuBar?.showMicrophone(on: model.isListening)
         switch activity {
         case .listening:
             if !isShutDown { windows.showCommandBar(takingKeyboard: false) }
@@ -228,7 +242,7 @@ public final class InterfaceController: AssistantPresenting {
     /// Reads a result or notice out to VoiceOver users, but never into the open microphone.
     private func announce(_ text: String) {
         if isMicrophoneBusy {
-            heldAnnouncements.append(text)
+            heldAnnouncements = Array((heldAnnouncements + [text]).suffix(3))
         } else {
             windows.announce(text)
         }
@@ -325,6 +339,19 @@ extension InterfaceController: ViewModelHost {
 
     func cancelVoice() {
         voice.cancel()
+    }
+
+    func toggleMicrophone() {
+        // While the key is held, letting go of it ends the recording.
+        guard !voice.isOn(from: .key) else { return }
+        if voice.isOn(from: .button) {
+            onTalkKeyReleased?()
+            voice.release(from: .button)
+        } else {
+            // The app in front must have the keyboard back before anything said is done.
+            windows.releaseKeyboard()
+            startTalking(from: .button)
+        }
     }
 
     func spokenRepliesChanged(_ on: Bool) {

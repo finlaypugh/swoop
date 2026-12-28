@@ -62,6 +62,11 @@ final class SwoopPanel: NSPanel {
     }
 }
 
+/// Buttons work at the first click. Otherwise that click could be lost, because the bar is hardly ever the key window.
+final class FirstClickHostingView<Content: View>: NSHostingView<Content> {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+}
+
 /// The real windows.
 @MainActor
 final class AppKitWindows: InterfaceWindows {
@@ -193,7 +198,7 @@ final class AppKitWindows: InterfaceWindows {
                 Task { @MainActor in owner?.setBarHeight(height) }
             }
             .frame(minHeight: 0, maxHeight: .infinity, alignment: .top)
-        let view = NSHostingView(rootView: root)
+        let view = FirstClickHostingView(rootView: root)
         // The panel follows the content through `setBarHeight` alone.
         view.sizingOptions = []
         panel.contentView = view

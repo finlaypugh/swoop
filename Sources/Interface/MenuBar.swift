@@ -72,6 +72,7 @@ struct MenuEntry: Equatable {
 @MainActor
 final class MenuBarController: NSObject, NSMenuDelegate {
     private var item: NSStatusItem?
+    private var isMicrophoneOn = false
     private let entries: () -> [MenuEntry]
     private let perform: (MenuCommand) -> Void
 
@@ -83,11 +84,28 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     func install() {
         guard item == nil else { return }
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        item.button?.image = NSImage(systemSymbolName: "cursorarrow.rays", accessibilityDescription: "Swoop")
         let menu = NSMenu()
         menu.delegate = self
         item.menu = menu
         self.item = item
+        showImage()
+    }
+
+    /// The sign that stays visible while the command bar is hidden.
+    func showMicrophone(on isOn: Bool) {
+        guard isOn != isMicrophoneOn else { return }
+        isMicrophoneOn = isOn
+        showImage()
+    }
+
+    private func showImage() {
+        item?.button?.image = Self.image(isMicrophoneOn: isMicrophoneOn)
+    }
+
+    static func image(isMicrophoneOn: Bool) -> NSImage? {
+        NSImage(
+            systemSymbolName: isMicrophoneOn ? "mic.fill" : "cursorarrow.rays",
+            accessibilityDescription: isMicrophoneOn ? "Swoop, microphone on" : "Swoop")
     }
 
     func remove() {

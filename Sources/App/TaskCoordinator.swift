@@ -117,6 +117,9 @@ final class TaskCoordinator: AssistantControlling {
     let waitForPause: @Sendable (Duration) async throws -> Void
     let isInstalled: @Sendable (String) async -> Bool
     let now: @Sendable () -> ContinuousClock.Instant
+    private let pointer: () -> ScreenPoint?
+    /// Called on double Escape, and when it can no longer be seen, whether or not a task is running.
+    var onEmergencyStop: (() -> Void)?
 
     /// How long the parts of the last task took.
     private(set) var lastTimings: TaskTimings?
@@ -147,7 +150,8 @@ final class TaskCoordinator: AssistantControlling {
         waitForPause: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
         isInstalled: @escaping @Sendable (String) async -> Bool = { _ in false },
         now: @escaping @Sendable () -> ContinuousClock.Instant = { ContinuousClock.now },
-        settleAfterAction: (@Sendable () async -> Void)? = nil
+        settleAfterAction: (@Sendable () async -> Void)? = nil,
+        pointer: @escaping () -> ScreenPoint? = { nil }
     ) {
         self.presenter = presenter
         self.screen = screen
@@ -161,6 +165,7 @@ final class TaskCoordinator: AssistantControlling {
         self.waitForPause = waitForPause
         self.isInstalled = isInstalled
         self.now = now
+        self.pointer = pointer
     }
 
     var isRunning: Bool { current != nil }
@@ -337,6 +342,8 @@ final class TaskCoordinator: AssistantControlling {
 
     func interrupted(_ interrupt: UserInterrupt) {
         if interrupt == .monitoringLost { isMonitoring = false }
+        // Last, so that the recording is marked as stopped before it is thrown away.
+        defer { if interrupt != .userInput { onEmergencyStop?() } }
         if let listening, current == nil {
             listening.isBlocked = true
             listening.stopTimer()
@@ -783,7 +790,9 @@ final class TaskCoordinator: AssistantControlling {
         let point: ScreenPoint?
         switch resolved {
         case .click(let place, _, _): point = place
-        case .scroll(_, _, let place): point = place
+        // Showing the marker moves the command bar out of the way. The pointer is often on the bar, after a click on
+        // the microphone or Go, and a scroll there would be refused.
+        case .scroll(_, _, let place): point = place ?? pointer()
         case .type, .key, .openApp, .quitApp, .openSite, .wait: point = nil
         }
         let title = ActionDescriber.describe(action, snapshot: now, point: point)
