@@ -58,6 +58,25 @@ public enum InstantCommands {
         return ActionLimits.checked(.openApp(name: name))
     }
 
+    /// Whether the request asked with one of the looser verbs, such as "go to". What follows those need not be an app,
+    /// so the caller opens one only when it is installed, and gives the request to the model otherwise.
+    public static func usesReachVerb(_ request: String) -> Bool {
+        var words = request.lowercased().split { $0 == " " || ".!?".contains($0) }.map(String.init)
+        if words.first == "please" { words.removeFirst() }
+        let phrase = words.joined(separator: " ")
+        return reachVerbs.contains { phrase.hasPrefix($0 + " ") }
+    }
+
+    /// Whether an instant action means in this app what the user asked for. Command and a square bracket go back and
+    /// forward in a browser or Finder, and do other things elsewhere, such as moving text in an editor.
+    public static func fits(_ action: Action, in app: AppInfo?) -> Bool {
+        guard case .key(let stroke) = action, stroke.modifiers == [.command], ["[", "]"].contains(stroke.key) else {
+            return true
+        }
+        guard let app else { return false }
+        return AppKinds.isBrowser(app) || AppKinds.isFinder(app)
+    }
+
     /// The text in: type "hello". The quotes must wrap everything after "type".
     private static func quotedText(_ text: String) -> String? {
         guard text.lowercased().hasPrefix("type ") else { return nil }

@@ -411,7 +411,7 @@ final class TaskCoordinator: AssistantControlling {
         }
         if let chain {
             if await openEach(chain, run) { return }
-        } else if !isOutOfFront, let action = InstantCommands.action(for: run.request), await instant(action, run) {
+        } else if !isOutOfFront, let action = await instantAction(run.request), await instant(action, run) {
             return
         }
         guard isAlive(run) else { return }
@@ -752,6 +752,16 @@ final class TaskCoordinator: AssistantControlling {
 
     // MARK: Without a model
 
+    /// The request as one action that needs no model, if it is one. "go to" and the like reach the model unless they
+    /// name an installed app or a website.
+    private func instantAction(_ request: String) async -> Action? {
+        guard let action = InstantCommands.action(for: request) else { return nil }
+        if case .openApp(let name) = action, InstantCommands.usesReachVerb(request) {
+            guard await isInstalled(name) else { return nil }
+        }
+        return action
+    }
+
     /// Carries out a simple request. False when the model should have it after all.
     private func instant(_ action: Action, _ run: Run) async -> Bool {
         switch await carryOut(action, run) {
@@ -791,6 +801,7 @@ final class TaskCoordinator: AssistantControlling {
             guard await wait(run) else { return .over }
             return await carryOut(action, run)
         }
+        guard InstantCommands.fits(action, in: now.app) else { return .forTheModel }
         let outcome: Outcome
         switch run.gate.check(instant: action, now: now) {
         case .run(let resolved):
