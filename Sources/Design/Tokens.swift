@@ -15,7 +15,9 @@ public enum Spacing {
 /// Corner radii. All corners use the continuous curve.
 public enum Radius {
     public static let control: CGFloat = 8
-    public static let panel: CGFloat = 16
+    public static let panel: CGFloat = 20
+    /// The command bar, which floats like a soft pill.
+    public static let pill: CGFloat = 26
 }
 
 /// System font styles by role.
@@ -23,7 +25,7 @@ public enum Typography {
     /// Text typed or spoken into the command bar.
     public static let command = Font.title3
     /// Card and section titles.
-    public static let title = Font.headline
+    public static let title = Font.title3.weight(.semibold)
     public static let body = Font.body
     /// Badges and supporting text. This is the system callout style, because the system caption style is
     /// small for text the user has to read.
@@ -55,6 +57,8 @@ public enum Motion {
     public static let quick = Animation.easeOut(duration: 0.15)
     /// Views appearing, leaving or resizing.
     public static let standard = Animation.easeInOut(duration: 0.25)
+    /// One breath of the ring that shows the microphone is on.
+    public static let breathing = Animation.easeInOut(duration: 0.9)
     /// The click marker's repeating pulse.
     public static let pulse = Animation.easeOut(duration: 1).repeatForever(autoreverses: false)
 

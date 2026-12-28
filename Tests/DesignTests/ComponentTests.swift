@@ -52,6 +52,17 @@ final class ComponentTests: XCTestCase {
         }
     }
 
+    func testHeardWordsSayThatTheMicrophoneIsOn() {
+        XCTAssertEqual(HeardText.spokenLabel("open the example app"), "Microphone on. open the example app")
+    }
+
+    func testStateOrbKeepsItsSizeInEveryState() {
+        for activity in [StateOrb.Activity.still, .working, .listening] {
+            let size = NSHostingView(rootView: StateOrb(symbol: nil, activity: activity)).fittingSize
+            XCTAssertEqual(size, CGSize(width: StateOrb.diameter, height: StateOrb.diameter))
+        }
+    }
+
     func testClickMarkerRingIsCentredInItsFixedSize() throws {
         let size = NSHostingView(rootView: ClickMarker(target: "Save")).fittingSize
         XCTAssertEqual(size, CGSize(width: ClickMarker.diameter, height: ClickMarker.diameter))

@@ -6,16 +6,22 @@ import SwiftUI
 public struct FloatingPanel<Content: View>: View {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     private let accessibilityLabel: String
+    private let cornerRadius: CGFloat
     private let content: Content
 
     /// - Parameter accessibilityLabel: What VoiceOver calls the panel, such as "Swoop command bar".
-    public init(accessibilityLabel: String, @ViewBuilder content: () -> Content) {
+    public init(
+        accessibilityLabel: String,
+        cornerRadius: CGFloat = Radius.panel,
+        @ViewBuilder content: () -> Content
+    ) {
         self.accessibilityLabel = accessibilityLabel
+        self.cornerRadius = cornerRadius
         self.content = content()
     }
 
     public var body: some View {
-        let shape = RoundedRectangle(cornerRadius: Radius.panel, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
         content
             .padding(Spacing.large)
             .background {

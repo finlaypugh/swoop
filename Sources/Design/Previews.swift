@@ -13,6 +13,13 @@ private struct ComponentGallery: View {
                         Spacer()
                         ModelBadge(name: "Haiku", detail: "Auto")
                     }
+                    HStack(spacing: Spacing.large) {
+                        StateOrb(symbol: "cursorarrow.rays")
+                        StateOrb(symbol: "ellipsis", activity: .working)
+                        StateOrb(symbol: "mic.fill", activity: .listening)
+                    }
+                    HeardText("Open the example app")
+                    StatusText("Looking at the screen")
                     StatusRow("Looking at the screen", symbol: "eye")
                     StatusRow("Done", tone: .success)
                     StatusRow("Practice mode is on", tone: .warning)
