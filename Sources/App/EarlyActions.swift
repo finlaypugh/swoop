@@ -228,7 +228,7 @@ extension TaskCoordinator {
         }
     }
 
-    private static func openedNote(_ request: String, _ done: [SpokenOpen]) -> String {
+    static func openedNote(_ request: String, _ done: [SpokenOpen]) -> String {
         let names = done.map(\.name).joined(separator: ", ")
         return " (Note from Swoop: the whole request was \"\(request)\". Already opened: \(names). "
             + "Do not open that again; do only the rest.)"
