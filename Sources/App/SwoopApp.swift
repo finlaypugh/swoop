@@ -74,10 +74,12 @@ final class SwoopApp: NSObject, NSApplicationDelegate {
         let coordinator = TaskCoordinator(
             presenter: interface, screen: screen, model: client, hands: LiveHands(gate: gate),
             monitor: monitor, holdKeyModifiers: holdKey.modifiers, asksLess: true,
-            isInstalled: { await InstalledApps.has($0) }, settleAfterAction: { await settling.wait() })
+            isInstalled: { await InstalledApps.has($0) }, settleAfterAction: { await settling.wait() },
+            pointer: { CGEvent(source: nil).map { ScreenPoint(x: Double($0.location.x), y: Double($0.location.y)) } })
         interface.delegate = coordinator
         interface.onTalkKeyReleased = { [weak coordinator] in coordinator?.talkReleased() }
         interface.onSpokenHandled = { [weak coordinator] in coordinator?.forgetRelease() }
+        coordinator.onEmergencyStop = { [weak interface] in interface?.cancelButtonMicrophone() }
         interface.timingTitle = { [weak coordinator] in coordinator?.lastTimings?.summary }
         if let updater = Updater.bundled() {
             interface.updateEntry = PermissionsMenuEntry(title: { updater.title }, open: { updater.start() })

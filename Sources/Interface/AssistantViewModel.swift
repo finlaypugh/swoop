@@ -12,6 +12,8 @@ protocol ViewModelHost: AnyObject {
     func confirmationChanged(_ request: ConfirmationRequest?)
     /// Throw away anything being recorded.
     func cancelVoice()
+    /// The microphone button was clicked.
+    func toggleMicrophone()
     func spokenRepliesChanged(_ on: Bool)
     /// Make sure the user learns about a new notice.
     func noticeShown(_ text: String)
@@ -76,6 +78,10 @@ public final class AssistantViewModel {
     var modelOptions: [ModelOption] { ModelPicker.options(available: availableTiers, choice: modelChoice) }
     var canSubmit: Bool { status.acceptsCommands }
     var canStop: Bool { status.isTaskRunning }
+    /// Stop also throws away what is being said, with no task running.
+    var canPressStop: Bool { canStop || isListening || isFinishing }
+    /// While a question is up the microphone stays off, so that nothing said can be taken for an answer.
+    var canUseMicrophone: Bool { pendingConfirmation == nil }
     var canResume: Bool {
         if case .paused = status { return true }
         return false
@@ -226,6 +232,11 @@ public final class AssistantViewModel {
     }
 
     // MARK: From the user
+
+    func toggleMicrophone() {
+        guard canUseMicrophone else { return }
+        host?.toggleMicrophone()
+    }
 
     func submit() {
         guard canSubmit, send(draft) else { return }
