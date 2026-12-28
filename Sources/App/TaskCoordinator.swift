@@ -112,6 +112,7 @@ final class TaskCoordinator: AssistantControlling {
     private let holdKeyModifiers: Set<KeyModifier>
     let asksLess: Bool
     private let settle: @Sendable () async -> Void
+    private let settleAfterAction: @Sendable () async -> Void
     let waitForPause: @Sendable (Duration) async throws -> Void
     private let isInstalled: @Sendable (String) async -> Bool
     let now: @Sendable () -> ContinuousClock.Instant
@@ -144,7 +145,8 @@ final class TaskCoordinator: AssistantControlling {
         settle: @escaping @Sendable () async -> Void = { try? await Task.sleep(for: .milliseconds(300)) },
         waitForPause: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
         isInstalled: @escaping @Sendable (String) async -> Bool = { _ in false },
-        now: @escaping @Sendable () -> ContinuousClock.Instant = { ContinuousClock.now }
+        now: @escaping @Sendable () -> ContinuousClock.Instant = { ContinuousClock.now },
+        settleAfterAction: (@Sendable () async -> Void)? = nil
     ) {
         self.presenter = presenter
         self.screen = screen
@@ -154,6 +156,7 @@ final class TaskCoordinator: AssistantControlling {
         self.holdKeyModifiers = holdKeyModifiers
         self.asksLess = asksLess
         self.settle = settle
+        self.settleAfterAction = settleAfterAction ?? settle
         self.waitForPause = waitForPause
         self.isInstalled = isInstalled
         self.now = now
@@ -815,7 +818,7 @@ final class TaskCoordinator: AssistantControlling {
         run.watch.action(at: self.now())
         run.steps.append(TaskStep(action))
         run.refusals = 0
-        if settles { await settle() }
+        if settles { await settleAfterAction() }
         return isAlive(run) ? .carryOn : .over
     }
 
