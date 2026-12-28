@@ -1,8 +1,8 @@
 # Swoop
 
-A macOS menu bar app. Hold a key and talk, or type: Swoop looks at the screen, then clicks and types for you.
-It gets its answers from the `claude` program on your Mac, signed in with your own subscription. It is for personal
-use, and what it asks Claude counts against your plan.
+A macOS menu bar app. Hold a key or click a button and talk, or type: Swoop looks at the screen, then clicks and
+types for you. It gets its answers from the `claude` program on your Mac, signed in with your own subscription. It is
+for personal use, and what it asks Claude counts against your plan.
 
 ## Status
 
@@ -46,8 +46,8 @@ Choose the permissions entry in Swoop's menu for the first three.
 - **Screen Recording**: a picture of the screen when the window's text is not enough. It can show the whole
   display, including other apps' windows, and is sent to Claude.
 - **Input Monitoring**: see double Escape.
-- **Speech Recognition and Microphone**: talking. macOS asks the first time you hold the talk key; after
-  allowing them, hold it again. Speech is turned into text on your Mac.
+- **Speech Recognition and Microphone**: talking. macOS asks the first time you hold the talk key
+  or click the microphone; after allowing them, do it again if nothing happens. Speech is turned into text on your Mac.
 
 With each request Claude is also sent the front app's name, window title and what is in that window,
 **including text in fields and documents** (not what is in password fields). This happens in practice mode too.
@@ -57,12 +57,16 @@ Without the certificate from the install steps, macOS may ask for these again af
 ## Using it
 
 - Talk: hold **Control+Shift+Space**, speak, let go.
+- Or click the **microphone** in the command bar, speak, and click it again. It is filled while the microphone is on,
+  and the menu bar shows a microphone too. Saying "stop listening" at the end, or after "and" or a pause, does the same
+  as the second click. The microphone also goes off after 30 seconds without words, or after a minute in all; what you
+  said is then put in the text field and not sent. Locking the screen turns it off and drops what you said.
 - While you are still talking, Swoop already acts on a leading "open ..." for an app, or for YouTube, Google,
   Gmail, Google Maps or Google Calendar, for example "open Chrome and open YouTube". Everything else waits until
-  you let go.
+  you let go or click again.
 - Talk during a task to hold it, then say "stop", "continue" or "resume", or a new request to replace it.
 - Type: choose **Open command bar** in the menu, or open Swoop again from Launchpad.
-- Stop: press **Escape twice**.
+- Stop: press **Escape twice**. This also turns off a microphone that you clicked on, and drops what you said.
 - Using the mouse or keyboard pauses a task. **Resume** carries on.
 - The menu has the model choice, **Practice mode** (still reads the screen and asks Claude, but
   only shows what it would do) and spoken replies.

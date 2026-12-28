@@ -35,6 +35,9 @@ protocol SpeechRecognizing: AnyObject {
     func requestPermission() async -> VoicePermission
     /// `onEvent` is called in the order things happened.
     func start(onEvent: @escaping @MainActor @Sendable (SpeechEvent) -> Void) throws
+    /// Returns once the microphone runs undisturbed, so that nothing said from then on is lost. Call it after `start`.
+    /// Throws when the microphone does not come to that.
+    func waitUntilSteady() async throws
     /// Stops the microphone at once, then returns the text. It may stop waiting for the final text early when `hurryIf`
     /// is true of the words heard so far.
     func finish(hurryIf: @escaping @MainActor @Sendable (String) -> Bool) async -> SpokenText
@@ -55,10 +58,22 @@ enum VoiceActivity: Equatable, Sendable {
 
 extension SpeechRecognizing {
     var doubt: String? { nil }
+    func waitUntilSteady() async throws {}
 }
 
-/// The hold-to-talk state machine. The microphone is on only in `.listening`, which is only
-/// entered while the key is held.
+/// What turned the microphone on.
+enum TalkSource: Sendable {
+    /// Held: letting go ends the recording.
+    case key
+    /// Clicked: a second click ends the recording.
+    case button
+}
+
+/// The state machine behind the talk key and the microphone button. The microphone is on only in `.listening`, and for a
+/// moment before it in `.starting`. Both are only entered while the key is held or the button is on.
+///
+/// No release will come for the button, so its recording also ends after a time without words, and when the user says
+/// so. Only a click, letting go of the key, or being asked to stop listening sends what was said.
 @MainActor
 final class VoiceSession {
     enum State: Equatable {
@@ -70,16 +85,26 @@ final class VoiceSession {
 
     /// Why a recording ended.
     private enum Ending {
-        case released, timeLimit, recognitionStopped, deviceChanged
+        case released, askedOff, quiet, timeLimit, recognitionStopped, deviceChanged
 
-        @MainActor func notice(hasText: Bool) -> String {
+        @MainActor func notice(hasText: Bool, from source: TalkSource) -> String {
             switch self {
-            case .released: return hasText ? unfinishedNotice : nothingHeardNotice
+            case .released, .askedOff:
+                if hasText { return unfinishedNotice }
+                return source == .key ? nothingHeardNotice : nothingHeardByButtonNotice
+            case .quiet: return quietNotice
             case .timeLimit: return tooLongNotice
-            case .recognitionStopped: return stoppedNotice
+            case .recognitionStopped: return source == .key ? stoppedNotice : stoppedByButtonNotice
             case .deviceChanged: return deviceNotice
             }
         }
+    }
+
+    /// What became of the words.
+    private enum Delivery {
+        case sent
+        /// Holds the text left for the user to check, if any.
+        case notSent(String?)
     }
 
     static let unsupportedNotice = "Voice needs speech recognition on this Mac, and it is not ready for your language. "
@@ -96,19 +121,40 @@ final class VoiceSession {
     static let unfinishedNotice =
         "Swoop may have missed the end of that, so nothing was sent. Check the text, then choose Go."
     static let nothingHeardNotice = "Swoop did not hear anything. Hold the key while you talk."
+    static let nothingHeardByButtonNotice = "Swoop did not hear anything. Click the microphone, then talk."
+    static let stoppedByButtonNotice = "Speech recognition stopped by itself, so nothing was sent."
+    static let quietNotice = "The microphone went off because you stopped talking, and nothing was sent."
     static let alreadySentNotice = "Swoop is working on what you just said. Stop it before giving a new command."
 
+    /// Longer than this without a new word counts as a pause.
+    static let pause = Duration.seconds(1)
+
     private(set) var state: State = .idle
-    /// The key went down again and has not come up since.
-    private var isHeld = false
+    /// What turned the present or last recording on.
+    private(set) var source: TalkSource = .key
+    /// Asked for while the last recording was finishing: the key went down again and has not come up since, or the
+    /// button was clicked.
+    private var next: TalkSource?
+    /// Why the last recording ended.
+    private var lastEnding: Ending?
     /// Changes when a session is cancelled, so late results are ignored.
     private var generation = 0
     /// The latest asynchronous step, so tests can wait for it.
     private(set) var work: Task<Void, Never>?
     private var limit: Task<Void, Never>?
+    private var quiet: Task<Void, Never>?
+    /// "Stop listening" was heard, and more words may still change that.
+    private var asked: Task<Void, Never>?
+    /// The words so far, when they last changed, and what they were at the last pause.
+    private var words = ""
+    private var changedAt: ContinuousClock.Instant
+    private var settled = ""
 
     private let speech: SpeechRecognizing
     private let waitForLimit: @Sendable () async throws -> Void
+    private let waitForQuiet: @Sendable () async throws -> Void
+    private let waitForMore: @Sendable () async throws -> Void
+    private let now: () -> ContinuousClock.Instant
 
     var onActivity: (VoiceActivity) -> Void = { _ in }
     /// Receives a complete command. Returns true if it was sent.
@@ -127,20 +173,38 @@ final class VoiceSession {
 
     init(
         speech: SpeechRecognizing,
-        waitForLimit: @escaping @Sendable () async throws -> Void = { try await Task.sleep(for: .seconds(60)) }
+        waitForLimit: @escaping @Sendable () async throws -> Void = { try await Task.sleep(for: .seconds(60)) },
+        waitForQuiet: @escaping @Sendable () async throws -> Void = { try await Task.sleep(for: .seconds(30)) },
+        waitForMore: @escaping @Sendable () async throws -> Void = { try await Task.sleep(for: .milliseconds(500)) },
+        now: @escaping () -> ContinuousClock.Instant = { ContinuousClock.now }
     ) {
         self.speech = speech
         self.waitForLimit = waitForLimit
+        self.waitForQuiet = waitForQuiet
+        self.waitForMore = waitForMore
+        self.now = now
+        changedAt = now()
     }
 
-    /// While the last recording is still finishing, a new one starts afterwards if the key is still held.
-    func press() {
-        isHeld = true
-        guard state == .idle else { return }
+    /// Whether the microphone is on because of this, or is about to come on.
+    func isOn(from source: TalkSource) -> Bool {
+        next == source || (self.source == source && (state == .starting || state == .listening))
+    }
+
+    /// The user said "stop listening", and the last words are being worked out. A click now was meant to do the same.
+    var isFinishingAsAsked: Bool { state == .finishing && lastEnding == .askedOff }
+
+    /// While the last recording is still finishing, a new one starts afterwards if it is still wanted then.
+    func press(from source: TalkSource = .key) {
+        guard state == .idle else {
+            if state == .finishing { next = source }
+            return
+        }
         guard speech.isOnDeviceSupported else {
             onNotice(Self.unsupportedNotice)
             return
         }
+        self.source = source
         state = .starting
         let current = generation
         work = Task {
@@ -148,15 +212,17 @@ final class VoiceSession {
             // Letting go of the key while a prompt was up has already cancelled this.
             guard current == generation else { return }
             switch permission {
-            case .granted: begin(current)
+            case .granted: await begin(current)
             case .microphoneDenied: fail(Self.deniedNotice)
             case .speechDenied: fail(Self.speechDeniedNotice)
             }
         }
     }
 
-    func release() {
-        isHeld = false
+    /// Ends only a recording that the same thing started.
+    func release(from source: TalkSource = .key) {
+        if next == source { next = nil }
+        guard self.source == source else { return }
         switch state {
         case .idle, .finishing: break
         case .starting: cancel()
@@ -164,15 +230,27 @@ final class VoiceSession {
         }
     }
 
+    /// Throws the button's recording away. One with the talk key goes on.
+    func cancelButton() {
+        if next == .button { next = nil }
+        if source == .button { cancel() }
+    }
+
     func cancel() {
-        isHeld = false
+        next = nil
         guard state != .idle else { return }
         generation += 1
         state = .idle
-        limit?.cancel()
+        stopTimers()
         speech.cancel()
         onDiscarded(nil)
         onActivity(.off)
+    }
+
+    private func stopTimers() {
+        limit?.cancel()
+        quiet?.cancel()
+        asked?.cancel()
     }
 
     private func fail(_ notice: String) {
@@ -180,26 +258,31 @@ final class VoiceSession {
         onNotice(notice)
     }
 
-    private func begin(_ current: Int) {
+    private func begin(_ current: Int) async {
         do {
             try speech.start { [weak self] event in
                 guard let self, current == self.generation, self.state == .listening else { return }
                 switch event {
-                case .partial(let text):
-                    self.onActivity(.listening(heard: text))
-                    self.onHeard(text)
+                case .partial(let text): self.hear(text)
                 case .ended: self.end(.recognitionStopped)
                 case .deviceChanged: self.end(.deviceChanged)
                 }
             }
-        } catch SpeechError.recognitionUnavailable {
-            fail(Self.unavailableNotice)
-            return
+            try await speech.waitUntilSteady()
         } catch {
-            fail(Self.failedNotice)
+            guard current == generation else { return }
+            speech.cancel()
+            if case SpeechError.recognitionUnavailable = error {
+                fail(Self.unavailableNotice)
+            } else {
+                fail(Self.failedNotice)
+            }
             return
         }
+        // Letting go of the key or a second click meanwhile has already cancelled this.
+        guard current == generation else { return }
         state = .listening
+        (words, settled, changedAt) = ("", "", now())
         onActivity(.listening(heard: ""))
         onBegan()
         // In case the release event is lost, the microphone does not stay on.
@@ -208,13 +291,56 @@ final class VoiceSession {
             guard let self, current == self.generation, self.state == .listening else { return }
             self.end(.timeLimit)
         }
+        waitForSilence()
+    }
+
+    private func hear(_ text: String) {
+        onActivity(.listening(heard: text))
+        guard source == .button else {
+            onHeard(text)
+            return
+        }
+        let isNew = text != words
+        if isNew {
+            let time = now()
+            if time - changedAt >= Self.pause { settled = words }
+            (words, changedAt) = (text, time)
+            waitForSilence()
+        }
+        let reading = StopListening.read(text, settled: settled)
+        switch reading {
+        case .no, .unsure: onHeard(text)
+        case .yes(let rest): if !rest.isEmpty { onHeard(rest) }
+        }
+        guard isNew else { return }
+        asked?.cancel()
+        guard reading != .no else { return }
+        asked = after(waitForMore, .askedOff)
+    }
+
+    /// Starts the time without words afresh. The talk key needs no such limit: somebody is holding it.
+    private func waitForSilence() {
+        guard source == .button else { return }
+        quiet?.cancel()
+        quiet = after(waitForQuiet, .quiet)
+    }
+
+    /// Ends this recording after a wait, unless the wait is cancelled first.
+    private func after(_ wait: @escaping @Sendable () async throws -> Void, _ ending: Ending) -> Task<Void, Never> {
+        let current = generation
+        return Task { [weak self] in
+            do { try await wait() } catch { return }
+            guard !Task.isCancelled, let self, current == self.generation, self.state == .listening else { return }
+            self.end(ending)
+        }
     }
 
     private func end(_ ending: Ending) {
         // Only a new press may start another recording.
-        isHeld = false
+        next = nil
+        lastEnding = ending
         state = .finishing
-        limit?.cancel()
+        stopTimers()
         // Each recording has its own number, so nothing left over from this one reaches the next.
         generation += 1
         let current = generation
@@ -229,13 +355,16 @@ final class VoiceSession {
             state = .idle
             onActivity(.off)
             // Read first, because sending a command cancels voice, which forgets the key.
-            let isHeldAgain = isHeld
-            if deliver(spoken, ending) {
-                if isHeldAgain { onNotice(Self.alreadySentNotice) }
-            } else {
-                let text = spoken.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                onDiscarded(text.isEmpty ? nil : text)
-                if isHeld, state == .idle { press() }
+            let isWantedAgain = next != nil
+            switch deliver(spoken, ending) {
+            case .sent:
+                next = nil
+                if isWantedAgain { onNotice(Self.alreadySentNotice) }
+            case .notSent(let text):
+                onDiscarded(text)
+                let again = next
+                next = nil
+                if let again, state == .idle { press(from: again) }
             }
         }
     }
@@ -251,13 +380,34 @@ final class VoiceSession {
         return (starts + ["and", "then"]).contains(said.last ?? "")
     }
 
-    /// Sends the text only if it is complete and the user ended the recording. True if it was sent.
-    private func deliver(_ spoken: SpokenText, _ ending: Ending) -> Bool {
-        let text = spoken.text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if ending == .released, !text.isEmpty, spoken.isFinal || mayRunUnfinished(text) { return onTranscript(text) }
+    /// Sends the text only if it is complete and the user ended the recording.
+    private func deliver(_ spoken: SpokenText, _ ending: Ending) -> Delivery {
+        var text = spoken.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        switch ending {
+        case .released:
+            // The user may say it and click as well.
+            if source == .button, case .yes(let rest) = StopListening.read(text, settled: settled) {
+                if rest.isEmpty { return .notSent(nil) }
+                text = rest
+            }
+        case .askedOff:
+            // Read again, because the final text may say something else.
+            guard case .yes(let rest) = StopListening.read(text, settled: settled) else { return keep(text, ending) }
+            if rest.isEmpty { return .notSent(nil) }
+            text = rest
+        case .quiet, .timeLimit, .recognitionStopped, .deviceChanged:
+            return keep(text, ending)
+        }
+        guard !text.isEmpty, spoken.isFinal || mayRunUnfinished(text) else { return keep(text, ending) }
+        return onTranscript(text) ? .sent : .notSent(text)
+    }
+
+    /// Leaves the text for the user to check, and says why.
+    private func keep(_ text: String, _ ending: Ending) -> Delivery {
         if !text.isEmpty { onUnfinishedText(text) }
-        let why = ending == .released && !text.isEmpty ? speech.doubt.map { " (\($0))" } ?? "" : ""
-        onNotice(ending.notice(hasText: !text.isEmpty) + why)
-        return false
+        let isByUser = ending == .released || ending == .askedOff
+        let why = isByUser && !text.isEmpty ? speech.doubt.map { " (\($0))" } ?? "" : ""
+        onNotice(ending.notice(hasText: !text.isEmpty, from: source) + why)
+        return .notSent(text.isEmpty ? nil : text)
     }
 }

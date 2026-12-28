@@ -5,10 +5,10 @@ import SwoopShared
 /// The command bar: a small floating pill. At rest it is the field and the settings; while something is going
 /// on, a line under the field says what. At most one main (filled) button is shown at a time.
 ///
-/// Stop stays in one place, whatever the status and however long the text below it: moving the mouse towards
-/// it pauses the task, and the click must still land on Stop.
+/// Stop and the microphone stay in one place, whatever the status and however long the text below them: moving the
+/// mouse towards them pauses the task, and the click must still land. So nothing that changes may be to their right.
 struct CommandBarView: View {
-    static let contentWidth: CGFloat = 420
+    static let contentWidth: CGFloat = 460
     /// Longer status text scrolls.
     static let maximumCharacters = 400
     static let maximumLineBreaks = 6
@@ -48,9 +48,11 @@ struct CommandBarView: View {
                 .onSubmit { model.submit() }
                 .accessibilityLabel("Command")
             mainButton
+            MicrophoneButton(isOn: model.isListening) { model.toggleMicrophone() }
+                .disabled(!model.canUseMicrophone)
             Button("Stop", role: .destructive) { model.stop() }
                 .buttonStyle(.swoopSecondary)
-                .disabled(!model.canStop)
+                .disabled(!model.canPressStop)
             Button { model.close() } label: {
                 Image(systemName: "xmark")
                     .font(Typography.caption.weight(.semibold))
