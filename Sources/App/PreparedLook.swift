@@ -27,7 +27,9 @@ extension TaskCoordinator {
             guard let stamp = await stamped.windowStamp() else { return nil }
             let snapshot = await stamped.snapshot()
             guard !Task.isCancelled, await stamped.windowStamp() == stamp else { return nil }
-            if ImageNeed.isNeeded(for: snapshot), let self, let listening, listening.warming == nil {
+            // Asked again after the last wait: the task may have been stopped meanwhile.
+            if ImageNeed.isNeeded(for: snapshot), !Task.isCancelled, let self, let listening, listening.warming == nil,
+               !listening.isLookDropped, !listening.isStopped {
                 // The picture is thrown away. The capture it starts gives the real one sooner.
                 listening.warming = Task { [screen = self.screen] in _ = try? await screen.image() }
             }
@@ -38,19 +40,27 @@ extension TaskCoordinator {
     /// For a recording that came to nothing: ends the reading and any capture.
     func dropLook(_ listening: Listening) {
         guard listening.look != nil || listening.warming != nil else { return }
-        let look = listening.look
-        let warming = listening.warming
-        listening.look = nil
-        listening.warming = nil
-        look?.cancel()
-        warming?.cancel()
+        let looking = cancelLook(listening)
         let earlier = cleanup
         let screen = self.screen
         cleanup = Task {
             await earlier?.value
+            await looking.value
+            await screen.stop()
+        }
+    }
+
+    /// Cancels the reading and the capture at once. The task returned ends when both have. They stay where they are, so
+    /// that a later stop waits for them too.
+    func cancelLook(_ listening: Listening?) -> Task<Void, Never> {
+        listening?.isLookDropped = true
+        let look = listening?.look
+        let warming = listening?.warming
+        look?.cancel()
+        warming?.cancel()
+        return Task {
             _ = await look?.value
             await warming?.value
-            await screen.stop()
         }
     }
 
@@ -59,7 +69,6 @@ extension TaskCoordinator {
     func preparedSnapshot(for run: Run) async -> ScreenSnapshot? {
         guard run.rounds == 1, run.steps.isEmpty, let early = run.early, early.tried.isEmpty, !early.isInterrupted,
               let pending = early.look else { return nil }
-        early.look = nil
         guard let stamped = screen as? any WindowStamping, let look = await pending.value,
               look.taken.duration(to: now()) <= PreparedLook.maxAge,
               await stamped.windowStamp() == look.stamp else { return nil }

@@ -39,6 +39,8 @@ extension TaskCoordinator {
         var look: Task<PreparedLook?, Never>?
         /// Gets the capture ready, when a picture will be wanted.
         var warming: Task<Void, Never>?
+        /// The reading is no longer wanted, so no capture is started.
+        var isLookDropped = false
 
         init(gate: StepGate, mark: StopGate.Mark) {
             self.gate = gate
@@ -120,6 +122,12 @@ extension TaskCoordinator {
         if let listening { prepareLook(listening) }
     }
 
+    /// What was said has been dealt with. A request has taken the time by now; "wait" or "continue" leaves it, and it
+    /// must not be counted for a later task.
+    func forgetRelease() {
+        releasedAt = nil
+    }
+
     /// Only short "open ..." commands: whatever was lost from the end, opening these does no harm. A long name is
     /// more likely other words run into it.
     func mayRunUnfinished(_ text: String) -> Bool {
@@ -129,9 +137,9 @@ extension TaskCoordinator {
     }
 
     func voiceEnded(unsent text: String?) {
+        releasedAt = nil
         guard let ended = listening else { return }
         listening = nil
-        releasedAt = nil
         ended.stopTimer()
         ended.isBlocked = true
         dropLook(ended)

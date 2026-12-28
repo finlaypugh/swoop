@@ -200,7 +200,7 @@ final class TaskCoordinator: AssistantControlling {
         run.early = early
         run.mark = mark
         run.earlier = recent.words(at: now())
-        recent.add(text, at: now())
+        remember(text)
         run.watch = Stopwatch(releasedAt: releasedAt, textAt: now())
         releasedAt = nil
         // An early open may still be under way, and beginning now would cut it off.
@@ -236,7 +236,7 @@ final class TaskCoordinator: AssistantControlling {
         run.lacksPicture = old.lacksPicture
         run.watch = Stopwatch(releasedAt: releasedAt, textAt: now())
         releasedAt = nil
-        recent.add(text, at: now())
+        remember(text)
         do {
             run.session = try hands.begin(since: mark)
         } catch {
@@ -244,6 +244,12 @@ final class TaskCoordinator: AssistantControlling {
             return
         }
         start(run)
+    }
+
+    /// Keeps a request for follow-ups. Text to be typed is not kept: it may be private.
+    private func remember(_ text: String) {
+        if case .type? = InstantCommands.action(for: text) { return }
+        recent.add(text, at: now())
     }
 
     private func start(_ run: Run) {
@@ -391,12 +397,11 @@ final class TaskCoordinator: AssistantControlling {
         waiter?.resume(returning: false)
         let model = self.model
         let screen = self.screen
-        // Waited for, so that it cannot start the capture again after the stop.
-        let warming = run.early?.warming
-        warming?.cancel()
+        // Waited for, so that nothing can start the capture again after the stop.
+        let looking = cancelLook(run.early)
         cleanup = Task {
             await model.cancel()
-            await warming?.value
+            await looking.value
             await screen.stop()
         }
         presenter?.hideMarker()
@@ -438,7 +443,8 @@ final class TaskCoordinator: AssistantControlling {
         await model.newTask()
         guard isAlive(run) else { return }
 
-        let route = router.startTask(run.request)
+        // A change to a task that has asked a model keeps its model, unless the change names one.
+        let route = run.isAmendment && run.rounds > 0 ? router.amendTask(run.request) : router.startTask(run.request)
         if case .choiceChanged(let choice) = route.decision {
             finish(run, "The model is now \(Self.name(choice)).")
             return
@@ -664,9 +670,8 @@ final class TaskCoordinator: AssistantControlling {
     /// the model.
     private static func summary(for run: Run) -> String? {
         guard run.rounds > 1 || !run.steps.isEmpty || !run.earlier.isEmpty || run.isAmendment else { return nil }
-        // The request of this round already holds the latest change.
-        let request = run.isAmendment
-            ? run.words.dropLast().joined(separator: "; then changed to: ") : run.request + run.note
+        // Every change is named: a later round, or a new process, is told of them nowhere else.
+        let request = run.isAmendment ? run.words.joined(separator: "; then changed to: ") : run.request + run.note
         return TaskSummary.make(request: request, steps: run.steps, earlier: run.earlier)
     }
 

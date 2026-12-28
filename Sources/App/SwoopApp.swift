@@ -77,6 +77,7 @@ final class SwoopApp: NSObject, NSApplicationDelegate {
             isInstalled: { await InstalledApps.has($0) }, settleAfterAction: { await settling.wait() })
         interface.delegate = coordinator
         interface.onTalkKeyReleased = { [weak coordinator] in coordinator?.talkReleased() }
+        interface.onSpokenHandled = { [weak coordinator] in coordinator?.forgetRelease() }
         interface.timingTitle = { [weak coordinator] in coordinator?.lastTimings?.summary }
         if let updater = Updater.bundled() {
             interface.updateEntry = PermissionsMenuEntry(title: { updater.title }, open: { updater.start() })

@@ -21,6 +21,14 @@ final class TimingTests: XCTestCase {
         XCTAssertEqual(harness.coordinator.lastTimings?.summary, "Last task: text 0.4 s; model 1.4 s; first step 1.4 s")
     }
 
+    func testAReleaseThatLedToNoRequestIsNotCountedLater() async {
+        let harness = Harness()
+        harness.coordinator.talkReleased()
+        harness.coordinator.forgetRelease()
+        await harness.run("scroll down")
+        XCTAssertNil(harness.coordinator.lastTimings?.toText)
+    }
+
     func testATypedRequestHasNoTimeToTheText() async {
         let harness = Harness()
         await harness.run("scroll down")
