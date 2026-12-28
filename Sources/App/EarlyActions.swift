@@ -57,6 +57,7 @@ extension TaskCoordinator {
         listening = nil
         unsent = nil
         releasedAt = nil
+        recent.prune(at: now())
         // Without double Escape nothing is opened early. Submitting reports the problem.
         guard current == nil, startMonitoring() == nil else { return }
         let fresh = Listening(gate: StepGate(asksLess: asksLess), mark: hands.mark)
