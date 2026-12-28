@@ -66,12 +66,21 @@ final class SpokenOpensTests: XCTestCase {
         }
     }
 
-    func testOnlyOpenAndLaunchStartWhileTheUserSpeaks() {
-        XCTAssertEqual(read("switch to Mail and"), [])
-        XCTAssertEqual(read("go to YouTube and"), [])
-        let mixed = SpokenOpens.read("open Chrome and go to YouTube")
-        XCTAssertEqual(mixed.opens.map(\.name), ["Chrome"])
-        XCTAssertEqual(mixed.tail, "go to YouTube")
+    func testLooserVerbsStartWhileTheUserSpeaks() {
+        let spoken = SpokenOpens.read("open Chrome, then switch to Mail, and go to YouTube")
+        XCTAssertEqual(spoken.opens.map(\.name), ["Chrome", "Mail", "YouTube"])
+        XCTAssertEqual(spoken.opens.map(\.verb), ["open", "switch to", "go to"])
+        XCTAssertEqual(spoken.opens.map(\.isComplete), [true, true, false])
+        XCTAssertEqual(spoken.tail, "")
+        let rest = spoken.rest(without: Array(spoken.opens.prefix(1)))
+        XCTAssertEqual(rest, "switch to Mail and go to YouTube")
+    }
+
+    func testEarlyReadingStopsAtTheFirstClauseItDoesNotUnderstand() {
+        for text in ["go to the second email and open Mail", "switch to YouTube and open Mail",
+                     "scroll down and open Mail", "go back and open Mail", "open a new tab and open Mail"] {
+            XCTAssertEqual(SpokenOpens.read(text).opens, [], text)
+        }
     }
 
     func testTheGoogleWebsiteDoesNotStandForGoogleChrome() {

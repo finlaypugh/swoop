@@ -13,7 +13,8 @@ import SwoopShared
 /// - Nothing runs while a question is open or the task is paused.
 /// - In practice mode nothing is handed to the mouse and keyboard at all.
 /// - After any await, a task that was stopped or replaced does nothing more.
-/// - While the user is still speaking, only apps and the fixed websites are opened, through the same gate.
+/// - While the user is still speaking, only apps and the fixed websites are opened or brought up, through the same
+///   gate.
 @MainActor
 final class TaskCoordinator: AssistantControlling {
     /// Most requests to the model in one task.
@@ -114,7 +115,7 @@ final class TaskCoordinator: AssistantControlling {
     private let settle: @Sendable () async -> Void
     private let settleAfterAction: @Sendable () async -> Void
     let waitForPause: @Sendable (Duration) async throws -> Void
-    private let isInstalled: @Sendable (String) async -> Bool
+    let isInstalled: @Sendable (String) async -> Bool
     let now: @Sendable () -> ContinuousClock.Instant
 
     /// How long the parts of the last task took.
@@ -856,7 +857,7 @@ final class TaskCoordinator: AssistantControlling {
                 let done = openedEarly(run) + opens[..<index]
                 if !done.isEmpty {
                     run.note = Self.openedNote(run.request, done)
-                    run.request = opens[index...].map { "open " + $0.name }.joined(separator: " and ")
+                    run.request = opens[index...].map { $0.verb + " " + $0.name }.joined(separator: " and ")
                 }
                 return false
             }
