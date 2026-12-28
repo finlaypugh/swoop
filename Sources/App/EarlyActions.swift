@@ -1,5 +1,6 @@
 import Foundation
 import SwoopActing
+import SwoopBrain
 import SwoopCore
 import SwoopShared
 
