@@ -55,6 +55,42 @@ final class FollowUpTests: XCTestCase {
         XCTAssertNil(harness.model.requests.last?.taskSummary)
     }
 
+    func testALaterRoundIsStillToldOfTheCorrection() async {
+        let harness = Harness([nil, [#"{"cmd":"look"}"#], [#"{"cmd":"done"}"#]])
+        harness.coordinator.submit("start the music")
+        await harness.until { harness.model.requests.count == 1 }
+        harness.coordinator.talkOver()
+        harness.coordinator.submit("no, the quiet one")
+        await harness.until { !harness.coordinator.isRunning }
+        XCTAssertEqual(harness.model.requests.count, 3)
+        XCTAssertEqual(harness.model.requests.last?.taskSummary?.contains("no, the quiet one"), true)
+    }
+
+    func testACorrectionKeepsTheStrongerModel() async {
+        let harness = Harness([[#"{"cmd":"escalate"}"#], nil, [#"{"cmd":"done"}"#]])
+        harness.coordinator.submit("start the music")
+        await harness.until { harness.model.requests.count == 2 }
+        harness.coordinator.talkOver()
+        harness.coordinator.submit("no, the other one")
+        await harness.until { !harness.coordinator.isRunning }
+        XCTAssertEqual(harness.model.requests.map(\.tier), [.haiku, .sonnet, .sonnet])
+    }
+
+    func testTextToBeTypedIsNotRemembered() async {
+        let harness = Harness()
+        harness.coordinator.submit(#"type "zebra""#)
+        harness.coordinator.stop()
+        await harness.run("tell me what is here")
+        XCTAssertNil(harness.model.requests.last?.taskSummary)
+    }
+
+    func testCallingSomethingOffIsNotACorrection() {
+        for text in ["actually, cancel", "no, stop it", "no, stop that", "actually stop that", "no, cancel it",
+                     "no, never mind", "actually don't", "no, don\u{2019}t"] {
+            XCTAssertFalse(Correction.isOne(text), text)
+        }
+    }
+
     func testOnlyCertainOpeningsMakeACorrection() {
         for text in ["No, the other one", "actually the second", "instead use Notes", "please also copy it"] {
             XCTAssertTrue(Correction.isOne(text), text)

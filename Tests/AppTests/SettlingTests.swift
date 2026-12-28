@@ -43,11 +43,21 @@ final class SettlingTests: XCTestCase {
         return begun.duration(to: clock.now)
     }
 
-    func testAWindowThatIsStillIsNotWaitedFor() async {
+    func testAWindowThatNeverChangesGetsNoLessThanTheFixedWait() async {
         let screen = ChangingScreen([3])
         let taken = await time(screen)
-        XCTAssertEqual(taken, .milliseconds(200))
-        XCTAssertEqual(screen.reads, 3)
+        XCTAssertEqual(taken, Settling.fixed)
+        XCTAssertEqual(screen.reads, 5)
+    }
+
+    func testAWindowThatHasChangedAndStoppedIsNotWaitedFor() async {
+        let taken = await time(ChangingScreen([1, 2]))
+        XCTAssertEqual(taken, .milliseconds(250))
+    }
+
+    func testAnAppThatReactsLateIsStillWaitedFor() async {
+        let taken = await time(ChangingScreen([1, 1, 1, 2]))
+        XCTAssertEqual(taken, .milliseconds(350))
     }
 
     func testAWindowThatSettlesLateIsWaitedFor() async {

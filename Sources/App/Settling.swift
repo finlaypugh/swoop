@@ -31,6 +31,8 @@ struct Settling: Sendable {
         guard await pause(Self.start) else { return }
         var last: Signature?
         var same = 0
+        // Until something has changed, the app may simply not have reacted yet.
+        var hasChanged = false
         while !Task.isCancelled {
             let reading = now()
             let seen = await screen.snapshot()
@@ -43,10 +45,12 @@ struct Settling: Sendable {
             let signature = Signature(
                 app: seen.app, title: seen.windowTitle, count: seen.elements.count,
                 focusRole: seen.focused?.role, focusFrame: seen.focused?.frame)
+            if let last, signature != last { hasChanged = true }
             same = signature == last ? same + 1 : 0
             last = signature
-            // The same over two pauses, or as long as is worth waiting.
-            if same >= 2 || begun.duration(to: now()) >= Self.cap { return }
+            let waited = begun.duration(to: now())
+            // The same over two pauses, or as long as is worth waiting. Without a change, no less than the fixed wait.
+            if waited >= Self.cap || same >= 2 && (hasChanged || waited >= Self.fixed) { return }
             guard await pause(Self.interval) else { return }
         }
     }

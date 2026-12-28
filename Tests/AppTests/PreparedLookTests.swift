@@ -10,11 +10,26 @@ private final class StampedScreen: WindowStamping, @unchecked Sendable {
     private var stampCount = 0
     private var stopCount = 0
     private var title = "One"
+    private var imageCount = 0
+    private var isHolding = false
+    private var held: [CheckedContinuation<Void, Never>] = []
 
     var reads: Int { lock.withLock { readCount } }
     var stamps: Int { lock.withLock { stampCount } }
     var stops: Int { lock.withLock { stopCount } }
+    var images: Int { lock.withLock { imageCount } }
     func changeWindow() { lock.withLock { title = "Two" } }
+    /// From now on a reading does not finish until `release`.
+    func hold() { lock.withLock { isHolding = true } }
+
+    func release() {
+        let waiting: [CheckedContinuation<Void, Never>] = lock.withLock {
+            isHolding = false
+            defer { held = [] }
+            return held
+        }
+        for continuation in waiting { continuation.resume() }
+    }
 
     private var current: ScreenSnapshot {
         ScreenSnapshot(
@@ -23,12 +38,22 @@ private final class StampedScreen: WindowStamping, @unchecked Sendable {
     }
 
     func snapshot() async -> ScreenSnapshot {
-        lock.withLock { readCount += 1 }
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            let isFree: Bool = lock.withLock {
+                readCount += 1
+                if isHolding { held.append(continuation) }
+                return !isHolding
+            }
+            if isFree { continuation.resume() }
+        }
         return current
     }
 
     func glance() async -> ScreenSnapshot { current }
-    func image() async throws -> ScreenImage { throw CancellationError() }
+    func image() async throws -> ScreenImage {
+        lock.withLock { imageCount += 1 }
+        throw CancellationError()
+    }
     func stop() async { lock.withLock { stopCount += 1 } }
 
     func windowStamp() async -> WindowStamp? {
@@ -84,6 +109,22 @@ final class PreparedLookTests: XCTestCase {
         await harness.until { harness.hands.performed == [.openApp(name: "Chrome")] }
         await harness.run("open Chrome and tell me a joke")
         XCTAssertEqual(screen.reads, 2)
+    }
+
+    func testStoppingDuringTheFirstReadingStartsNoCapture() async {
+        let screen = StampedScreen()
+        screen.hold()
+        let harness = Harness(screen: screen)
+        harness.coordinator.voiceBegan()
+        await harness.until { screen.reads == 1 }
+        harness.coordinator.submit("start the music")
+        try? await Task.sleep(for: .milliseconds(50))
+        harness.coordinator.stop()
+        try? await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(screen.stops, 0, "the capture is stopped only once nothing can start it again")
+        screen.release()
+        await harness.until { screen.stops == 1 }
+        XCTAssertEqual(screen.images, 0)
     }
 
     func testADroppedRecordingSendsNothingAndStopsTheCapture() async {

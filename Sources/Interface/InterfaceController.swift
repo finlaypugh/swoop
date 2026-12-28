@@ -44,6 +44,8 @@ public final class InterfaceController: AssistantPresenting {
     public var timingTitle: (@MainActor () -> String?)?
     /// Called when the talk key is let go of.
     public var onTalkKeyReleased: (() -> Void)?
+    /// Called once what was said has been dealt with, whether or not it was a request.
+    public var onSpokenHandled: (() -> Void)?
     private var observers: [(center: NotificationCenter, token: NSObjectProtocol)] = []
     private var isStarted = false
     /// After `shutdown()` nothing opens a window again.
@@ -200,8 +202,10 @@ public final class InterfaceController: AssistantPresenting {
         voice.press()
     }
 
-    private func send(spoken text: String) -> Bool {
-        isTalkingOver ? model.submitOverTask(text) : model.submitSpoken(text)
+    func send(spoken text: String) -> Bool {
+        let isDealtWith = isTalkingOver ? model.submitOverTask(text) : model.submitSpoken(text)
+        onSpokenHandled?()
+        return isDealtWith
     }
 
     private func voiceChanged(_ activity: VoiceActivity) {

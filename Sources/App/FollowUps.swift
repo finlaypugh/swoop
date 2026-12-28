@@ -30,7 +30,12 @@ enum Correction {
     private static let openings: Set<String> = ["no", "actually", "instead", "also"]
 
     static func isOne(_ text: String) -> Bool {
-        let words = text.lowercased().split { !$0.isLetter }.filter { $0 != "please" }
-        return words.first.map { openings.contains(String($0)) } ?? false
+        var words = text.lowercased().filter { $0 != "'" && $0 != "\u{2019}" }
+            .split { !$0.isLetter }.map { String($0) }.filter { $0 != "please" }
+        guard let first = words.first, openings.contains(first) else { return false }
+        while let next = words.first, openings.contains(next) { words.removeFirst() }
+        // Calling something off is not a change to carry on with.
+        if let next = words.first, ["stop", "cancel", "nevermind", "dont"].contains(next) { return false }
+        return !words.starts(with: ["never", "mind"])
     }
 }
