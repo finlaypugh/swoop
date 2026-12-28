@@ -54,6 +54,26 @@ final class SpokenOpensTests: XCTestCase {
         }
     }
 
+    func testAChainMayUseOtherVerbs() {
+        for text in ["switch to Mail and Notes", "go to Mail then bring up Notes", "open Mail, switch to Notes."] {
+            XCTAssertEqual(OpenChain.read(text)?.map(\.name), ["Mail", "Notes"], text)
+        }
+        XCTAssertEqual(OpenChain.read("open Chrome and go to YouTube")?.last?.action, .openSite(.youtube))
+        for text in ["switch to Mail", "open Chrome and go to the second email", "open Mail and go to settings",
+                     "switch to Mail and YouTube", "open Chrome and go back", "open Chrome and open a new tab",
+                     "go to Mail and", "switch to Sonnet and open Mail"] {
+            XCTAssertNil(OpenChain.read(text), text)
+        }
+    }
+
+    func testOnlyOpenAndLaunchStartWhileTheUserSpeaks() {
+        XCTAssertEqual(read("switch to Mail and"), [])
+        XCTAssertEqual(read("go to YouTube and"), [])
+        let mixed = SpokenOpens.read("open Chrome and go to YouTube")
+        XCTAssertEqual(mixed.opens.map(\.name), ["Chrome"])
+        XCTAssertEqual(mixed.tail, "go to YouTube")
+    }
+
     func testTheGoogleWebsiteDoesNotStandForGoogleChrome() {
         let done = SpokenOpens.read("open Google").opens
         XCTAssertNil(SpokenOpens.read("open Google Chrome").rest(without: done))
