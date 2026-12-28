@@ -67,7 +67,7 @@ final class FollowUpTests: XCTestCase {
     }
 
     func testACorrectionKeepsTheStrongerModel() async {
-        let harness = Harness([[#"{"cmd":"escalate"}"#], nil, [#"{"cmd":"done"}"#]])
+        let harness = Harness([[#"{"cmd":"escalate","reason":"hard"}"#], nil, [#"{"cmd":"done"}"#]])
         harness.coordinator.submit("start the music")
         await harness.until { harness.model.requests.count == 2 }
         harness.coordinator.talkOver()

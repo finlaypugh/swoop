@@ -94,7 +94,7 @@ public enum InstantCommands {
         "and", "then", "or", "also", "after", "before", "new", "tab", "window", "link", "file", "folder", "menu",
         "page", "website", "site", "email", "message", "document", "first", "second", "last", "next", "latest",
         "everything", "all", "app", "apps", "click", "type", "press", "scroll", "send", "delete", "search", "go",
-        "find", "play", "not", "dont", "without",
+        "find", "play", "not", "dont", "without", "open", "launch", "quit", "close", "hide", "stop", "switch",
     ]
 
     private static func appName(_ words: [String]) -> String? {
