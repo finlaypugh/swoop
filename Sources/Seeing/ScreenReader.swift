@@ -123,6 +123,38 @@ public actor ScreenReader: ScreenReading {
     }
 }
 
+/// Which window is in front, told without reading what is in it.
+public struct WindowStamp: Equatable, Sendable {
+    public let bundleID: String
+    public let title: String?
+    public let frame: ScreenRect
+
+    public init(bundleID: String, title: String?, frame: ScreenRect) {
+        self.bundleID = bundleID
+        self.title = title
+        self.frame = frame
+    }
+}
+
+/// A screen that can say cheaply whether the same window is still in front.
+public protocol WindowStamping: ScreenReading {
+    /// Nil when it cannot be told.
+    func windowStamp() async -> WindowStamp?
+}
+
+extension ScreenReader: WindowStamping {
+    public func windowStamp() async -> WindowStamp? {
+        guard system.isAccessibilityAllowed, let front = await system.frontApp(),
+              front.processID != system.ownProcessID else { return nil }
+        let system = self.system
+        return await Self.offActor { _ -> WindowStamp? in
+            guard let frame = system.windowFrame(processID: front.processID) else { return nil }
+            return WindowStamp(
+                bundleID: front.bundleID, title: system.windowTitle(processID: front.processID), frame: frame)
+        }
+    }
+}
+
 /// Tells a blocked thread that its task was cancelled.
 private final class CancelFlag: @unchecked Sendable {
     private let lock = NSLock()

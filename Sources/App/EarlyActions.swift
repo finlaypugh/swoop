@@ -32,6 +32,10 @@ extension TaskCoordinator {
         var timer: Task<Void, Never>?
         var timed: SpokenOpen?
         var chain: Task<Void, Never>?
+        /// The front window, read while the user speaks.
+        var look: Task<PreparedLook?, Never>?
+        /// Gets the capture ready, when a picture will be wanted.
+        var warming: Task<Void, Never>?
 
         init(gate: StepGate, mark: StopGate.Mark) {
             self.gate = gate
@@ -48,13 +52,16 @@ extension TaskCoordinator {
     // MARK: While the user is speaking
 
     func voiceBegan() {
+        if let old = listening { dropLook(old) }
         listening?.stopTimer()
         listening = nil
         unsent = nil
         releasedAt = nil
         // Without double Escape nothing is opened early. Submitting reports the problem.
         guard current == nil, startMonitoring() == nil else { return }
-        listening = Listening(gate: StepGate(asksLess: asksLess), mark: hands.mark)
+        let fresh = Listening(gate: StepGate(asksLess: asksLess), mark: hands.mark)
+        listening = fresh
+        prepareLook(fresh)
     }
 
     func voiceHeard(_ words: String) {
@@ -101,6 +108,8 @@ extension TaskCoordinator {
     /// The talk key was let go of.
     func talkReleased() {
         releasedAt = now()
+        // Read again while the last words are worked out, so that the reading is fresh.
+        if let listening { prepareLook(listening) }
     }
 
     /// Only short "open ..." commands: whatever was lost from the end, opening these does no harm. A long name is
@@ -117,6 +126,7 @@ extension TaskCoordinator {
         releasedAt = nil
         ended.stopTimer()
         ended.isBlocked = true
+        dropLook(ended)
         if let text, ended.chain != nil { unsent = (text, ended, now().advanced(by: .seconds(60))) }
     }
 
