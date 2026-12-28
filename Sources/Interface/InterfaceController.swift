@@ -47,6 +47,7 @@ public final class InterfaceController: AssistantPresenting {
     public var onTalkKeyReleased: (() -> Void)?
     /// Called once what was said has been dealt with, whether or not it was a request.
     public var onSpokenHandled: (() -> Void)?
+    private(set) var lockWatcher: LockWatcher?
     private var observers: [(center: NotificationCenter, token: NSObjectProtocol)] = []
     private var isStarted = false
     /// After `shutdown()` nothing opens a window again.
@@ -125,6 +126,7 @@ public final class InterfaceController: AssistantPresenting {
         observe(NSWorkspace.sessionDidResignActiveNotification, in: workspace) { $0.cancelVoice() }
         // Nobody would see that the button left the microphone on.
         observe(NSWorkspace.screensDidSleepNotification, in: workspace) { $0.cancelVoice() }
+        lockWatcher = LockWatcher { [weak self] in self?.cancelVoice() }
         observe(NSApplication.didChangeScreenParametersNotification, in: .default) { $0.windows.displaysChanged() }
     }
 
@@ -175,6 +177,8 @@ public final class InterfaceController: AssistantPresenting {
         menuBar = nil
         for observer in observers { observer.center.removeObserver(observer.token) }
         observers = []
+        lockWatcher?.stop()
+        lockWatcher = nil
         windows.hideMarker()
         windows.hideConfirmation()
         windows.hideCommandBar()
@@ -343,7 +347,7 @@ extension InterfaceController: ViewModelHost {
 
     func toggleMicrophone() {
         // While the key is held, letting go of it ends the recording.
-        guard !voice.isOn(from: .key) else { return }
+        guard !voice.isOn(from: .key), !voice.isFinishingAsAsked else { return }
         if voice.isOn(from: .button) {
             onTalkKeyReleased?()
             voice.release(from: .button)

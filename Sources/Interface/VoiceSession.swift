@@ -35,6 +35,9 @@ protocol SpeechRecognizing: AnyObject {
     func requestPermission() async -> VoicePermission
     /// `onEvent` is called in the order things happened.
     func start(onEvent: @escaping @MainActor @Sendable (SpeechEvent) -> Void) throws
+    /// Returns once the microphone runs undisturbed, so that nothing said from then on is lost. Call it after `start`.
+    /// Throws when the microphone does not come to that.
+    func waitUntilSteady() async throws
     /// Stops the microphone at once, then returns the text. It may stop waiting for the final text early when `hurryIf`
     /// is true of the words heard so far.
     func finish(hurryIf: @escaping @MainActor @Sendable (String) -> Bool) async -> SpokenText
@@ -55,6 +58,7 @@ enum VoiceActivity: Equatable, Sendable {
 
 extension SpeechRecognizing {
     var doubt: String? { nil }
+    func waitUntilSteady() async throws {}
 }
 
 /// What turned the microphone on.
@@ -65,8 +69,8 @@ enum TalkSource: Sendable {
     case button
 }
 
-/// The state machine behind the talk key and the microphone button. The microphone is on only in `.listening`, which
-/// is only entered while the key is held or the button is on.
+/// The state machine behind the talk key and the microphone button. The microphone is on only in `.listening`, and for a
+/// moment before it in `.starting`. Both are only entered while the key is held or the button is on.
 ///
 /// No release will come for the button, so its recording also ends after a time without words, and when the user says
 /// so. Only a click, letting go of the key, or being asked to stop listening sends what was said.
@@ -131,6 +135,8 @@ final class VoiceSession {
     /// Asked for while the last recording was finishing: the key went down again and has not come up since, or the
     /// button was clicked.
     private var next: TalkSource?
+    /// Why the last recording ended.
+    private var lastEnding: Ending?
     /// Changes when a session is cancelled, so late results are ignored.
     private var generation = 0
     /// The latest asynchronous step, so tests can wait for it.
@@ -185,6 +191,9 @@ final class VoiceSession {
         next == source || (self.source == source && (state == .starting || state == .listening))
     }
 
+    /// The user said "stop listening", and the last words are being worked out. A click now was meant to do the same.
+    var isFinishingAsAsked: Bool { state == .finishing && lastEnding == .askedOff }
+
     /// While the last recording is still finishing, a new one starts afterwards if it is still wanted then.
     func press(from source: TalkSource = .key) {
         guard state == .idle else {
@@ -203,7 +212,7 @@ final class VoiceSession {
             // Letting go of the key while a prompt was up has already cancelled this.
             guard current == generation else { return }
             switch permission {
-            case .granted: begin(current)
+            case .granted: await begin(current)
             case .microphoneDenied: fail(Self.deniedNotice)
             case .speechDenied: fail(Self.speechDeniedNotice)
             }
@@ -249,7 +258,7 @@ final class VoiceSession {
         onNotice(notice)
     }
 
-    private func begin(_ current: Int) {
+    private func begin(_ current: Int) async {
         do {
             try speech.start { [weak self] event in
                 guard let self, current == self.generation, self.state == .listening else { return }
@@ -259,13 +268,19 @@ final class VoiceSession {
                 case .deviceChanged: self.end(.deviceChanged)
                 }
             }
-        } catch SpeechError.recognitionUnavailable {
-            fail(Self.unavailableNotice)
-            return
+            try await speech.waitUntilSteady()
         } catch {
-            fail(Self.failedNotice)
+            guard current == generation else { return }
+            speech.cancel()
+            if case SpeechError.recognitionUnavailable = error {
+                fail(Self.unavailableNotice)
+            } else {
+                fail(Self.failedNotice)
+            }
             return
         }
+        // Letting go of the key or a second click meanwhile has already cancelled this.
+        guard current == generation else { return }
         state = .listening
         (words, settled, changedAt) = ("", "", now())
         onActivity(.listening(heard: ""))
@@ -323,6 +338,7 @@ final class VoiceSession {
     private func end(_ ending: Ending) {
         // Only a new press may start another recording.
         next = nil
+        lastEnding = ending
         state = .finishing
         stopTimers()
         // Each recording has its own number, so nothing left over from this one reaches the next.
@@ -369,7 +385,11 @@ final class VoiceSession {
         var text = spoken.text.trimmingCharacters(in: .whitespacesAndNewlines)
         switch ending {
         case .released:
-            break
+            // The user may say it and click as well.
+            if source == .button, case .yes(let rest) = StopListening.read(text, settled: settled) {
+                if rest.isEmpty { return .notSent(nil) }
+                text = rest
+            }
         case .askedOff:
             // Read again, because the final text may say something else.
             guard case .yes(let rest) = StopListening.read(text, settled: settled) else { return keep(text, ending) }

@@ -16,10 +16,14 @@ enum StopListening {
     private static let phrases = [["stop", "listening"], ["microphone", "off"]]
     private static let connectors: Set<String> = ["and", "then", "please", "ok", "okay", "um", "uh"]
     private static let doubts: Set<String> = ["no", "actually", "wait"]
+    /// Calls off what was said before.
+    private static let callOffs = [
+        ["never", "mind"], ["nevermind"], ["cancel"], ["cancel", "that"], ["forget", "it"], ["scratch", "that"],
+    ]
     /// After one of these, what follows may be something to write down.
     private static let dictation: Set<String> = [
         "say", "saying", "says", "write", "type", "reply", "respond", "tell", "ask", "message", "text", "note", "dictate",
-        "called", "titled", "named",
+        "called", "titled", "named", "email", "send", "put", "add",
     ]
 
     /// `settled` is what had been heard when the user last paused.
@@ -35,11 +39,17 @@ enum StopListening {
             tokens.removeLast()
             isJoined = true
         }
-        guard let last = tokens.last else { return .yes(rest: "") }
-        let isTakenBack = doubts.contains(plain(last))
+        let left = tokens.map { plain($0) }
+        // "No, stop listening" takes nothing back when nothing came before it.
+        let matter = Array(left.drop(while: { doubts.contains($0) || connectors.contains($0) }))
+        guard let last = matter.last else { return .yes(rest: "") }
+        let rest = tokens.joined(separator: " ")
+        // "Cancel, stop listening" is a command like any other.
+        if callOffs.contains(matter) { return .yes(rest: rest) }
+        let isTakenBack = doubts.contains(last) || callOffs.contains { matter.suffix($0.count).elementsEqual($0) }
         guard isAfterPause || isJoined || isTakenBack else { return .no }
-        if isTakenBack || tokens.contains(where: { dictation.contains(plain($0)) }) { return .unsure }
-        return .yes(rest: tokens.joined(separator: " "))
+        if isTakenBack || matter.contains(where: { dictation.contains($0) }) { return .unsure }
+        return .yes(rest: rest)
     }
 
     private static func words(_ text: String) -> [String] {
