@@ -61,7 +61,7 @@ private struct ButtonBody: View {
     let borderOnlyWhenIncreased: Bool
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: Radius.control, style: .continuous)
+        let shape = Capsule(style: .continuous)
         configuration.label
             .font(Typography.body.weight(.medium))
             .foregroundStyle(foreground)

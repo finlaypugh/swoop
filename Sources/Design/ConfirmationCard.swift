@@ -136,6 +136,7 @@ private struct ConfirmationContent: View {
     var body: some View {
         FloatingPanel(accessibilityLabel: "Confirmation") {
             VStack(alignment: .leading, spacing: Spacing.large) {
+                heading
                 message
                 buttons
             }
@@ -174,6 +175,18 @@ private struct ConfirmationContent: View {
     /// When the click or key press being handled was made. If the app was busy, that was some time ago.
     private static var eventTime: TimeInterval {
         min(NSApplication.shared.currentEvent?.timestamp ?? now, now)
+    }
+
+    /// Says who is asking, above the question itself. It never scrolls away.
+    private var heading: some View {
+        Label {
+            Text("Swoop is asking first")
+                .foregroundStyle(SwoopColor.secondaryText)
+        } icon: {
+            Image(systemName: "hand.raised.fill")
+                .foregroundStyle(SwoopColor.warning)
+        }
+        .font(Typography.caption.weight(.semibold))
     }
 
     /// The title scrolls with the detail, because it may hold on-screen text of any length too.

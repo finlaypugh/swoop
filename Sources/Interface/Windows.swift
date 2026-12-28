@@ -65,7 +65,8 @@ final class SwoopPanel: NSPanel {
 /// The real windows.
 @MainActor
 final class AppKitWindows: InterfaceWindows {
-    private static let barWidth: CGFloat = 568
+    /// The command bar's content, its panel's padding and the clear space for the shadow.
+    private static let barWidth: CGFloat = CommandBarView.contentWidth + 2 * (Spacing.large + Spacing.extraLarge)
     /// Used until the content has been measured.
     private static let firstBarHeight: CGFloat = 320
 
