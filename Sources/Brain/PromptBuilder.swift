@@ -36,9 +36,15 @@ public enum TaskSummary {
     /// Longest summary, in Unicode scalars.
     static let maxLength = 5_000
 
-    /// Builds the summary from the user's request and the most recent steps.
-    public static func make(request: String, steps: [TaskStep] = []) -> String {
-        var parts = ["The user asked: \(ScreenText.clean(request, limit: maxRequest))."]
+    /// Builds the summary from the user's request and the most recent steps. `earlier` holds requests of the user's
+    /// from shortly before, oldest first.
+    public static func make(request: String, steps: [TaskStep] = [], earlier: [String] = []) -> String {
+        var parts: [String] = []
+        if !earlier.isEmpty {
+            let list = earlier.map { "\"\(ScreenText.clean($0, limit: 200))\"" }.joined(separator: ", ")
+            parts.append("The user's earlier requests, already dealt with, only to show what words like \"it\" mean: \(list).")
+        }
+        parts.append("The user asked: \(ScreenText.clean(request, limit: maxRequest)).")
         if !steps.isEmpty {
             parts.append("Done so far: \(steps.suffix(12).map(\.rawValue).joined(separator: "; ")).")
         }

@@ -30,6 +30,8 @@ final class TaskCoordinator: AssistantControlling {
     static let noPictureNote = "Swoop could not take a picture of the screen. Allow Screen Recording for Swoop in "
         + "System Settings, Privacy & Security."
     static let talkingText = "Paused while you talk. Say stop, continue or a new request."
+    static let amendedNote = " (Note from Swoop: this changes the task under way. Carry on with it, changed as said. "
+        + "Do not repeat what was already done.)"
     static let brokenText = "The last reply could not be read. Reply only with command lines. Here is the screen now."
     static let failedText = "The last step failed, and part of it may have been done. Look before going on."
     static let resumedText = "The user used the mouse or keyboard, so the task paused, and has now resumed. "
@@ -39,6 +41,12 @@ final class TaskCoordinator: AssistantControlling {
     final class Run {
         /// What is still to be done.
         var request: String
+        /// The user's own words for this task as said: the request, then each change to it.
+        var words: [String]
+        /// The user's own words from shortly before this task.
+        var earlier: [String] = []
+        /// The words change a task that was under way, so they mean nothing to the rules that need no model.
+        var isAmendment: Bool { words.count > 1 }
         /// Swoop's note to the model about what was done while the user was speaking.
         var note = ""
         var early: Listening?
@@ -70,6 +78,7 @@ final class TaskCoordinator: AssistantControlling {
         init(request: String, practice: Bool, gate: StepGate) {
             self.gate = gate
             self.request = request
+            words = [request]
             self.practice = practice
         }
     }
@@ -111,6 +120,7 @@ final class TaskCoordinator: AssistantControlling {
     private(set) var lastTimings: TaskTimings?
     /// When the talk key was last let go of.
     var releasedAt: ContinuousClock.Instant?
+    var recent = RecentRequests()
 
     var listening: Listening?
     /// A recording whose text was left for the user to check, so that sending it opens nothing twice.
@@ -154,7 +164,14 @@ final class TaskCoordinator: AssistantControlling {
     // MARK: From the user
 
     func submit(_ text: String) {
-        if let old = current { end(old, with: .idle) }
+        if let old = current {
+            // A card on screen is never answered or changed by words.
+            if old.isPaused, old.question == nil, listening == nil, Correction.isOne(text) {
+                amend(old, with: text)
+                return
+            }
+            end(old, with: .idle)
+        }
         var early = listening
         let isFromRecording = early != nil
         listening = nil
@@ -178,6 +195,8 @@ final class TaskCoordinator: AssistantControlling {
             request: text, practice: isPracticeMode, gate: early?.gate ?? StepGate(asksLess: asksLess))
         run.early = early
         run.mark = mark
+        run.earlier = recent.words(at: now())
+        recent.add(text, at: now())
         run.watch = Stopwatch(releasedAt: releasedAt, textAt: now())
         releasedAt = nil
         // An early open may still be under way, and beginning now would cut it off.
@@ -190,6 +209,40 @@ final class TaskCoordinator: AssistantControlling {
                 return
             }
         }
+        start(run)
+    }
+
+    /// Carries a task on with a change the user asked for: the same gate, so the same steps count, and whatever of the
+    /// last reply had not run is dropped.
+    private func amend(_ old: Run, with text: String) {
+        end(old, with: .idle)
+        let mark = hands.mark
+        if let problem = startMonitoring() {
+            presenter?.show(status: .failed(problem))
+            return
+        }
+        let run = Run(request: text, practice: old.practice || isPracticeMode, gate: old.gate)
+        run.words = old.words + [text]
+        run.earlier = old.earlier
+        run.note = Self.amendedNote
+        run.mark = mark
+        run.steps = old.steps
+        run.practised = old.practised
+        run.rounds = old.rounds
+        run.lacksPicture = old.lacksPicture
+        run.watch = Stopwatch(releasedAt: releasedAt, textAt: now())
+        releasedAt = nil
+        recent.add(text, at: now())
+        do {
+            run.session = try hands.begin(since: mark)
+        } catch {
+            presenter?.show(status: .failed(Self.message(error)))
+            return
+        }
+        start(run)
+    }
+
+    private func start(_ run: Run) {
         current = run
         presenter?.show(status: .thinking)
         let earlier = cleanup
@@ -376,44 +429,7 @@ final class TaskCoordinator: AssistantControlling {
             await chain.value
             guard isAlive(run) else { return }
         }
-        // After an app that never came to the front, the model has to look before the rest is done.
-        let isOutOfFront = run.early?.isOutOfFront == true
-        var chain: [SpokenOpen]?
-        if !isOutOfFront {
-            chain = await openChain(run.request)
-            guard isAlive(run) else { return }
-        }
-        if let opens = chain {
-            let done = openedEarly(run)
-            record(done, run)
-            // Each early open accounts for one name only: "Notes" and "Sticky Notes" are two apps.
-            var left = opens
-            for early in done {
-                let exact = left.firstIndex { $0.name.lowercased() == early.name.lowercased() }
-                if let index = exact ?? left.firstIndex(where: { $0.isSame(as: early) }) { left.remove(at: index) }
-            }
-            chain = left
-            if left.isEmpty {
-                finish(run, "Done.")
-                return
-            }
-        } else if !leaveOutEarly(run) {
-            finish(run, "Done.")
-            return
-        }
-        if run.session == nil, !run.isPaused, let mark = run.mark {
-            do {
-                run.session = try hands.begin(since: mark)
-            } catch {
-                end(run, with: .failed(Self.message(error)))
-                return
-            }
-        }
-        if let chain {
-            if await openEach(chain, run) { return }
-        } else if !isOutOfFront, let action = await instantAction(run.request), await instant(action, run) {
-            return
-        }
+        if !run.isAmendment, await performWithoutModel(run) { return }
         guard isAlive(run) else { return }
         await model.newTask()
         guard isAlive(run) else { return }
@@ -458,6 +474,50 @@ final class TaskCoordinator: AssistantControlling {
                 return
             }
         }
+    }
+
+    /// Does what needs no model: what is left of a chain of opens, or one simple action. True when that is the end of it.
+    private func performWithoutModel(_ run: Run) async -> Bool {
+        // After an app that never came to the front, the model has to look before the rest is done.
+        let isOutOfFront = run.early?.isOutOfFront == true
+        var chain: [SpokenOpen]?
+        if !isOutOfFront {
+            chain = await openChain(run.request)
+            guard isAlive(run) else { return true }
+        }
+        if let opens = chain {
+            let done = openedEarly(run)
+            record(done, run)
+            // Each early open accounts for one name only: "Notes" and "Sticky Notes" are two apps.
+            var left = opens
+            for early in done {
+                let exact = left.firstIndex { $0.name.lowercased() == early.name.lowercased() }
+                if let index = exact ?? left.firstIndex(where: { $0.isSame(as: early) }) { left.remove(at: index) }
+            }
+            chain = left
+            if left.isEmpty {
+                finish(run, "Done.")
+                return true
+            }
+        } else if !leaveOutEarly(run) {
+            finish(run, "Done.")
+            return true
+        }
+        if run.session == nil, !run.isPaused, let mark = run.mark {
+            do {
+                run.session = try hands.begin(since: mark)
+            } catch {
+                end(run, with: .failed(Self.message(error)))
+                return true
+            }
+        }
+        if let chain {
+            return await openEach(chain, run)
+        }
+        if !isOutOfFront, let action = await instantAction(run.request) {
+            return await instant(action, run)
+        }
+        return false
     }
 
     /// The tier for the next request, asking about Fable first if need be. Nil when the task is over.
@@ -540,8 +600,7 @@ final class TaskCoordinator: AssistantControlling {
         }
         let request = ModelRequest(
             text: isPictureRefused ? text + Self.noPictureText : text, snapshot: seen, image: image, tier: tier,
-            taskSummary: run.rounds > 1 || !run.steps.isEmpty
-                ? TaskSummary.make(request: run.request + run.note, steps: run.steps) : nil)
+            taskSummary: Self.summary(for: run))
 
         run.gate.beginReply()
         var reader = ReplyReader()
@@ -595,6 +654,16 @@ final class TaskCoordinator: AssistantControlling {
             return .over
         }
         return .carryOn
+    }
+
+    /// What a new process is told. Only the user's own words and fixed kinds of step, nothing from the screen or from
+    /// the model.
+    private static func summary(for run: Run) -> String? {
+        guard run.rounds > 1 || !run.steps.isEmpty || !run.earlier.isEmpty || run.isAmendment else { return nil }
+        // The request of this round already holds the latest change.
+        let request = run.isAmendment
+            ? run.words.dropLast().joined(separator: "; then changed to: ") : run.request + run.note
+        return TaskSummary.make(request: request, steps: run.steps, earlier: run.earlier)
     }
 
     private func handle(
