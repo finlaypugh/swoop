@@ -162,6 +162,7 @@ final class TaskCoordinator: AssistantControlling {
         if early == nil, let kept = unsent, kept.text == text, now() < kept.until { early = kept.listening }
         unsent = nil
         if early?.isStopped == true, isFromRecording {
+            if let early { dropLook(early) }
             hands.stop()
             presenter?.show(status: .finished("Stopped."))
             return
@@ -169,6 +170,7 @@ final class TaskCoordinator: AssistantControlling {
         // Taken now, so that a stop from here on keeps the task from ever acting.
         let mark = (isFromRecording ? early?.mark : nil) ?? hands.mark
         if let problem = startMonitoring() {
+            if let early { dropLook(early) }
             presenter?.show(status: .failed(problem))
             return
         }
@@ -183,6 +185,7 @@ final class TaskCoordinator: AssistantControlling {
             do {
                 run.session = try hands.begin(since: mark)
             } catch {
+                if let early { dropLook(early) }
                 presenter?.show(status: .failed(Self.message(error)))
                 return
             }
@@ -331,8 +334,12 @@ final class TaskCoordinator: AssistantControlling {
         waiter?.resume(returning: false)
         let model = self.model
         let screen = self.screen
+        // Waited for, so that it cannot start the capture again after the stop.
+        let warming = run.early?.warming
+        warming?.cancel()
         cleanup = Task {
             await model.cancel()
+            await warming?.value
             await screen.stop()
         }
         presenter?.hideMarker()
@@ -507,7 +514,13 @@ final class TaskCoordinator: AssistantControlling {
     /// One request and its reply.
     private func round(_ run: Run, text: String, tier: ModelTier) async -> Outcome {
         show(.thinking, for: run)
-        let seen = await screen.snapshot()
+        let seen: ScreenSnapshot
+        if let prepared = await preparedSnapshot(for: run) {
+            seen = prepared
+        } else {
+            guard isAlive(run) else { return .over }
+            seen = await screen.snapshot()
+        }
         guard isAlive(run) else { return .over }
         var image: ScreenImage?
         var isPictureRefused = false
