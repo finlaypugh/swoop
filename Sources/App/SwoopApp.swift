@@ -76,10 +76,14 @@ final class SwoopApp: NSObject, NSApplicationDelegate {
             monitor: monitor, holdKeyModifiers: holdKey.modifiers, asksLess: true,
             isInstalled: { await InstalledApps.has($0) }, settleAfterAction: { await settling.wait() },
             pointer: { CGEvent(source: nil).map { ScreenPoint(x: Double($0.location.x), y: Double($0.location.y)) } })
-        interface.delegate = coordinator
-        interface.onTalkKeyReleased = { [weak coordinator] in coordinator?.talkReleased() }
-        interface.onSpokenHandled = { [weak coordinator] in coordinator?.forgetRelease() }
-        coordinator.onEmergencyStop = { [weak interface] in interface?.cancelButtonMicrophone() }
+        coordinator.connect(to: interface)
+        coordinator.talkKeyWentDown = { ignore.talkKeyIsDown() }
+        coordinator.isTalkKeyUp = { ignore.areModifiersUp || Self.areModifiersUp(holdKey) }
+        coordinator.hasFirmInput = { [weak monitor] time in
+            let parts = time.components
+            let seconds = Double(parts.seconds) + Double(parts.attoseconds) / 1e18
+            return monitor?.hasFirmInput(since: ProcessInfo.processInfo.systemUptime - seconds) ?? true
+        }
         interface.timingTitle = { [weak coordinator] in coordinator?.lastTimings?.summary }
         if let updater = Updater.bundled() {
             interface.updateEntry = PermissionsMenuEntry(title: { updater.title }, open: { updater.start() })
@@ -97,6 +101,16 @@ final class SwoopApp: NSObject, NSApplicationDelegate {
             // After launching is done, because the question waits for an answer.
             Task { Permissions.open() }
         }
+    }
+
+    /// What macOS says is held. Only for when the events that let go of the talk key were missed: after Swoop's own
+    /// keys it can be wrong, but none are sent while the talk key is down.
+    private static func areModifiersUp(_ key: HoldKey) -> Bool {
+        let flags = CGEventSource.flagsState(.hidSystemState)
+        return !(key.modifiers.contains(.control) && flags.contains(.maskControl))
+            && !(key.modifiers.contains(.shift) && flags.contains(.maskShift))
+            && !(key.modifiers.contains(.option) && flags.contains(.maskAlternate))
+            && !(key.modifiers.contains(.command) && flags.contains(.maskCommand))
     }
 
     /// Opening the app again, as from Launchpad, shows the command bar: there is no window or Dock icon.
