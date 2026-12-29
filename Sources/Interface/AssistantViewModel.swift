@@ -190,6 +190,11 @@ public final class AssistantViewModel {
         self.commands = commands
     }
 
+    /// The list of an earlier recording says nothing about the next task.
+    private func forgetFinishedCommands() {
+        if !hasOpenCommands { commands = nil }
+    }
+
     /// The microphone is about to come on for new commands. Practice mode that was turned off during a task ends now,
     /// unless something is still under way, as it does before a typed command.
     func endPracticeModeIfDue() {
@@ -208,7 +213,10 @@ public final class AssistantViewModel {
             isKeepingTalk = false
         case .listening(let words):
             // Only at the start: a notice that arrives while listening must stay to be seen.
-            if !isListening { passingNotice = nil }
+            if !isListening {
+                passingNotice = nil
+                if !isKeepingTalk { forgetFinishedCommands() }
+            }
             (isListening, isFinishing, heard) = (true, false, words)
         case .finishing:
             (isListening, isFinishing) = (false, true)
@@ -300,6 +308,8 @@ public final class AssistantViewModel {
             delegate.setPracticeMode(false)
         }
         isTaskRequested = true
+        // Commands that are still under way are shown again by the App, with this one among them.
+        commands = nil
         delegate.submit(command)
         return true
     }

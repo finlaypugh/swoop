@@ -617,6 +617,41 @@ final class KeepTalkingTests: XCTestCase {
         XCTAssertEqual(talk.model.requests.count, 1)
     }
 
+    func testWhatFollowsADroppedCommandIsDroppedToo() async {
+        for isThrownAway in [false, true] {
+            let talk = TalkHarness([[click, done]])
+            talk.begin()
+            talk.say("close this tab")
+            talk.say("open Mail")
+            talk.say("find the first link")
+            XCTAssertEqual(talk.talk.states, [.waitingForEnd, .waiting, .waiting])
+            if isThrownAway {
+                talk.talk.stopListening()
+            } else {
+                talk.talk.isOn = false
+                talk.coordinator.talkEnded(.unsure(talk.talk.text, notice: "An example."))
+            }
+            await talk.until { talk.isOver() }
+            // Opening Mail means the same whatever came before it.
+            XCTAssertEqual(talk.hands.performed, [.openApp(name: "Mail")])
+            XCTAssertEqual(talk.model.requests.count, 0)
+            XCTAssertEqual(talk.talk.kept, isThrownAway ? [] : ["close this tab and then find the first link"])
+        }
+    }
+
+    func testAnUnsureEndingIsSaidEvenWithoutAList() async {
+        let talk = TalkHarness([[done]])
+        talk.begin()
+        talk.say("find the report")
+        await talk.until { talk.talk.states == [.done(nil)] }
+        talk.talk.isOn = false
+        talk.coordinator.talkEnded(.unsure("", notice: "An example."))
+        await talk.until { talk.isOver() }
+        XCTAssertNil(talk.talk.view)
+        XCTAssertEqual(talk.talk.notices, ["An example."])
+        XCTAssertEqual(talk.talk.kept, [])
+    }
+
     func testLostSoundLeavesTheWordsBeforeItForChecking() async {
         let talk = TalkHarness()
         talk.begin()
@@ -627,6 +662,11 @@ final class KeepTalkingTests: XCTestCase {
         talk.coordinator.talkHeard(.startedAgain)
         talk.say("open Mail")
         await talk.until { talk.hands.performed == [.openApp(name: "Mail")] }
+        // The words in the text field are still spoken of at the end.
+        talk.talk.isOn = false
+        talk.coordinator.talkEnded(.unsure("", notice: "An example."))
+        await talk.until { talk.isOver() }
+        XCTAssertEqual(talk.talk.notices.last?.contains(TaskCoordinator.restNotice), true)
     }
 
     func testAFreshStartOfSpeechRepeatsNothing() async {

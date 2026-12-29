@@ -18,6 +18,8 @@ final class LongTranscript {
         case goOn
         /// Give Speech a new request.
         case renew
+        /// The same after a moment, because Speech ended without having heard a word and may do so again.
+        case renewLater(Duration)
         /// Speech cannot go on, or words were lost in the middle.
         case stop
     }
@@ -29,6 +31,8 @@ final class LongTranscript {
     /// Speech gave up this often in `quickly` without hearing a word: it does not work.
     static let mostFailures = 3
     static let quickly = Duration.seconds(10)
+    /// The wait after the first failure. It grows with each one.
+    static let retryDelay = Duration.milliseconds(300)
 
     /// The text of the present request.
     private(set) var text = ""
@@ -92,9 +96,9 @@ final class LongTranscript {
         if text.isEmpty {
             failures = failures.filter { $0.duration(to: now) < Self.quickly } + [now]
             if failures.count >= Self.mostFailures { return .stop }
-        } else {
-            failures = []
+            return .renewLater(Self.retryDelay * failures.count)
         }
+        failures = []
         return .renew
     }
 
@@ -109,6 +113,12 @@ final class LongTranscript {
     }
 
     // MARK: The last words
+
+    /// The user has finished, and no more sound comes. After a pause nothing was cut off, also where Speech does not mark
+    /// the end of a phrase.
+    func soundEnded(at now: ContinuousClock.Instant = .now) {
+        if isBetweenPhrases(at: now) { isPhraseOver = true }
+    }
 
     /// Takes in what comes after the sound has ended.
     func applyLast(_ update: Update, at now: ContinuousClock.Instant = .now) {

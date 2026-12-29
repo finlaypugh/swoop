@@ -40,18 +40,21 @@ final class LongTranscriptTests: XCTestCase {
         XCTAssertEqual(events.suffix(2), [.long(.words("open Mail", .phraseEnd)), .long(.startedAgain)])
         XCTAssertEqual(transcript.text, "")
         // "No speech detected" after silence.
-        XCTAssertEqual(transcript.apply(.failed(domain: "kAFAssistantErrorDomain", code: 1110), at: at(20)), .renew)
+        XCTAssertEqual(transcript.apply(.failed(domain: "kAFAssistantErrorDomain", code: 1110), at: at(20)), .renewLater(.milliseconds(300)))
     }
 
     func testItGivesUpWhenSpeechDoesNotWork() {
         let transcript = make()
         let nothing = LongTranscript.Update.failed(domain: "kAFAssistantErrorDomain", code: 1110)
-        XCTAssertEqual(transcript.apply(nothing, at: at(1)), .renew)
-        XCTAssertEqual(transcript.apply(nothing, at: at(2)), .renew)
+        // Not at once, and more slowly the second time.
+        XCTAssertEqual(transcript.apply(nothing, at: at(1)), .renewLater(.milliseconds(300)))
+        XCTAssertEqual(transcript.apply(heard("", final: true), at: at(2)), .renewLater(.milliseconds(600)))
         XCTAssertEqual(transcript.apply(nothing, at: at(3)), .stop)
         // Spread over a long silence it is no fault.
         let patient = make()
-        for second in [1.0, 20, 40, 60, 80] { XCTAssertEqual(patient.apply(nothing, at: at(second)), .renew) }
+        for second in [1.0, 20, 40, 60, 80] {
+            XCTAssertEqual(patient.apply(nothing, at: at(second)), .renewLater(.milliseconds(300)))
+        }
         // Dictation is switched off.
         XCTAssertEqual(make().apply(.failed(domain: "kLSRErrorDomain", code: 201), at: at(1)), .stop)
         // An error in the middle of a phrase may have lost words.
@@ -95,6 +98,27 @@ final class LongTranscriptTests: XCTestCase {
         for last in [heard("", final: true), error, nil] {
             result = await ending([heard("delete the")], last)
             XCTAssertEqual(result, SpokenText(text: "delete the", isFinal: false))
+        }
+    }
+
+    func testAnEndingAfterAPauseIsFinalWithoutASignFromSpeech() async {
+        func ending(_ last: LongTranscript.Update?, after pause: Double, adding more: String? = nil) async -> Bool {
+            let transcript = make()
+            _ = transcript.apply(heard("open Mail"), at: at(1))
+            transcript.soundEnded(at: at(1 + pause))
+            if let more { transcript.applyLast(heard(more), at: at(1.1 + pause)) }
+            if let last { transcript.applyLast(last, at: at(1.2 + pause)) }
+            return await transcript.result(timeout: .milliseconds(5)).isFinal
+        }
+        for last in [heard("", final: true), .failed(domain: "example", code: 1110), nil] {
+            var isFinal = await ending(last, after: 2)
+            XCTAssertTrue(isFinal)
+            // Too soon to know.
+            isFinal = await ending(last, after: 1.5)
+            XCTAssertFalse(isFinal)
+            // Speech was behind: there was more.
+            isFinal = await ending(last, after: 2, adding: "open Mail and delete")
+            XCTAssertFalse(isFinal)
         }
     }
 
