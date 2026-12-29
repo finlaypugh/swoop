@@ -23,12 +23,14 @@ struct CommandBarView: View {
             VStack(alignment: .leading, spacing: Spacing.medium) {
                 header
                 status
+                if let commands = model.commands { CommandRows(commands: commands) }
                 settings
             }
             .frame(width: Self.contentWidth, alignment: .leading)
             .motion(value: model.statusLine)
             .motion(value: model.isListening)
             .motion(value: model.notices)
+            .motion(value: model.commands)
             .motion(value: model.practiceNote)
         }
         .onExitCommand { model.escape() }
