@@ -73,6 +73,8 @@ final class FakeHands: AssistantHands, ActionSession, @unchecked Sendable {
     private let gate = StopGate()
     private let lock = NSLock()
     private var done: [ResolvedAction] = []
+    /// Why nothing may act now.
+    private var closed: ActingError?
 
     /// App names that no app is found for. Set before the hands are used.
     var unknownApps: Set<String> = []
@@ -81,14 +83,22 @@ final class FakeHands: AssistantHands, ActionSession, @unchecked Sendable {
 
     func begin(since mark: StopGate.Mark) throws -> any ActionSession {
         guard mark == gate.mark else { throw ActingError.stopped }
+        lock.withLock { closed = nil }
         return self
     }
 
-    func stop() { gate.stop() }
-    func pause() { _ = gate.pause() }
+    func stop() {
+        gate.stop()
+        lock.withLock { closed = .stopped }
+    }
+    func pause() {
+        _ = gate.pause()
+        lock.withLock { closed = .paused }
+    }
     func setPracticeMode(_ on: Bool) {}
 
     func perform(_ action: ResolvedAction, checkedIn app: AppInfo?) async throws {
+        if let closed = lock.withLock({ closed }) { throw closed }
         if case .openApp(let name) = action, unknownApps.contains(name) { throw ActingError.appNotFound(name) }
         lock.withLock { done.append(action) }
     }
@@ -144,7 +154,8 @@ struct Harness {
         settle: @escaping @Sendable () async -> Void = {},
         now: @escaping @Sendable () -> ContinuousClock.Instant = { ContinuousClock.now },
         screen: (any ScreenReading)? = nil,
-        pointer: @escaping () -> ScreenPoint? = { nil }
+        pointer: @escaping () -> ScreenPoint? = { nil },
+        presenter shown: (any AssistantPresenting)? = nil
     ) {
         let model = FakeModel(replies)
         let elements = labels.enumerated().map { index, label in
@@ -157,7 +168,7 @@ struct Harness {
             isAccessibilityAvailable: true, isSecureInputActive: false, isComplete: true)
         self.model = model
         coordinator = TaskCoordinator(
-            presenter: presenter, screen: screen ?? FakeScreen(snapshot), model: model, hands: hands, monitor: monitor,
+            presenter: shown ?? presenter, screen: screen ?? FakeScreen(snapshot), model: model, hands: hands, monitor: monitor,
             holdKeyModifiers: [.control, .shift], settle: settle, waitForPause: waitForPause,
             isInstalled: { installed.contains($0) }, now: now, pointer: pointer)
     }

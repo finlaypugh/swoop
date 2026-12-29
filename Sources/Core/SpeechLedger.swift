@@ -213,6 +213,26 @@ public struct SpeechLedger: Sendable {
         return changes
     }
 
+    /// Speech was given a new request, so its next text starts from nothing. What was heard stands as it is.
+    /// `dropsPending` forgets what was not handed over, for when sound was lost in between.
+    public mutating func startAgain(dropsPending: Bool = false) {
+        closePhrase(isPause: true)
+        if let held {
+            phrase = held.words
+            self.held = nil
+            closePhrase(isPause: true)
+            isUnsure = true
+        }
+        if dropsPending {
+            carried = []
+            isUnsure = false
+        }
+        latest = []
+        phraseEndedAt = nil
+        isSettled = true
+        hasToldRepeat = false
+    }
+
     /// Keeps what was not handed over, before Speech's text starts again.
     private mutating func closePhrase(isPause: Bool) {
         if let last = pieces.last {

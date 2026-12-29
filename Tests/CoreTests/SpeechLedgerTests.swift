@@ -287,6 +287,39 @@ final class SpeechLedgerTests: XCTestCase {
         XCTAssertTrue(talk.ledger.pending.isUnsure)
     }
 
+    // MARK: A new request
+
+    func testAfterAFreshStartNothingIsRepeatedOrLost() {
+        let start = ContinuousClock.now
+        for learned in [nil, true, false] {
+            var ledger = SpeechLedger(startsAgainAfterPause: learned)
+            _ = ledger.hear("open mail and then find", at: start)
+            ledger.take(words: 2, as: 1)
+            ledger.startAgain()
+            XCTAssertEqual(ledger.pending.text, "and then find")
+            XCTAssertFalse(ledger.pending.isUnsure)
+            XCTAssertEqual(ledger.pending.pauses, [3])
+            // The same words once more are new ones, whatever this Mac does after a pause.
+            XCTAssertEqual(ledger.hear("open mail", at: start.advanced(by: .milliseconds(300))), [])
+            XCTAssertEqual(ledger.pending.text, "and then find open mail")
+            // A piece that goes on after the fresh start is still the same piece.
+            ledger.take(words: 5, as: 1)
+            XCTAssertEqual(ledger.pending.text, "")
+        }
+    }
+
+    func testAfterLostSoundOnlyNewWordsCount() {
+        let start = ContinuousClock.now
+        var ledger = SpeechLedger()
+        _ = ledger.hear("open mail and close the", at: start)
+        ledger.take(words: 2, as: 1)
+        ledger.startAgain(dropsPending: true)
+        XCTAssertEqual(ledger.pending.text, "")
+        XCTAssertFalse(ledger.pending.isUnsure)
+        _ = ledger.hear("open notes", at: start.advanced(by: .seconds(1)))
+        XCTAssertEqual(ledger.pending.text, "open notes")
+    }
+
     // MARK: Lining up
 
     func testTheFewestChangesWin() throws {

@@ -134,12 +134,11 @@ final class VoiceSession {
     static let nothingHeardByButtonNotice = "Swoop did not hear anything. Click the microphone, then talk."
     static let stoppedByButtonNotice = "Speech recognition stopped by itself, so nothing was sent."
     static let quietNotice = "The microphone went off because you stopped talking, and nothing was sent."
-    private static let rest = "What was left is in the text field. Check it, then choose Go."
-    static let longUnfinishedNotice = "Swoop may have missed the end of that. \(rest)"
-    static let longQuietNotice = "The microphone went off because you stopped talking. \(rest)"
-    static let longLimitNotice = "The microphone went off because it was on for long. \(rest)"
-    static let longStoppedNotice = "Speech recognition stopped by itself. \(rest)"
-    static let longDeviceNotice = "The microphone changed and went off. \(rest)"
+    static let longUnfinishedNotice = "Swoop may have missed the end of that."
+    static let longQuietNotice = "The microphone went off because you stopped talking."
+    static let longLimitNotice = "The microphone went off because it was on for long."
+    static let longStoppedNotice = "Speech recognition stopped by itself."
+    static let longDeviceNotice = "The microphone changed and went off."
     static let alreadySentNotice = "Swoop is working on what you just said. Stop it before giving a new command."
 
     /// Longer than this without a new word counts as a pause.
