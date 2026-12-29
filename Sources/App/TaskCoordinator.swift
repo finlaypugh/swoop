@@ -252,12 +252,12 @@ final class TaskCoordinator: AssistantControlling {
     }
 
     /// Keeps a request for follow-ups. Text to be typed is not kept: it may be private.
-    private func remember(_ text: String) {
+    func remember(_ text: String) {
         if case .type? = InstantCommands.action(for: text) { return }
         recent.add(text, at: now())
     }
 
-    private func start(_ run: Run) {
+    func start(_ run: Run) {
         current = run
         presenter?.show(status: .thinking)
         let earlier = cleanup
@@ -381,7 +381,7 @@ final class TaskCoordinator: AssistantControlling {
         return nil
     }
 
-    private func pause(_ run: Run, _ reason: String = "Paused because you used the mouse or keyboard.") {
+    func pause(_ run: Run, _ reason: String = "Paused because you used the mouse or keyboard.") {
         guard !run.isPaused else { return }
         run.isPaused = true
         run.pauses += 1
@@ -392,7 +392,8 @@ final class TaskCoordinator: AssistantControlling {
 
     // MARK: Ending
 
-    private func end(_ run: Run, with status: AssistantStatus) {
+    /// Ends the task, and everything that was to follow it.
+    func end(_ run: Run, with status: AssistantStatus) {
         guard current === run else { return }
         current = nil
         lastTimings = run.watch.timings
@@ -412,15 +413,22 @@ final class TaskCoordinator: AssistantControlling {
             await screen.stop()
         }
         presenter?.hideMarker()
-        var shown = status
-        if run.lacksPicture {
-            switch status {
-            case .finished(let text): shown = .finished("\(text) \(Self.noPictureNote)")
-            case .failed(let text): shown = .failed("\(text) \(Self.noPictureNote)")
-            case .idle, .listening, .thinking, .acting, .awaitingConfirmation, .paused: break
-            }
+        presenter?.show(status: Self.outcome(of: run, status))
+    }
+
+    /// Ends this task alone: it is done, it failed, or the user said no. What was to follow it may still run.
+    func close(_ run: Run, with status: AssistantStatus) {
+        end(run, with: status)
+    }
+
+    /// How a task ended, with what the user should know about missing pictures.
+    static func outcome(of run: Run, _ status: AssistantStatus) -> AssistantStatus {
+        guard run.lacksPicture else { return status }
+        switch status {
+        case .finished(let text): return .finished("\(text) \(noPictureNote)")
+        case .failed(let text): return .failed("\(text) \(noPictureNote)")
+        case .idle, .listening, .thinking, .acting, .awaitingConfirmation, .paused: return status
         }
-        presenter?.show(status: shown)
     }
 
     private func finish(_ run: Run, _ text: String) {
@@ -428,10 +436,10 @@ final class TaskCoordinator: AssistantControlling {
         if !run.practised.isEmpty {
             result = "Practice mode, nothing was sent. Would: \(run.practised.joined(separator: "; ")). \(text)"
         }
-        end(run, with: .finished(result))
+        close(run, with: .finished(result))
     }
 
-    private func isAlive(_ run: Run) -> Bool { current === run }
+    func isAlive(_ run: Run) -> Bool { current === run }
 
     private func show(_ status: AssistantStatus, for run: Run) {
         if isAlive(run), !run.isPaused { presenter?.show(status: status) }
@@ -465,7 +473,7 @@ final class TaskCoordinator: AssistantControlling {
                 continue
             }
             guard run.rounds < Self.maxRounds else {
-                end(run, with: .failed("This task took too many tries, so Swoop stopped."))
+                close(run, with: .failed("This task took too many tries, so Swoop stopped."))
                 return
             }
             guard let tier = await tier(for: run) else { return }
@@ -481,7 +489,7 @@ final class TaskCoordinator: AssistantControlling {
             case .failure(let words, let message):
                 run.failures += 1
                 guard run.failures < Self.maxFailures else {
-                    end(run, with: .failed(message))
+                    close(run, with: .failed(message))
                     return
                 }
                 _ = router.recordFailure()
@@ -748,7 +756,7 @@ final class TaskCoordinator: AssistantControlling {
         guard let approved = await ask(request, run) else { return .over }
         presenter?.hideMarker()
         guard approved else {
-            end(run, with: .finished("You said no, so Swoop did not do that."))
+            close(run, with: .finished("You said no, so Swoop did not do that."))
             return .over
         }
         // Time for the app behind the card to have the keyboard again.
@@ -902,7 +910,7 @@ final class TaskCoordinator: AssistantControlling {
                 outcome = await confirmThenAct(action, request, marker, run, settles: false)
             }
         case .refused(let reason):
-            end(run, with: .failed(reason))
+            close(run, with: .failed(reason))
             return .over
         case .budgetExhausted, .notAnAction:
             end(run, with: .failed("Swoop could not do that."))
@@ -918,14 +926,14 @@ final class TaskCoordinator: AssistantControlling {
             case .openApp, .openSite: return .forTheModel
             default: break
             }
-            end(run, with: .failed(message))
+            close(run, with: .failed(message))
         case .again:
             // Opening an app twice does no harm, so after a pause it is tried again and the rest still follows.
             if case .openApp = action, run.isPaused {
                 guard await wait(run) else { return .over }
                 return await carryOut(action, run)
             }
-            end(run, with: .failed("That was interrupted, so it may not have been done."))
+            close(run, with: .failed("That was interrupted, so it may not have been done."))
         case .over:
             break
         }
@@ -957,7 +965,7 @@ final class TaskCoordinator: AssistantControlling {
         }
     }
 
-    private static func message(_ error: Error) -> String {
+    static func message(_ error: Error) -> String {
         (error as? LocalizedError)?.errorDescription ?? "Something went wrong."
     }
 }
