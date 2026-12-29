@@ -27,6 +27,8 @@ public enum CommandSplitter {
         public let standsAlone: Bool
         /// It does not start like a command, so it may go on from the one before.
         public let isContinuation: Bool
+        /// What was said after it takes it back, so it must wait until that has been read.
+        public let isTakenBack: Bool
     }
 
     public enum Reading: Equatable, Sendable {
@@ -68,9 +70,11 @@ public enum CommandSplitter {
         }
         guard !heard.isUnsure else { return .untilTalkingEnds }
 
-        if let end = ((start + 1)..<line.count).first(where: { nextBegins(line, start, at: $0) }) {
+        let next = ((start + 1)..<line.count).first { nextBegins(line, start, at: $0) }
+        let takenBack = takenBackEnd(line, from: start, isEnd: false)
+        if let end = [next, takenBack].compactMap({ $0 }).min() {
             guard quiet >= nextBegunPause else { return .askAgain(after: nextBegunPause - quiet) }
-            return .cut(cut(line, start..<end))
+            return .cut(cut(line, start..<end, isTakenBack: end == takenBack))
         }
 
         let all = start..<line.count
@@ -83,13 +87,34 @@ public enum CommandSplitter {
         return .cut(last)
     }
 
-    /// Reads everything that is left when the user has finished talking. It is one command or control, whatever is in it.
+    /// Whether the words end in something that only stops, such as "scratch that". It must be reached at once, however many
+    /// commands come before it.
+    public static func endsInStopping(_ heard: HeardWords) -> Bool {
+        let line = SpokenLine(heard)
+        let start = line.start(from: 0)
+        guard start < line.count, line.count <= mostWords else { return false }
+        return stops(line, from: start, isEnd: false) || takenBackEnd(line, from: start, isEnd: false) != nil
+    }
+
+    /// The control at the start, of those that only stop, when no more words come. For words that may be wrong.
+    public static func leadingStop(_ heard: HeardWords) -> (control: SpokenControl, words: Int)? {
+        let line = SpokenLine(heard)
+        let start = line.start(from: 0)
+        guard let found = SpokenControl.find(in: line, from: start, isEnd: true), found.control.onlyStops else { return nil }
+        return (found.control, found.end)
+    }
+
+    /// Reads what is left when the user has finished talking: one command, whatever is in it, or the controls at its start
+    /// or end. Hand over the words and read again.
     public static func last(_ heard: HeardWords) -> Reading {
         let line = SpokenLine(heard)
         let start = line.start(from: 0)
         guard start < line.count else { return .nothing }
-        if let found = SpokenControl.find(in: line, from: start, isEnd: true), found.end == line.count {
-            return .control(found.control, words: line.count)
+        if let found = SpokenControl.find(in: line, from: start, isEnd: true) {
+            return .control(found.control, words: found.end)
+        }
+        if line.count <= mostWords, let end = takenBackEnd(line, from: start, isEnd: true) {
+            return .cut(cut(line, start..<end, isTakenBack: true))
         }
         return .cut(cut(line, start..<line.count))
     }
@@ -116,6 +141,24 @@ public enum CommandSplitter {
         guard isNext, !isDictation(line, piece), !isUnfinished(line, piece) else { return false }
         // "if it asks, then press Escape"
         return connector == 0 || !line.words[piece].contains(where: { CommandWords.conditions.contains($0) })
+    }
+
+    /// Whether something that only stops comes here, and nothing after it.
+    private static func stops(_ line: SpokenLine, from index: Int, isEnd: Bool) -> Bool {
+        guard let found = SpokenControl.find(in: line, from: line.start(from: index), isEnd: isEnd) else { return false }
+        return found.end == line.count && found.control.onlyStops && found.control != .stopListening
+    }
+
+    /// Where the words end that are taken back at once: "undo and then scratch that". After a pause this counts for the
+    /// user's own text as well.
+    private static func takenBackEnd(_ line: SpokenLine, from start: Int, isEnd: Bool) -> Int? {
+        guard start + 1 < line.count else { return nil }
+        return ((start + 1)..<line.count).first { end in
+            let isPause = line.isPause(after: end)
+            guard isPause || line.connector(at: end) > 0 || line.isSentenceEnd(after: end) || line.isNextCommand(at: end),
+                  stops(line, from: end, isEnd: isEnd) else { return false }
+            return !isDictation(line, start..<end) || (isPause && !isUnfinished(line, start..<end))
+        }
     }
 
     /// Whether a command with something to act on, or a control and nothing else, comes here.
@@ -162,12 +205,13 @@ public enum CommandSplitter {
 
     // MARK: What a command is
 
-    private static func cut(_ line: SpokenLine, _ range: Range<Int>) -> Cut {
+    private static func cut(_ line: SpokenLine, _ range: Range<Int>, isTakenBack: Bool = false) -> Cut {
         let text = spoken(line, range)
-        let reason = Self.wait(for: text)
+        // What takes it back is read next, so it must not have started by then.
+        let reason = Self.wait(for: text) ?? (isTakenBack ? .limited : nil)
         return Cut(
             text: text, wordCount: range.upperBound, wait: reason, standsAlone: reason == nil && isOpen(text),
-            isContinuation: !line.startsCommand(at: range.lowerBound)
+            isContinuation: !line.startsCommand(at: range.lowerBound), isTakenBack: isTakenBack
         )
     }
 

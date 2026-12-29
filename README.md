@@ -83,6 +83,8 @@ commands and carries them out one at a time, in order, while it listens on. The 
 - Say "and then", or pause, between commands. "Scratch that" drops the last one, "no, the second one" changes it,
   "wait" and "continue" hold and go on, and "stop" ends what was asked so far. **Escape twice** ends everything and
   turns the microphone off.
+- Words such as "don't", "no", "stop" and "wait" hold everything from the first one on. After "wait", or "don't" with more
+  words, nothing goes on until you say "continue" or choose **Resume**.
 - Commands that look like they delete, send, pay, close and so on, unclear ones, and everything after them wait until you
   have finished talking. So does every question: none is shown, and none can be answered by voice, while the
   microphone is on. With the button, 4 seconds of silence are the end when only such a command is left.

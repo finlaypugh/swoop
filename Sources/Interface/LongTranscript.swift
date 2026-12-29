@@ -37,6 +37,8 @@ final class LongTranscript {
     /// The text of the present request.
     private(set) var text = ""
     private var isPhraseOver = false
+    /// Speech failed along the way for another reason than silence, so the recording cannot end as complete.
+    private var mayHaveLostWords = false
     private var changedAt: ContinuousClock.Instant
     private var requestedAt: ContinuousClock.Instant
     /// When Speech last ended by itself without a word.
@@ -79,8 +81,13 @@ final class LongTranscript {
             // Siri and Dictation are switched off. Trying again would go on for ever.
             if domain == "kLSRErrorDomain", code == 201 { return .stop }
             guard isBetweenPhrases(at: now) else { return .stop }
+            if !Self.isNoSpeech(domain, code) { mayHaveLostWords = true }
             return renewal(at: now)
         }
+    }
+
+    private static func isNoSpeech(_ domain: String, _ code: Int) -> Bool {
+        domain == "kAFAssistantErrorDomain" && code == 1110
     }
 
     private func take(_ new: String, at now: ContinuousClock.Instant) {
@@ -129,10 +136,11 @@ final class LongTranscript {
             take(new, at: now)
             if isPhraseEnd { isPhraseOver = true }
             // An empty ending after words that were not finished means that something was lost.
-            if isFinal { end(isFinal: !new.isEmpty || wasOver) }
-        case .failed:
-            // With nothing left to hear, Speech reports that as an error.
-            end(isFinal: text.isEmpty || isPhraseOver)
+            if isFinal { end(isFinal: (!new.isEmpty || wasOver) && !mayHaveLostWords) }
+        case .failed(let domain, let code):
+            // With nothing left to hear, Speech reports that as an error. After any other one, words may be missing.
+            let isOver = text.isEmpty || isPhraseOver
+            end(isFinal: isOver && Self.isNoSpeech(domain, code) && !mayHaveLostWords)
         }
     }
 
@@ -149,7 +157,8 @@ final class LongTranscript {
         if let ending { return ending }
         let timer = Task {
             do { try await Task.sleep(for: timeout) } catch { return }
-            end(isFinal: text.isEmpty || isPhraseOver)
+            // Speech may still have been working on more.
+            end(isFinal: false)
         }
         defer { timer.cancel() }
         return await withCheckedContinuation { waiter = $0 }

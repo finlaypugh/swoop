@@ -207,10 +207,56 @@ final class CommandSplitterTests: XCTestCase {
             ("stop", 499, "ask 1"), ("stop", 500, "stop 1"), ("stop the", 9000, "wait"), ("stop the music", 2000, "cut 3: stop the music"),
             ("open Mail stop", 500, "stop 3"), ("stop and then open Mail", 500, "stop 1"), ("Stop. Open Mail", 500, "stop 1"),
             ("no", 500, "hold 1"), ("no the second one", 1999, "ask 1"), ("no the second one", 2000, "change 4"), ("no the", 9000, "wait"),
-            ("no say hello", 9000, "wait"), ("continue", 500, "goOn 1"), ("don't", 500, "callOff 1"), ("stop listening", 500, "stopListening 2"),
+            ("no say hello", 9000, "wait"), ("continue", 500, "goOn 1"), ("don't", 9000, "wait"), ("stop listening", 500, "stopListening 2"),
             ("actually", 9000, "wait"), ("sorry", 9000, "wait"), ("go to the bus stop", 2000, "cut 5: go to the bus stop"),
         ]
         check(rows)
+    }
+
+    func testWhatIsTakenBackAtOnceMustWait() {
+        let rows: [(String, Int, String)] = [
+            ("undo and then scratch that", 300, "cut 1: undo (limited)"),
+            ("Press tab. Never mind.", 300, "cut 2: Press tab. (limited)"),
+            ("scroll down and then wait", 300, "cut 2: scroll down (limited)"),
+            ("scroll down and then undo and then scratch that", 300, "cut 2: scroll down"),
+            ("scroll down and then don't do that", 300, "cut 2: scroll down (limited)"),
+        ]
+        check(rows)
+        for (text, _, expected) in rows where !text.contains("undo and then scratch that") {
+            XCTAssertEqual(short(CommandSplitter.last(HeardWords(text))), expected, text)
+        }
+        // What it takes back is not clear, so nothing of it runs.
+        let several = CommandSplitter.last(HeardWords("scroll down and then undo and then scratch that"))
+        XCTAssertEqual(short(several), "cut 5: scroll down and then undo (limited)")
+        // Also after a message, when the user paused before it.
+        let message = HeardWords("tell Sam I am late scratch that", pauses: [5])
+        XCTAssertEqual(short(CommandSplitter.last(message)), "cut 5: tell Sam I am late (risky)")
+        XCTAssertEqual(short(CommandSplitter.read(message, unchangedFor: .milliseconds(300))), "cut 5: tell Sam I am late (risky)")
+        XCTAssertEqual(short(CommandSplitter.last(HeardWords("tell Sam to scratch that"))), "cut 5: tell Sam to scratch that (risky)")
+    }
+
+    func testControlsAtTheStartAreReadBeforeTheRest() {
+        let rows: [(String, [Int], String)] = [
+            ("stop open Mail", [1], "stop 1"), ("Stop. Open Mail", [], "stop 1"), ("scratch that and then open Mail", [], "callOff 2"),
+            ("don't", [], "callOff 1"), ("don't please", [], "callOff 2"), ("no don't", [], "callOff 2"),
+            ("don't close the window", [1], "cut 4: don't close the window (risky) (goes on)"),
+            ("don't scroll down", [1, 3], "cut 3: don't scroll down (limited) (goes on)"),
+        ]
+        for (text, pauses, expected) in rows {
+            XCTAssertEqual(short(CommandSplitter.last(HeardWords(text, pauses: pauses))), expected, text)
+        }
+        XCTAssertEqual(CommandSplitter.leadingStop(HeardWords("stop open Mail", pauses: [1], isUnsure: true))?.words, 1)
+        XCTAssertNil(CommandSplitter.leadingStop(HeardWords("continue", isUnsure: true)))
+        XCTAssertNil(CommandSplitter.leadingStop(HeardWords("um")))
+    }
+
+    func testAStopBehindManyCommandsIsSeen() {
+        for text in ["scroll down and then stop", "scroll down and then go back and then scratch that", "stop"] {
+            XCTAssertTrue(CommandSplitter.endsInStopping(HeardWords(text)), text)
+        }
+        for text in ["", "scroll down and then go back", "say stop", "continue"] {
+            XCTAssertFalse(CommandSplitter.endsInStopping(HeardWords(text)), text)
+        }
     }
 
     /// The end of a phrase needs no waiting, and stays known when more words have come.

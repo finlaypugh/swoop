@@ -58,7 +58,7 @@ extension TaskCoordinator {
 
     private func makeRun(_ item: Item, _ batch: Batch) -> Run {
         if let old = item.changes {
-            let run = amended(old, with: item.parts.last?.text ?? item.text)
+            let run = amended(old, with: item.changeText)
             run.practice = run.practice || batch.practice
             return run
         }
@@ -170,7 +170,7 @@ extension TaskCoordinator {
 
     /// While Control and Shift are held, a click would be a right click and a letter a shortcut.
     func waitForKeyUp(_ run: Run) async -> Quiet {
-        guard run.batch?.source == .key else { return isAlive(run) ? .goOn : .over }
+        guard let batch = run.batch, batch.needsKeyUp else { return isAlive(run) ? .goOn : .over }
         return await waitUntilQuiet(run, "When you let go")
     }
 

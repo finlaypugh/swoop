@@ -287,6 +287,29 @@ final class SpeechLedgerTests: XCTestCase {
         XCTAssertTrue(talk.ledger.pending.isUnsure)
     }
 
+    // MARK: The same words again
+
+    func testARepeatedStopIsToldEveryTime() {
+        let start = ContinuousClock.now
+        func at(_ seconds: Int) -> ContinuousClock.Instant { start.advanced(by: .seconds(seconds)) }
+        for (text, tells) in [("stop", 3), ("scratch that", 3), ("open mail", 1)] {
+            var ledger = SpeechLedger(startsAgainAfterPause: false)
+            _ = ledger.hear(text, at: at(0))
+            _ = ledger.hear(text, .phraseEnd, at: at(2))
+            ledger.take(words: ledger.pending.text.split(separator: " ").count, as: 1)
+            let changes = [4, 6, 8].flatMap { ledger.hear(text, at: at($0)) }
+            XCTAssertEqual(changes, Array(repeating: .heardAgain(text), count: tells), text)
+            XCTAssertEqual(ledger.pending.text, "")
+        }
+        // Where Speech does not mark the end of a phrase.
+        var ledger = SpeechLedger()
+        _ = ledger.hear("stop", at: at(0))
+        ledger.take(words: 1, as: 1)
+        XCTAssertEqual(ledger.hear("stop", at: start.advanced(by: .milliseconds(500))), [])
+        XCTAssertEqual(ledger.hear("stop", at: at(3)), [.heardAgain("stop")])
+        XCTAssertEqual(ledger.hear("stop", .phraseEnd, at: at(5)), [])
+    }
+
     // MARK: A new request
 
     func testAfterAFreshStartNothingIsRepeatedOrLost() {

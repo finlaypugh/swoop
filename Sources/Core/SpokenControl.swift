@@ -26,7 +26,7 @@ public enum SpokenControl: Equatable, Sendable {
     }
 
     /// Whether it only ever makes Swoop do less, so that it may be read from words that are unsure.
-    var onlyStops: Bool {
+    public var onlyStops: Bool {
         switch self {
         case .stop, .hold, .callOff, .stopListening: return true
         case .goOn, .change: return false
@@ -37,7 +37,7 @@ public enum SpokenControl: Equatable, Sendable {
     /// `isEnd` says that the user has finished talking.
     static func find(in line: SpokenLine, from start: Int, isEnd: Bool = false) -> (control: SpokenControl, end: Int)? {
         guard start < line.count else { return nil }
-        if let found = chain(in: line, from: start) { return found }
+        if let found = chain(in: line, from: start, isEnd: isEnd) { return found }
         if endsInStop(line, from: start) { return (.stop, line.count) }
         guard let end = changeEnd(in: line, from: start, isEnd: isEnd) else { return nil }
         return (.change, end)
@@ -45,13 +45,60 @@ public enum SpokenControl: Equatable, Sendable {
 
     /// Whether words that may be a control stand here.
     static func opens(_ line: SpokenLine, at index: Int) -> Bool {
-        match(line, at: index) != nil || line.length(of: changes, at: index) > 0
+        match(line, at: index) != nil || line.length(of: changes + refusals, at: index) > 0
     }
+
+    /// How words begin that may take something back.
+    public enum Opening: Equatable, Sendable {
+        /// "No", which mostly changes the last command.
+        case no
+        /// "Don't", "never", "stop" or "cancel", also after "no".
+        case refusal
+        case wait
+    }
+
+    /// How these words begin, after "um", "okay" and the like. Nil when they take nothing back. It is there from the
+    /// first word on, long before it is clear what the user wants instead.
+    public static func opening(of heard: HeardWords) -> Opening? {
+        let line = SpokenLine(heard)
+        var index = 0
+        var saysNo = false
+        var isJoined = false
+        while index < line.count {
+            let joins = saysNo ? 0 : line.leadingJoin(at: index)
+            if joins > 0 {
+                isJoined = true
+                index += joins
+                continue
+            }
+            if let found = match(line, at: index), found.control == nil || found.control == .stopListening { break }
+            let next = index + 1 < line.count ? line.words[index + 1] : ""
+            // "And then stop the music" is the next command, but "and then stop" is not.
+            let isCommand = isJoined && !saysNo && namedThings.contains(next)
+            switch line.words[index] {
+            case "dont", "never": return .refusal
+            case "do" where next == "not": return .refusal
+            case "stop", "cancel": return isCommand ? nil : .refusal
+            case "wait": return isCommand ? nil : .wait
+            case "no", "nope": saysNo = true
+            default: break
+            }
+            let length = max(line.length(of: changes, at: index), line.length(of: CommandWords.polite + fillers, at: index))
+            guard length > 0 else { break }
+            index += length
+        }
+        return saysNo ? .no : nil
+    }
+
+    private static let namedThings: Set<String> = ["the", "a", "an", "my", "for", "until", "till", "to"]
 
     // MARK: Whole phrases
 
     /// One or more control phrases and nothing else: "wait stop", "no no cancel that please". The strongest one counts.
-    private static func chain(in line: SpokenLine, from start: Int) -> (control: SpokenControl, end: Int)? {
+    /// "Don't" alone counts only at the end: until then, what not to do may still come.
+    private static func chain(
+        in line: SpokenLine, from start: Int, isEnd: Bool = false
+    ) -> (control: SpokenControl, end: Int)? {
         var index = start
         var strongest: SpokenControl?
         var isOnlyNo = true
@@ -61,6 +108,10 @@ public enum SpokenControl: Equatable, Sendable {
                 if strongest.map({ rank(control) > rank($0) }) ?? true { strongest = control }
                 isOnlyNo = isOnlyNo && ["no", "nope"].contains(line.words[index])
                 index += found.length
+            } else if isEnd, line.isOver(after: index + line.length(of: refusals, at: index)),
+                      line.length(of: refusals, at: index) > 0 {
+                if strongest.map({ rank(.callOff) > rank($0) }) ?? true { strongest = .callOff }
+                index = line.count
             } else {
                 let filler = line.length(of: fillers, at: index)
                 guard filler > 0 else { break }
@@ -114,8 +165,8 @@ public enum SpokenControl: Equatable, Sendable {
         )),
         (.goOn, split("continue", "resume", "go on", "carry on", "keep going", "go ahead")),
         (.callOff, split(
-            "dont", "dont do that", "dont do it", "dont do this", "do not", "do not do that", "do not do it", "scratch that",
-            "not that", "not that one", "not this", "not this one", "leave it"
+            "dont do that", "dont do it", "dont do this", "do not do that", "do not do it", "scratch that", "not that",
+            "not that one", "not this", "not this one", "leave it"
         )),
         (.stopListening, split(
             "stop listening", "microphone off", "mic off", "turn off the microphone", "turn the microphone off",
@@ -125,6 +176,7 @@ public enum SpokenControl: Equatable, Sendable {
         )),
         (nil, split("dont stop", "dont wait", "dont cancel", "dont pause", "do not stop", "do not wait", "do not cancel")),
     ]
+    private static let refusals: [[String]] = [["dont"], ["do", "not"]]
     private static let fillers: [[String]] = politeWords + CommandWords.hesitation.map { [$0] }
     private static let politeWords: [[String]] = [
         ["actually"], ["oh"], ["please"], ["thanks"], ["thank", "you"], ["now"], ["ok"], ["okay"],
@@ -133,11 +185,14 @@ public enum SpokenControl: Equatable, Sendable {
     // MARK: Stop at the end
 
     /// "open Mail and, no, stop". Words that may belong to a name or to dictated text do not count, unless the user paused
-    /// before them.
+    /// before them. Then even a message that ends in "stop" is given up: better that than a "stop" that does nothing.
     private static func endsInStop(_ line: SpokenLine, from start: Int) -> Bool {
-        guard !CommandSplitter.isDictation(line, start..<line.count) else { return false }
         if let pause = line.lastInnerPause, pause > start, let last = chain(in: line, from: line.start(from: pause)),
-           last.control == .stop, last.end == line.count { return true }
+           last.control == .stop, last.end == line.count,
+           !CommandSplitter.isDictation(line, start..<pause) || !CommandSplitter.isUnfinished(line, start..<pause) {
+            return true
+        }
+        guard !CommandSplitter.isDictation(line, start..<line.count) else { return false }
         var end = line.count
         while end > start, CommandWords.closing.contains(line.words[end - 1]) { end -= 1 }
         let length = stopEndings.filter { end - $0.count > start && line.has($0, at: end - $0.count) }.map(\.count).max() ?? 0

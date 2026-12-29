@@ -41,7 +41,13 @@ struct SpokenLine {
 
     func text(_ range: Range<Int>) -> String { tokens[range].joined(separator: " ") }
 
+    /// Whether nothing but "please" and the like comes after this many words.
+    func isOver(after index: Int) -> Bool { words[min(index, count)...].allSatisfy { CommandWords.closing.contains($0) } }
+
     // MARK: Between commands
+
+    /// The length of words such as "and then" at this place, or 0.
+    func leadingJoin(at index: Int) -> Int { length(of: Self.leadingJoins, at: index) }
 
     /// How many words at this place say that another command comes next, as "and then" does.
     func connector(at index: Int) -> Int {

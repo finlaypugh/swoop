@@ -40,7 +40,7 @@ public struct SpeechLedger: Sendable {
         /// repeat words that were handed over, and stays unsure.
         case lost
         /// The same words came once more after a pause. They may be a repeat by Speech or by the user, and are not
-        /// counted as new words.
+        /// counted as new words. Told once, but every time when they stop something: stopping twice does no harm.
         case heardAgain(String)
     }
 
@@ -184,7 +184,7 @@ public struct SpeechLedger: Sendable {
         switch judge(new, mark, quiet: quiet, at: now) {
         case .isRepeat:
             held = nil
-            if !hasToldRepeat { changes = [.heardAgain(text)] }
+            if !hasToldRepeat || Self.stops(text) { changes = [.heardAgain(text)] }
             hasToldRepeat = true
             return changes
         case .isUnclear:
@@ -195,6 +195,10 @@ public struct SpeechLedger: Sendable {
                 startsAgainAfterPause = false
             }
             changes = reword(new, fit)
+            // Without a sign from Speech, a second "stop" looks the same as the first.
+            if !hasChanged, mark == .partial, quiet >= Self.pause, takenCount == phrase.count, Self.stops(text) {
+                changes.append(.heardAgain(text))
+            }
             if hasChanged { phraseEndedAt = nil }
         case .startsAgain(let isSure):
             held = nil
@@ -212,6 +216,8 @@ public struct SpeechLedger: Sendable {
         }
         return changes
     }
+
+    private static func stops(_ text: String) -> Bool { SpokenControl.read(text)?.onlyStops == true }
 
     /// Speech was given a new request, so its next text starts from nothing. What was heard stands as it is.
     /// `dropsPending` forgets what was not handed over, for when sound was lost in between.

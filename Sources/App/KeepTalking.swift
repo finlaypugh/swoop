@@ -13,6 +13,22 @@ extension TaskCoordinator {
     /// they have the steps of one task, and one mark, so that a stop ends them all.
     @MainActor
     final class Batch {
+        enum WordHold {
+            /// "No". What follows may change the last command, and then it goes on.
+            case no
+            /// "Wait", or "don't" with more. Only "continue" or Resume goes on.
+            case wait
+        }
+
+        /// What to go back to when Speech finds that it heard the first words wrong.
+        struct TakingBack {
+            let since: ContinuousClock.Instant
+            let hasPaused: Bool
+            let heldByWord: WordHold?
+            let wasHeldForTalk: Bool
+            let resumesAtEnd: Bool
+        }
+
         enum Microphone {
             case on
             /// Everything was said, but the talk key's modifiers may still be down.
@@ -39,8 +55,12 @@ extension TaskCoordinator {
         var hold: String?
         /// Held since before the user began to talk, so a new command goes on with everything.
         var isHeldForTalk = false
-        /// Held because the user said "no" or "wait". What follows "no" may change the last command.
-        var isHeldByWord = false
+        /// Held because the user said so.
+        var heldByWord: WordHold?
+        /// Held at the first sign that the user takes something back, before all of it was said.
+        var takingBack: TakingBack?
+        /// The user clicked the microphone off, which alone caused the pause. Goes on if the last words allow it.
+        var resumesAtEnd = false
         /// When the user's mouse or keyboard last held it.
         var touchedAt: ContinuousClock.Instant?
 
@@ -65,18 +85,24 @@ extension TaskCoordinator {
 
         /// The user has finished talking and has let go of the key. Only now may a question be shown.
         var isQuiet: Bool { microphone == .off }
+        /// The talk key may be down, so no clicks and keys now.
+        var needsKeyUp: Bool { !isQuiet && (source == .key || microphone == .letGo) }
         var firstWaiting: Item? { items.first { $0.state == .waiting } }
         var hasWaiting: Bool { firstWaiting != nil }
 
         func forgetHold() {
             hold = nil
             isHeldForTalk = false
-            isHeldByWord = false
+            heldByWord = nil
+            takingBack = nil
+            resumesAtEnd = false
             touchedAt = nil
         }
 
         func touched(at time: ContinuousClock.Instant) {
             isHeldForTalk = false
+            takingBack = nil
+            resumesAtEnd = false
             touchedAt = time
         }
 
@@ -104,17 +130,23 @@ extension TaskCoordinator {
         var parts: [(piece: Int, text: String)]
         /// Why it must not start before the user has finished talking.
         var wait: CommandSplitter.Wait?
+        /// It must wait whatever its words are, because they were followed by something that takes them back.
+        var isTakenBack = false
         var standsAlone = false
         /// It did not start like a command, so it may go on from the one before.
         var goesOn = false
         /// The task that it changes.
         var changes: Run?
+        /// How many of the parts that task had already.
+        var partsBeforeChange = 0
         var state = State.waiting
         var run: Run?
         /// What the task is waiting for the end of talking with.
         var asks: String?
 
         var text: String { parts.map(\.text).joined(separator: " ") }
+        /// Everything said since the task that it changes.
+        var changeText: String { parts.dropFirst(partsBeforeChange).map(\.text).joined(separator: " ") }
 
         init(id: Int, text: String) {
             self.id = id
@@ -186,7 +218,9 @@ extension TaskCoordinator: KeepTalkingHandling {
         batch.microphone = .on
         batch.ledger = SpeechLedger(startsAgainAfterPause: batch.ledger.startsAgainAfterPause ?? speechStartsAgain)
         batch.isHeldForTalk = batch.hold != nil || current?.isPaused == true
-        batch.isHeldByWord = false
+        batch.heldByWord = nil
+        batch.takingBack = nil
+        batch.resumesAtEnd = false
         batch.wasStopped = false
         batch.note = nil
         batch.checkNotice = nil
@@ -227,10 +261,10 @@ extension TaskCoordinator: KeepTalkingHandling {
 
     func talkClickedOff() {
         // Getting to the microphone moves the mouse, which pauses. That alone is no reason to stay paused.
-        guard let batch, let touchedAt = batch.touchedAt, !batch.isHeldByWord else { return }
+        guard let batch, let touchedAt = batch.touchedAt, batch.heldByWord == nil, batch.takingBack == nil else { return }
         let age = touchedAt.duration(to: now())
-        guard age < Self.clickAfterPause, !hasFirmInput(age + Self.firmInputMargin) else { return }
-        release(batch)
+        // Only once the last words are known: they may be "stop".
+        batch.resumesAtEnd = age < Self.clickAfterPause && !hasFirmInput(age + Self.firmInputMargin)
     }
 
     func talkEnded(_ end: TalkEnd) {
@@ -242,6 +276,7 @@ extension TaskCoordinator: KeepTalkingHandling {
         case .complete(let text):
             hear(text, .final, batch)
             takeRest(batch)
+            if batch.resumesAtEnd, batch.heldByWord == nil { release(batch) }
         case .unsure(let text, let notice):
             if !text.isEmpty { hear(text, .partial, batch) }
             leaveRest(notice, batch)
@@ -264,6 +299,11 @@ extension TaskCoordinator: KeepTalkingHandling {
             case .lost:
                 batch.note = "Swoop lost track of what was said. The rest waits until you have checked it."
             case .heardAgain(let words):
+                // Never dropped as a repeat: it may be meant for what came in between.
+                if let control = SpokenControl.read(words), control.onlyStops {
+                    obey(control, words, batch)
+                    continue
+                }
                 batch.note = "Swoop heard “\(words)” twice and counts it once."
             }
         }
@@ -273,12 +313,15 @@ extension TaskCoordinator: KeepTalkingHandling {
     func readOn(_ batch: Batch) {
         batch.timer?.cancel()
         batch.timer = nil
-        while self.batch === batch, batch.microphone == .on,
-              batch.items.filter({ $0.state == .waiting }).count < Self.mostWaiting {
+        while self.batch === batch, batch.microphone == .on {
             let heard = batch.ledger.pending
+            holdIfTakingBack(heard, batch)
+            let isFull = batch.items.filter { $0.state == .waiting }.count >= Self.mostWaiting
             switch CommandSplitter.read(heard, unchangedFor: batch.ledger.unchangedTime(at: now())) {
             case .cut(let cut):
-                add(cut, piece: take(cut.wordCount, batch), to: batch)
+                // Not at the cost of a "stop" behind it.
+                if isFull, !CommandSplitter.endsInStopping(heard) { break }
+                add(cut, piece: take(cut.wordCount, batch), of: heard, to: batch)
                 continue
             case .control(let control, let count):
                 _ = take(count, batch)
@@ -303,6 +346,8 @@ extension TaskCoordinator: KeepTalkingHandling {
     }
 
     private func take(_ count: Int, _ batch: Batch) -> Int {
+        // The words are complete, so there is no going back.
+        batch.takingBack = nil
         batch.lastPiece += 1
         batch.ledger.take(words: count, as: batch.lastPiece)
         return batch.lastPiece
@@ -344,11 +389,21 @@ extension TaskCoordinator: KeepTalkingHandling {
 
     // MARK: Commands
 
-    private func add(_ cut: CommandSplitter.Cut, piece: Int, to batch: Batch) {
+    private func add(_ cut: CommandSplitter.Cut, piece: Int, of heard: HeardWords, to batch: Batch) {
         let last = batch.items.last
+        switch current == nil && !batch.hasWaiting ? nil : SpokenControl.opening(of: heard) {
+        case .refusal:
+            // "Don't click that", "stop, that's wrong": never something new to do.
+            if let last {
+                change(last, with: cut.text, piece: piece, batch)
+                return
+            }
+        case .wait: holdByWord(.wait, batch)
+        case .no, nil: break
+        }
         if cut.isContinuation, let last {
             // "No" and then "the second one".
-            if batch.isHeldByWord {
+            if batch.heldByWord == .no {
                 change(last, with: cut.text, piece: piece, batch)
                 return
             }
@@ -364,6 +419,7 @@ extension TaskCoordinator: KeepTalkingHandling {
         // What does not start like a command may still turn out to be anything.
         item.wait = cut.isContinuation ? cut.wait ?? .limited : cut.wait
         item.goesOn = cut.isContinuation && last != nil
+        item.isTakenBack = cut.isTakenBack
         append(item, to: batch)
     }
 
@@ -376,7 +432,7 @@ extension TaskCoordinator: KeepTalkingHandling {
     private func append(_ item: Item, to batch: Batch) {
         batch.items.append(item)
         batch.wasStopped = false
-        if batch.hold == nil, current?.isPaused != true { batch.isHeldByWord = false }
+        if batch.hold == nil, current?.isPaused != true { batch.heldByWord = nil }
         // As when talking over a task: new words are the user's say-so to go on.
         if batch.isHeldForTalk { release(batch) }
         advance()
@@ -385,8 +441,8 @@ extension TaskCoordinator: KeepTalkingHandling {
     /// The words of a command changed before it started, so it is judged again.
     private func check(_ item: Item) {
         guard case .cut(let cut) = CommandSplitter.last(HeardWords(item.text)) else { return }
-        item.wait = cut.isContinuation ? cut.wait ?? .limited : cut.wait
-        item.standsAlone = cut.standsAlone && !cut.isContinuation
+        item.wait = cut.isContinuation || item.isTakenBack ? cut.wait ?? .limited : cut.wait
+        item.standsAlone = cut.standsAlone && !cut.isContinuation && !item.isTakenBack
     }
 
     /// Speech hears words that were already taken differently now.
@@ -418,20 +474,50 @@ extension TaskCoordinator: KeepTalkingHandling {
 
     // MARK: Said about the commands
 
+    /// The first words may take back what is being done, so nothing goes on until they are all there.
+    private func holdIfTakingBack(_ heard: HeardWords, _ batch: Batch) {
+        guard SpokenControl.opening(of: heard) != nil else {
+            guard let before = batch.takingBack, !heard.text.isEmpty else { return }
+            // Speech heard them wrong at first.
+            batch.takingBack = nil
+            batch.heldByWord = before.heldByWord
+            batch.isHeldForTalk = before.wasHeldForTalk
+            batch.resumesAtEnd = before.resumesAtEnd
+            guard before.hasPaused else { return }
+            // The monitor does not report clicks and keys while everything is paused already.
+            if hasFirmInput(before.since.duration(to: now())) { batch.touched(at: now()) } else { release(batch) }
+            return
+        }
+        guard batch.takingBack == nil, current != nil || batch.hasWaiting else { return }
+        let isHeld = batch.hold != nil || current?.isPaused == true
+        let before = Batch.TakingBack(
+            since: now(), hasPaused: !isHeld, heldByWord: batch.heldByWord, wasHeldForTalk: batch.isHeldForTalk,
+            resumesAtEnd: batch.resumesAtEnd)
+        if !isHeld || batch.isHeldForTalk { holdByWord(.no, batch) }
+        batch.resumesAtEnd = false
+        batch.takingBack = before
+    }
+
+    private func holdByWord(_ word: Batch.WordHold, _ batch: Batch) {
+        // "Wait, no" is still a "wait".
+        if batch.heldByWord != .wait { batch.heldByWord = word }
+        batch.isHeldForTalk = false
+        batch.touchedAt = nil
+        batch.resumesAtEnd = false
+        guard current != nil || batch.hasWaiting else { return }
+        hands.pause()
+        if let run = current { pause(run, Self.saidWaitText) } else { hold(batch, Self.saidWaitText) }
+    }
+
     /// None of these can answer a question: no question is on screen while the microphone is on.
     private func obey(_ control: SpokenControl, _ words: String, _ batch: Batch) {
         switch control {
         case .stop:
             stopCommands(batch)
         case .hold:
-            batch.isHeldByWord = true
-            batch.isHeldForTalk = false
-            batch.touchedAt = nil
-            guard current != nil || batch.hasWaiting else { return }
-            hands.pause()
-            if let run = current { pause(run, Self.saidWaitText) } else { hold(batch, Self.saidWaitText) }
+            holdByWord(Self.isOnlyNo(words) ? .no : .wait, batch)
         case .goOn:
-            batch.isHeldByWord = false
+            batch.heldByWord = nil
             release(batch)
         case .callOff:
             callOff(batch)
@@ -468,10 +554,13 @@ extension TaskCoordinator: KeepTalkingHandling {
     /// "Scratch that": the last command only.
     private func callOff(_ batch: Batch) {
         guard let last = batch.items.last else { return }
+        batch.resumesAtEnd = false
         switch last.state {
         case .waiting:
             last.state = .notDone("Called off", isFailure: false)
-            batch.isHeldByWord = false
+            batch.heldByWord = nil
+            // With nothing left there is nothing to hold, and later commands are new.
+            if current == nil, !batch.hasWaiting { batch.forgetHold() }
             advance()
         case .running:
             guard let run = current else { return }
@@ -491,31 +580,46 @@ extension TaskCoordinator: KeepTalkingHandling {
 
     /// "No, the second one": changes the last command, whether or not it has started.
     private func change(_ item: Item, with words: String, piece: Int, _ batch: Batch) {
+        // "Don't click that" says what not to do, and after "wait" nothing goes on by itself.
+        let opening = SpokenControl.opening(of: HeardWords(words))
+        let isRefusal = opening == .refusal || opening == .wait
+        let staysHeld = isRefusal || batch.heldByWord == .wait
+        let wait = Self.wait(forChange: words) ?? (isRefusal ? .limited : nil)
         switch item.state {
         case .waiting:
             item.parts.append((piece, words))
             check(item)
-            item.wait = Self.wait(forChange: words) ?? item.wait
+            item.wait = wait ?? item.wait
         case .running:
             guard let old = item.run, current === old else { return }
             hands.pause()
             batch.session = nil
             detach(old, stopsHands: false)
+            item.partsBeforeChange = item.parts.count
             item.parts.append((piece, words))
             item.changes = old
             // Next in line, before what waits behind it.
             item.state = .waiting
-            item.wait = Self.wait(forChange: words)
+            item.wait = wait
         case .done, .notDone:
             let new = Item(id: piece, text: words)
             new.changes = item.run
-            new.wait = Self.wait(forChange: words)
+            new.wait = wait
             batch.items.append(new)
         }
         batch.wasStopped = false
-        if batch.isHeldByWord || batch.isHeldForTalk { batch.forgetHold() }
-        if current?.isPaused == true { release(batch) }
+        if staysHeld {
+            holdByWord(.wait, batch)
+        } else {
+            if batch.heldByWord != nil || batch.isHeldForTalk { batch.forgetHold() }
+            if current?.isPaused == true { release(batch) }
+        }
         advance()
+    }
+
+    private static func isOnlyNo(_ words: String) -> Bool {
+        let said = words.lowercased().split { !$0.isLetter }
+        return said.allSatisfy { !["wait", "hold", "hang", "pause", "one"].contains($0) }
     }
 
     /// Why a change must wait. "No" and the like only say that it is one.
@@ -531,39 +635,45 @@ extension TaskCoordinator: KeepTalkingHandling {
 
     // MARK: The end of talking
 
-    /// Everything was heard to the end. What is left is one command.
+    /// Everything was heard to the end. What is left is one command, and what was said about the commands.
     private func takeRest(_ batch: Batch) {
-        let heard = batch.ledger.pending
-        guard !heard.isUnsure else {
-            leaveRest(Self.unsureNotice, batch)
-            return
-        }
-        switch CommandSplitter.last(heard) {
-        case .cut(let cut):
-            add(cut, piece: take(cut.wordCount, batch), to: batch)
-        case .control(let control, let count):
-            _ = take(count, batch)
-            obey(control, Self.words(count, of: heard), batch)
-        case .askAgain, .untilTalkingEnds, .nothing:
-            break
+        while self.batch === batch {
+            let heard = batch.ledger.pending
+            guard !heard.isUnsure else {
+                leaveRest(Self.unsureNotice, batch)
+                return
+            }
+            holdIfTakingBack(heard, batch)
+            switch CommandSplitter.last(heard) {
+            case .cut(let cut):
+                add(cut, piece: take(cut.wordCount, batch), of: heard, to: batch)
+            case .control(let control, let count):
+                _ = take(count, batch)
+                obey(control, Self.words(count, of: heard), batch)
+            case .askAgain, .untilTalkingEnds, .nothing:
+                return
+            }
         }
     }
 
     /// Words may be missing or wrong. Only what is harmless still runs; the rest is left for the user to check.
     private func leaveRest(_ notice: String, _ batch: Batch) {
-        let heard = batch.ledger.pending
         // "Stop" counts however unsure the rest is.
-        if case .control(let control, let count) = CommandSplitter.read(
-            HeardWords(heard.text, pauses: heard.pauses, isUnsure: true), unchangedFor: .seconds(60)) {
+        while self.batch === batch {
+            let heard = batch.ledger.pending
+            holdIfTakingBack(heard, batch)
+            guard let (control, count) = CommandSplitter.leadingStop(heard) else { break }
             _ = take(count, batch)
             if control != .stopListening { obey(control, Self.words(count, of: heard), batch) }
         }
         guard self.batch === batch else { return }
+        batch.takingBack = nil
+        batch.resumesAtEnd = false
         var kept = dropUnsure(batch, "Check it below")
         let rest = batch.ledger.pending
         if case .cut(let cut) = CommandSplitter.last(rest) {
-            if kept.isEmpty, !rest.isUnsure, !cut.isContinuation, mayRunUnfinished(cut.text) {
-                add(cut, piece: take(cut.wordCount, batch), to: batch)
+            if kept.isEmpty, !rest.isUnsure, !cut.isContinuation, cut.wait == nil, mayRunUnfinished(cut.text) {
+                add(cut, piece: take(cut.wordCount, batch), of: rest, to: batch)
             } else {
                 kept.append(rest.text)
             }
@@ -599,7 +709,8 @@ extension TaskCoordinator: KeepTalkingHandling {
     /// The microphone is off. Clicks and keys, questions and commands that wait start once the talk key's modifiers are
     /// up too.
     private func letGo(_ batch: Batch) {
-        guard batch.source == .key else {
+        // Also with the button: the key may have gone down since.
+        guard !isTalkKeyUp() else {
             becomeQuiet(batch)
             return
         }
