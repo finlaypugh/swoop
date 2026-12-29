@@ -89,8 +89,8 @@ commands and carries them out one at a time, in order, while it listens on. The 
 - When a command fails, or you answer no, the rest waits for "continue" or **Resume**, unless it only opens something.
 - All commands of one recording together have the 40 steps of one task.
 - The microphone goes off after 5 minutes with the button and 3 with the key, or after 30 seconds without words and
-  with nothing under way. When Swoop is not sure of the end, what may be risky or incomplete goes to the text field and
-  is not carried out.
+  with nothing under way. When Swoop is not sure of the end, what may be risky or incomplete, and what depends on it,
+  goes to the text field and is not carried out.
 
 What this changes for your privacy: each command, with what is in the front window at that moment, **goes to Claude
 while you are still talking**, not when you let go. Swoop also hears other people and sound from the speakers, and may take

@@ -1,11 +1,14 @@
 import AVFoundation
+import CoreAudio
 import Speech
 
 /// Passes sound from the audio thread on to whichever request is in use.
 private final class SoundFeed: @unchecked Sendable {
     /// About this many seconds of the latest sound go into a new request as well, so that a word which begins just as
     /// the request is replaced is not cut.
-    private static let kept = 0.5
+    private static let replayed = 0.5
+    /// Kept for a new request that comes late.
+    private static let kept = 2.0
 
     // Guarded by `lock`.
     private let lock = NSLock()
@@ -17,10 +20,13 @@ private final class SoundFeed: @unchecked Sendable {
     }
 
     func append(_ buffer: AVAudioPCMBuffer) {
+        // The engine may use the buffer again.
+        let copy = Self.copy(buffer)
         lock.lock()
         defer { lock.unlock() }
         request.append(buffer)
-        recent.append(buffer)
+        guard let copy else { return }
+        recent.append(copy)
         var length = recent.reduce(0) { $0 + Self.seconds($1) }
         while length > Self.kept, let first = recent.first {
             length -= Self.seconds(first)
@@ -28,13 +34,21 @@ private final class SoundFeed: @unchecked Sendable {
         }
     }
 
-    /// Returns the request that was in use until now.
-    func replace(with new: SFSpeechAudioBufferRecognitionRequest) -> SFSpeechAudioBufferRecognitionRequest {
+    /// Returns the request that was in use until now, which was of no use for the last `idle` seconds.
+    func replace(
+        with new: SFSpeechAudioBufferRecognitionRequest, idle: Double = 0
+    ) -> SFSpeechAudioBufferRecognitionRequest {
         lock.lock()
         defer { lock.unlock() }
         let old = request
         request = new
-        for buffer in recent { new.append(buffer) }
+        var length = 0.0
+        var latest: [AVAudioPCMBuffer] = []
+        for buffer in recent.reversed() where length < Self.replayed + idle {
+            length += Self.seconds(buffer)
+            latest.append(buffer)
+        }
+        for buffer in latest.reversed() { new.append(buffer) }
         return old
     }
 
@@ -43,6 +57,19 @@ private final class SoundFeed: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         recent = []
+    }
+
+    private static func copy(_ buffer: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
+        guard buffer.frameLength > 0,
+              let copy = AVAudioPCMBuffer(pcmFormat: buffer.format, frameCapacity: buffer.frameLength) else { return nil }
+        copy.frameLength = buffer.frameLength
+        let from = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: buffer.audioBufferList))
+        let to = UnsafeMutableAudioBufferListPointer(copy.mutableAudioBufferList)
+        for (old, new) in zip(from, to) {
+            guard let source = old.mData, let target = new.mData else { return nil }
+            target.copyMemory(from: source, byteCount: Int(min(old.mDataByteSize, new.mDataByteSize)))
+        }
+        return copy
     }
 
     private static func seconds(_ buffer: AVAudioPCMBuffer) -> Double {
@@ -80,6 +107,9 @@ final class LongRecording {
     private var reader: Task<Void, Never>?
     private var checks: Task<Void, Never>?
     private var restart: Task<Void, Never>?
+    /// Waits before Speech, which ended without a word, gets its next request.
+    private var renewal: Task<Void, Never>?
+    private var renewalAskedAt = ContinuousClock.now
     /// Tell late reports of an older request or engine apart from those of the present one.
     private var requestNumber = 0
     private var engineNumber = 0
@@ -137,6 +167,9 @@ final class LongRecording {
         restart?.cancel()
         checks?.cancel()
         stopEngine()
+        transcript.soundEnded()
+        // Speech has not had the latest sound yet, so it gets it now.
+        if renewal != nil { recognise() }
         feed.replace(with: AppleSpeechRecognizer.makeRequest()).endAudio()
         let result = await transcript.result(timeout: Self.finishTime)
         close()
@@ -145,6 +178,7 @@ final class LongRecording {
 
     func close() {
         isOver = true
+        cancelRenewal()
         restart?.cancel()
         checks?.cancel()
         stopEngine()
@@ -162,21 +196,41 @@ final class LongRecording {
     private func recognise() {
         requestNumber += 1
         let request = AppleSpeechRecognizer.makeRequest()
+        let idle = renewal == nil ? 0 : Self.seconds(renewalAskedAt.duration(to: .now))
+        cancelRenewal()
         // What the old request had not worked out is dropped, so this is only done between two phrases.
-        let old = feed.replace(with: request)
+        let old = feed.replace(with: request, idle: idle)
         task?.cancel()
         old.endAudio()
         task = Self.recognise(request, with: recognizer, as: requestNumber, into: sink)
     }
 
     private func check() {
-        guard !isOver, !isFinishing, restart == nil, transcript.wantsRenewal(at: .now) else { return }
+        guard !isOver, !isFinishing, restart == nil, renewal == nil, transcript.wantsRenewal(at: .now) else { return }
         renew()
     }
 
     private func renew() {
         recognise()
         transcript.startAgain()
+    }
+
+    private func renew(after delay: Duration) {
+        renewalAskedAt = .now
+        renewal = Task { [weak self] in
+            do { try await Task.sleep(for: delay) } catch { return }
+            guard !Task.isCancelled, let self, !self.isOver, !self.isFinishing else { return }
+            self.renew()
+        }
+    }
+
+    private func cancelRenewal() {
+        renewal?.cancel()
+        renewal = nil
+    }
+
+    private static func seconds(_ time: Duration) -> Double {
+        Double(time.components.seconds) + Double(time.components.attoseconds) / 1e18
     }
 
     private func handle(_ report: Report) {
@@ -189,10 +243,12 @@ final class LongRecording {
                 transcript.applyLast(update)
                 return
             }
-            guard restart == nil else { return }
+            // A request can report its end twice, which must not count as two failures.
+            guard restart == nil, renewal == nil else { return }
             switch transcript.apply(update) {
             case .goOn: break
             case .renew: renew()
+            case .renewLater(let delay): renew(after: delay)
             case .stop: stop(with: .ended)
             }
         case .deviceChanged(let number):
@@ -204,6 +260,7 @@ final class LongRecording {
 
     /// Ends by itself. `finish` still gives the last text, as not final.
     private func stop(with event: SpeechEvent) {
+        cancelRenewal()
         transcript.end(isFinal: false)
         stopEngine()
         checks?.cancel()
@@ -240,6 +297,7 @@ final class LongRecording {
             return
         }
         restarts += 1
+        cancelRenewal()
         stopEngine()
         feed.forget()
         restart = Task { [weak self] in

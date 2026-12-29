@@ -247,9 +247,7 @@ extension TaskCoordinator: KeepTalkingHandling {
             leaveRest(notice, batch)
         case .cancelled:
             // The rest of the words might have changed these.
-            for item in batch.items where item.state == .waiting && item.wait != nil {
-                item.state = .notDone("Not started", isFailure: false)
-            }
+            _ = dropUnsure(batch, "Not started")
         }
         speechStartsAgain = batch.ledger.startsAgainAfterPause ?? speechStartsAgain
         // A stop among the last words has ended everything.
@@ -561,11 +559,7 @@ extension TaskCoordinator: KeepTalkingHandling {
             if control != .stopListening { obey(control, Self.words(count, of: heard), batch) }
         }
         guard self.batch === batch else { return }
-        var kept: [String] = []
-        for item in batch.items where item.state == .waiting && item.wait != nil {
-            item.state = .notDone("Check it below", isFailure: false)
-            kept.append(item.text)
-        }
+        var kept = dropUnsure(batch, "Check it below")
         let rest = batch.ledger.pending
         if case .cut(let cut) = CommandSplitter.last(rest) {
             if kept.isEmpty, !rest.isUnsure, !cut.isContinuation, mayRunUnfinished(cut.text) {
@@ -576,9 +570,24 @@ extension TaskCoordinator: KeepTalkingHandling {
         }
         if kept.isEmpty {
             batch.note = notice
+            // Said again at the end: with one command or none there is no list to show the note in. Words that are in the
+            // text field already matter more.
+            batch.checkNotice = batch.checkNotice ?? notice
         } else {
             leaveForChecking(kept, notice, batch)
         }
+    }
+
+    /// Drops the commands that waited for the end of talking, and what follows them unless it only opens something: "the
+    /// first link" may mean another one when the command before it was not done. Returns their words.
+    private func dropUnsure(_ batch: Batch, _ why: String) -> [String] {
+        var dropped: [String] = []
+        for item in batch.items where item.state == .waiting {
+            guard item.wait != nil || (!dropped.isEmpty && !item.standsAlone) else { continue }
+            item.state = .notDone(why, isFailure: false)
+            dropped.append(item.text)
+        }
+        return dropped
     }
 
     func leaveForChecking(_ words: [String], _ notice: String, _ batch: Batch) {

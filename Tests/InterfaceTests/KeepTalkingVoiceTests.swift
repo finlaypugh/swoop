@@ -344,5 +344,35 @@ final class KeepTalkingVoiceTests: XCTestCase {
         await click(rig)
         XCTAssertEqual(rig.model.notice, VoiceSession.nothingHeardByButtonNotice)
         XCTAssertEqual(handler.calls.last, "complete ")
+        // Speech ended badly, but there was nothing to lose.
+        rig.speech.isFinal = false
+        await click(rig)
+        await click(rig)
+        XCTAssertEqual(rig.model.notice, VoiceSession.nothingHeardByButtonNotice)
+        XCTAssertEqual(handler.calls.last, "complete ")
+    }
+
+    func testAnOldListGoesWhenSomethingElseStarts() async {
+        let rig = Rig()
+        let over = KeepTalkingView(rows: [SpokenCommandRow(id: 1, text: "open Mail", state: .done(nil))])
+        var open = over
+        open.isOpen = true
+        rig.ui.showCommands(over)
+        rig.model.draft = "open Notes"
+        rig.model.submit()
+        XCTAssertNil(rig.model.commands)
+        rig.ui.show(status: .finished("Done."))
+
+        rig.ui.showCommands(over)
+        await click(rig)
+        XCTAssertTrue(rig.model.isListening)
+        XCTAssertNil(rig.model.commands)
+        rig.ui.cancelButtonMicrophone()
+
+        // What is still under way stays to be seen.
+        rig.ui.showCommands(open)
+        await click(rig)
+        XCTAssertTrue(rig.model.isListening)
+        XCTAssertEqual(rig.model.commands, open)
     }
 }

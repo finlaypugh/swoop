@@ -449,12 +449,14 @@ final class VoiceSession {
         next = nil
         let isByUser = ending == .released || ending == .askedOff
         let text = spoken.text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if isByUser, spoken.isFinal {
+        let isNothing = !hasHeardWords && text.isEmpty
+        // Without any words there is nothing to be unsure of.
+        if isByUser, spoken.isFinal || isNothing {
             onTalkEnded(.complete(text))
         } else {
             onTalkEnded(.unsure(text, notice: ending.longNotice()))
         }
-        if isByUser, !hasHeardWords, text.isEmpty { onNotice(ending.notice(hasText: false, from: source)) }
+        if isByUser, isNothing { onNotice(ending.notice(hasText: false, from: source)) }
         if let again, state == .idle { press(from: again) }
     }
 
