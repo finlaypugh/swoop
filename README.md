@@ -85,6 +85,8 @@ commands and carries them out one at a time, in order, while it listens on. The 
   turns the microphone off.
 - Words such as "don't", "no", "stop" and "wait" hold everything from the first one on. After "wait", or "don't" with more
   words, nothing goes on until you say "continue" or choose **Resume**.
+  "Stop the music" or "wait for the page to load" is a command of its own, and the rest goes on once you have said it.
+  When it is not clear which you mean, as with "stop Spotify", it gets its own row and everything stays held.
 - Commands that look like they delete, send, pay, close and so on, unclear ones, and everything after them wait until you
   have finished talking. So does every question: none is shown, and none can be answered by voice, while the
   microphone is on. With the button, 4 seconds of silence are the end when only such a command is left.

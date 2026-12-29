@@ -287,6 +287,21 @@ final class SpeechLedgerTests: XCTestCase {
         XCTAssertTrue(talk.ledger.pending.isUnsure)
     }
 
+    func testSilenceBeforeNewWordsIsAPauseWithoutASign() {
+        let start = ContinuousClock.now
+        for word in ["stop", "wait", "never mind"] {
+            for (seconds, isPause) in [(0.5, false), (3, true)] {
+                var ledger = SpeechLedger()
+                _ = ledger.hear("reply to Sam that I am late", at: start)
+                let later = start.advanced(by: .milliseconds(Int(seconds * 1000)))
+                _ = ledger.hear("reply to Sam that I am late " + word, at: later)
+                XCTAssertEqual(ledger.pending.pauses, isPause ? [7] : [], word)
+                _ = ledger.hear("Reply to Sam, that I am late " + word, at: later.advanced(by: .milliseconds(200)))
+                XCTAssertEqual(ledger.pending.pauses, isPause ? [7] : [], word)
+            }
+        }
+    }
+
     // MARK: The same words again
 
     func testARepeatedStopIsToldEveryTime() {

@@ -194,6 +194,10 @@ public struct SpeechLedger: Sendable {
             if phraseEndedAt != nil, phrase.count >= 3, fit.exactCount == phrase.count, new.count > phrase.count {
                 startsAgainAfterPause = false
             }
+            // Where Speech marks nothing, silence before new words is a pause all the same. "Stop" may come after it.
+            if quiet >= Self.pause, new.count > phrase.count, let last = phrase.indices.last {
+                phrase[last].isBeforePause = true
+            }
             changes = reword(new, fit)
             // Without a sign from Speech, a second "stop" looks the same as the first.
             if !hasChanged, mark == .partial, quiet >= Self.pause, takenCount == phrase.count, Self.stops(text) {

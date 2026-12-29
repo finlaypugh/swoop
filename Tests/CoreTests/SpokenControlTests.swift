@@ -74,10 +74,52 @@ final class SpokenControlTests: XCTestCase {
             ("and then stop", .refusal), ("stop", .refusal), ("stop it", .refusal), ("I mean stop", .refusal),
             ("wait", .wait), ("no wait", .wait), ("um wait a bit", .wait), ("and wait", .wait),
             ("", nil), ("um", nil), ("do", nil), ("note this", nil), ("open Mail", nil), ("actually open Mail", nil),
-            ("and then stop the music", nil), ("then wait for the page", nil), ("and cancel my order", nil),
-            ("don't stop", nil), ("do not cancel that", nil), ("stop listening", nil), ("continue", nil),
+            // Held at once here too. What it means is decided when all of it is there.
+            ("and then stop the music", .refusal), ("then wait for the page", .wait), ("and cancel my order", .refusal),
+            ("hold on, that's wrong", .wait), ("hang on, don't click that", .wait), ("hold up", .wait),
+            ("forget it, I'll do it myself", .refusal), ("nevermind that", .refusal), ("one moment please", .wait),
+            ("don't forget to save it", nil), ("pause the video", nil), ("scratch that", nil), ("don't stop", nil), ("do not cancel that", nil), ("stop listening", nil), ("continue", nil),
         ]
         for (text, opening) in rows { XCTAssertEqual(SpokenControl.opening(of: HeardWords(text)), opening, text) }
+    }
+
+    func testWhatTakingBackTurnsOutToBe() {
+        let rows: [(SpokenControl.Meaning?, [String])] = [
+            (.command, [
+                "stop the music", "cancel my meeting", "stop recording", "stop music", "and then stop Spotify", "stop my timer",
+                "and then stop the video please", "cancel the meeting with Sam", "don't forget to save the report",
+                "and don't forget the milk", "wait for the page to load", "and then wait until the page has loaded",
+                "wait for it to load",
+            ]),
+            (.change, [
+                "stop, that's wrong", "stop clicking", "stop scrolling down", "stop what you're doing", "stop doing that please",
+                "stop it right now", "don't click that", "never do that", "do not send it", "cancel the task",
+                "stop the music that's wrong", "and then don't close it", "hang on, don't click that", "hold on, that's wrong",
+                "wait, stop clicking", "forget it, I'll do it myself", "wait until I say so", "no, don't click that",
+            ]),
+            (.unclear, [
+                "stop Spotify", "cancel the email", "cancel my order", "cancel this meeting", "stop that video", "stop playing",
+                "stop the search", "stop the sending", "cancel the invite", "cancel the last one", "cancel the", "wait for me", "wait for a second", "wait for it",
+                "wait a bit", "hold on a little", "no wait for the page", "no stop the music",
+            ]),
+            (nil, ["", "um", "open Mail", "no the second one", "note this", "don't stop", "stop listening", "and pause the video"]),
+        ]
+        for (meaning, texts) in rows {
+            for text in texts { XCTAssertEqual(SpokenControl.meaning(of: HeardWords(text)), meaning, text) }
+        }
+        // What was asked for decides.
+        for (text, open) in [("stop the music", "play some music"), ("cancel my meeting", "set up two meetings with Sam"),
+                             ("and then stop Spotify", "open Spotify and find a song")] {
+            XCTAssertEqual(SpokenControl.meaning(of: HeardWords(text), open: ["open the report", open]), .unclear, text)
+            XCTAssertEqual(SpokenControl.meaning(of: HeardWords(text), open: ["open the report"]), .command, text)
+        }
+    }
+
+    func testMoreWaysToTakeBack() {
+        for (text, control) in [("hold up", SpokenControl.hold), ("nevermind that", .stop), ("never mind that", .stop),
+                                ("ignore that", .callOff), ("strike that", .callOff)] {
+            XCTAssertEqual(SpokenControl.read(text), control, text)
+        }
     }
 
     func testOnlyHarmlessControlsAreReadFromUnsureWords() {

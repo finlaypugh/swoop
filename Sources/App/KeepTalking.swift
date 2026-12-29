@@ -321,7 +321,7 @@ extension TaskCoordinator: KeepTalkingHandling {
             case .cut(let cut):
                 // Not at the cost of a "stop" behind it.
                 if isFull, !CommandSplitter.endsInStopping(heard) { break }
-                add(cut, piece: take(cut.wordCount, batch), of: heard, to: batch)
+                add(cut, of: heard, to: batch)
                 continue
             case .control(let control, let count):
                 _ = take(count, batch)
@@ -389,19 +389,27 @@ extension TaskCoordinator: KeepTalkingHandling {
 
     // MARK: Commands
 
-    private func add(_ cut: CommandSplitter.Cut, piece: Int, of heard: HeardWords, to batch: Batch) {
+    private func add(_ cut: CommandSplitter.Cut, of heard: HeardWords, to batch: Batch) {
         let last = batch.items.last
-        switch current == nil && !batch.hasWaiting ? nil : SpokenControl.opening(of: heard) {
-        case .refusal:
+        let before = batch.takingBack
+        let piece = take(cut.wordCount, batch)
+        let open = batch.items.filter { $0.state == .waiting || $0.state == .running }.map(\.text)
+        let words = HeardWords(Self.words(cut.wordCount, of: heard))
+        let meaning = open.isEmpty ? nil : SpokenControl.meaning(of: words, open: open)
+        switch meaning {
+        case .change:
             // "Don't click that", "stop, that's wrong": never something new to do.
             if let last {
                 change(last, with: cut.text, piece: piece, batch)
                 return
             }
-        case .wait: holdByWord(.wait, batch)
-        case .no, nil: break
+        case .unclear: holdByWord(.wait, batch)
+        case .command:
+            // It was held at "stop", but "stop the music" is about something else.
+            if let before { goBack(to: before, batch) }
+        case nil: break
         }
-        if cut.isContinuation, let last {
+        if meaning == nil, cut.isContinuation, let last {
             // "No" and then "the second one".
             if batch.heldByWord == .no {
                 change(last, with: cut.text, piece: piece, batch)
@@ -479,13 +487,7 @@ extension TaskCoordinator: KeepTalkingHandling {
         guard SpokenControl.opening(of: heard) != nil else {
             guard let before = batch.takingBack, !heard.text.isEmpty else { return }
             // Speech heard them wrong at first.
-            batch.takingBack = nil
-            batch.heldByWord = before.heldByWord
-            batch.isHeldForTalk = before.wasHeldForTalk
-            batch.resumesAtEnd = before.resumesAtEnd
-            guard before.hasPaused else { return }
-            // The monitor does not report clicks and keys while everything is paused already.
-            if hasFirmInput(before.since.duration(to: now())) { batch.touched(at: now()) } else { release(batch) }
+            goBack(to: before, batch)
             return
         }
         guard batch.takingBack == nil, current != nil || batch.hasWaiting else { return }
@@ -496,6 +498,17 @@ extension TaskCoordinator: KeepTalkingHandling {
         if !isHeld || batch.isHeldForTalk { holdByWord(.no, batch) }
         batch.resumesAtEnd = false
         batch.takingBack = before
+    }
+
+    /// The user took nothing back after all.
+    private func goBack(to before: Batch.TakingBack, _ batch: Batch) {
+        batch.takingBack = nil
+        batch.heldByWord = before.heldByWord
+        batch.isHeldForTalk = before.wasHeldForTalk
+        batch.resumesAtEnd = before.resumesAtEnd
+        guard before.hasPaused else { return }
+        // The monitor does not report clicks and keys while everything is paused already.
+        if hasFirmInput(before.since.duration(to: now())) { batch.touched(at: now()) } else { release(batch) }
     }
 
     private func holdByWord(_ word: Batch.WordHold, _ batch: Batch) {
@@ -646,7 +659,7 @@ extension TaskCoordinator: KeepTalkingHandling {
             holdIfTakingBack(heard, batch)
             switch CommandSplitter.last(heard) {
             case .cut(let cut):
-                add(cut, piece: take(cut.wordCount, batch), of: heard, to: batch)
+                add(cut, of: heard, to: batch)
             case .control(let control, let count):
                 _ = take(count, batch)
                 obey(control, Self.words(count, of: heard), batch)
@@ -673,7 +686,7 @@ extension TaskCoordinator: KeepTalkingHandling {
         let rest = batch.ledger.pending
         if case .cut(let cut) = CommandSplitter.last(rest) {
             if kept.isEmpty, !rest.isUnsure, !cut.isContinuation, cut.wait == nil, mayRunUnfinished(cut.text) {
-                add(cut, piece: take(cut.wordCount, batch), of: rest, to: batch)
+                add(cut, of: rest, to: batch)
             } else {
                 kept.append(rest.text)
             }

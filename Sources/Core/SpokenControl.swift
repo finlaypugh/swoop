@@ -57,40 +57,145 @@ public enum SpokenControl: Equatable, Sendable {
         case wait
     }
 
+    /// What words that begin like that turn out to be, once they are complete.
+    public enum Meaning: Equatable, Sendable {
+        /// About what Swoop is doing or was asked to do: "stop, that's wrong", "don't click that".
+        case change
+        /// Either. Nothing may go on until the user says so.
+        case unclear
+        /// Something else to do: "stop the music", "wait for the page to load".
+        case command
+    }
+
     /// How these words begin, after "um", "okay" and the like. Nil when they take nothing back. It is there from the
     /// first word on, long before it is clear what the user wants instead.
-    public static func opening(of heard: HeardWords) -> Opening? {
+    public static func opening(of heard: HeardWords) -> Opening? { scan(SpokenLine(heard)).opening }
+
+    /// What these words are, when they are all there. Nil when they do not begin like taking something back.
+    /// `open` are the commands that are not done yet: "cancel the email" is about one that says "email".
+    public static func meaning(of heard: HeardWords, open: [String] = []) -> Meaning? {
         let line = SpokenLine(heard)
-        var index = 0
+        if remindsOnly(line, at: line.start(from: 0)) { return .command }
+        let found = scan(line)
+        guard let opening = found.opening, opening != .no else { return nil }
+        var rest = Array(line.words[found.end...])
+        while let last = rest.last, CommandWords.closing.contains(last) || CommandWords.hesitation.contains(last) {
+            rest.removeLast()
+        }
+        let isAboutSwoop = rest.contains { aboutSwoop.contains($0) }
+        if opening == .wait {
+            let after = SpokenLine(HeardWords(line.text(found.end..<line.count)))
+            if isAboutSwoop || scan(after).opening == .refusal { return .change }
+            guard !found.saysNo, line.words[found.end - 1] == "wait", rest.count > 1, let first = rest.first,
+                  ["for", "until", "till"].contains(first), rest != ["for", "it"],
+                  !rest.contains(where: { moments.contains($0) }) else { return .unclear }
+            return .command
+        }
+        guard found.isStopOrCancel, let first = rest.first, !isAboutSwoop else { return .change }
+        if ["it", "its"].contains(first) || (rest.count == 1 && ["that", "this"].contains(first)) { return .change }
+        if isDoing(first), !otherDoings.contains(first) { return .change }
+        guard !found.saysNo else { return .unclear }
+
+        let things = rest.filter { !owners.contains($0) }
+        guard !things.isEmpty else { return .unclear }
+        let asked = open.flatMap { SpokenLine(HeardWords($0)).words }
+        let isNamed = things.contains { thing in
+            unclearThings.contains(thing) || isDoing(thing) || asked.contains { isSameThing(thing, $0) }
+        }
+        if isNamed || ["that", "this"].contains(first) { return .unclear }
+        return found.isJoined || owners.contains(first) || clearThings.contains(first) ? .command : .unclear
+    }
+
+    private struct Scan {
+        var opening: Opening?
+        /// Where the words end that say so.
+        var end = 0
         var saysNo = false
         var isJoined = false
+        var isStopOrCancel = false
+    }
+
+    private static func scan(_ line: SpokenLine) -> Scan {
+        var scan = Scan()
+        var index = 0
+        func found(_ opening: Opening, _ length: Int, isStopOrCancel: Bool = false) -> Scan {
+            scan.opening = opening
+            scan.end = index + length
+            scan.isStopOrCancel = isStopOrCancel
+            return scan
+        }
         while index < line.count {
-            let joins = saysNo ? 0 : line.leadingJoin(at: index)
+            let joins = scan.saysNo ? 0 : line.leadingJoin(at: index)
             if joins > 0 {
-                isJoined = true
+                scan.isJoined = true
                 index += joins
                 continue
             }
-            if let found = match(line, at: index), found.control == nil || found.control == .stopListening { break }
-            let next = index + 1 < line.count ? line.words[index + 1] : ""
-            // "And then stop the music" is the next command, but "and then stop" is not.
-            let isCommand = isJoined && !saysNo && namedThings.contains(next)
+            let phrase = match(line, at: index)
+            if let phrase, phrase.control == nil || phrase.control == .stopListening { break }
+            if remindsOnly(line, at: index) { break }
             switch line.words[index] {
-            case "dont", "never": return .refusal
-            case "do" where next == "not": return .refusal
-            case "stop", "cancel": return isCommand ? nil : .refusal
-            case "wait": return isCommand ? nil : .wait
-            case "no", "nope": saysNo = true
-            default: break
+            case "dont", "never": return found(.refusal, 1)
+            case "do" where line.has(["do", "not"], at: index): return found(.refusal, 2)
+            case "stop", "cancel": return found(.refusal, 1, isStopOrCancel: true)
+            case "wait": return found(.wait, 1)
+            case "no", "nope": scan.saysNo = true
+            default:
+                // "Hold on", "forget it". A single word such as "pause" mostly begins a command.
+                guard let phrase, phrase.length > 1 else { break }
+                if phrase.control == .hold { return found(.wait, phrase.length) }
+                if phrase.control == .stop { return found(.refusal, phrase.length) }
             }
             let length = max(line.length(of: changes, at: index), line.length(of: CommandWords.polite + fillers, at: index))
             guard length > 0 else { break }
             index += length
         }
-        return saysNo ? .no : nil
+        if scan.saysNo { scan.opening = .no }
+        return scan
     }
 
-    private static let namedThings: Set<String> = ["the", "a", "an", "my", "for", "until", "till", "to"]
+    /// "Don't forget to save it" asks for something.
+    private static func remindsOnly(_ line: SpokenLine, at index: Int) -> Bool {
+        line.length(of: [["dont", "forget"], ["do", "not", "forget"]], at: index) > 0
+    }
+
+    /// "Clicking", but not "meeting".
+    private static func isDoing(_ word: String) -> Bool {
+        word.count > 4 && word.hasSuffix("ing") && !["recording", "meeting", "briefing", "morning", "evening"].contains(word)
+    }
+
+    /// Whether two words may name the same thing, as "email" and "emails" do.
+    private static func isSameThing(_ one: String, _ other: String) -> Bool {
+        one == other || (min(one.count, other.count) >= 4 && (one.hasPrefix(other) || other.hasPrefix(one)))
+    }
+
+    private static let owners: Set<String> = ["the", "my", "a", "an", "our", "his", "her", "their"]
+    /// Said about Swoop, or to it.
+    private static let aboutSwoop: Set<String> = [
+        "you", "your", "youre", "youve", "swoop", "i", "im", "ill", "ive", "id", "doing", "wrong", "thats", "whats", "what",
+        "whatever", "dont", "no", "not", "never", "everything", "anything", "all", "there", "here", "task", "tasks",
+        "command", "commands", "mistake",
+    ]
+    /// Swoop does nothing of the kind for long, or it may just as well be the one that does it.
+    private static let otherDoings: Set<String> = [
+        "recording", "playing", "streaming", "sharing", "downloading", "uploading", "printing",
+    ]
+    /// Things that may well be what Swoop is making or doing.
+    private static let unclearThings: Set<String> = [
+        "one", "ones", "rest", "other", "others", "last", "first", "second", "third", "next", "previous", "thing", "things",
+        "search", "action", "step", "steps", "request", "job", "process", "work", "click", "clicks", "scroll", "message",
+        "reply", "email", "mail", "text", "draft", "note", "post", "order", "payment", "purchase", "transfer",
+        "download", "upload", "print", "copy", "move", "change", "changes", "edit", "form", "file", "invite", "invitation",
+        "event", "appointment", "reservation", "reminder",
+    ]
+    /// Things that go on by themselves, so that even "stop music" is clear.
+    private static let clearThings: Set<String> = [
+        "recording", "music", "playback", "video", "song", "podcast", "radio", "timer", "alarm",
+    ]
+    /// After "wait for" or "wait until", these are about the user or a moment.
+    private static let moments: Set<String> = [
+        "me", "us", "we", "second", "seconds", "sec", "moment", "minute", "minutes", "bit", "now",
+    ]
 
     // MARK: Whole phrases
 
@@ -156,16 +261,17 @@ public enum SpokenControl: Equatable, Sendable {
         (.stop, split(
             "stop", "stop it", "stop that", "stop this", "stop there", "stop everything", "stop all", "stop all of it",
             "stop doing that", "cancel", "cancel it", "cancel that", "cancel this", "cancel everything", "cancel all",
-            "never mind", "nevermind", "forget it", "forget that", "forget about it", "abort", "quit it"
+            "never mind", "nevermind", "never mind that", "nevermind that", "forget it", "forget that", "forget about it", "abort", "quit it"
         )),
         (.hold, split(
-            "no", "nope", "wait", "wait a second", "wait a sec", "wait a minute", "wait a moment", "wait there", "wait up",
+            "no", "nope", "wait", "wait a second", "wait a sec", "wait a minute", "wait a moment", "wait there", "wait up", "hold up",
             "hold on", "hold on a second", "hold on a sec", "hold on a minute", "hold on a moment", "hold it", "hang on",
             "hang on a second", "hang on a sec", "hang on a minute", "pause", "one second", "one moment", "one sec"
         )),
         (.goOn, split("continue", "resume", "go on", "carry on", "keep going", "go ahead")),
         (.callOff, split(
-            "dont do that", "dont do it", "dont do this", "do not do that", "do not do it", "scratch that", "not that",
+            "dont do that", "dont do it", "dont do this", "do not do that", "do not do it", "scratch that", "strike that",
+            "ignore that", "not that",
             "not that one", "not this", "not this one", "leave it"
         )),
         (.stopListening, split(
