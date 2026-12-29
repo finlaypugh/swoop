@@ -895,7 +895,7 @@ final class TaskCoordinator: AssistantControlling {
         _ action: Action, _ resolved: ResolvedAction, now: ScreenSnapshot, _ run: Run, settles: Bool = true
     ) async -> Outcome {
         // The last look before anything is sent: the talk key may have gone down again since it was asked for.
-        if !Self.isOnlyOpening(action), let batch = run.batch, batch.source == .key, !batch.isQuiet {
+        if !Self.isOnlyOpening(action), run.batch?.needsKeyUp == true {
             return .again(Self.resumedText)
         }
         let point: ScreenPoint?

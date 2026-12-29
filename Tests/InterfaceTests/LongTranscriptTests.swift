@@ -84,7 +84,8 @@ final class LongTranscriptTests: XCTestCase {
             if let last { transcript.applyLast(last, at: at(2)) }
             return await transcript.result(timeout: .milliseconds(5))
         }
-        let error = LongTranscript.Update.failed(domain: "example", code: 1110)
+        let error = LongTranscript.Update.failed(domain: "kAFAssistantErrorDomain", code: 1110)
+        let otherError = LongTranscript.Update.failed(domain: "example", code: 1110)
         var result = await ending([heard("open")], heard("open Mail", final: true))
         XCTAssertEqual(result, SpokenText(text: "open Mail", isFinal: true))
         // Nothing was being said.
@@ -94,8 +95,15 @@ final class LongTranscriptTests: XCTestCase {
         XCTAssertTrue(result.isFinal)
         result = await ending([], error)
         XCTAssertEqual(result, SpokenText(text: "", isFinal: true))
+        // Speech was late or broke down, so words may be missing whatever it had by then.
+        for last in [otherError, nil] {
+            result = await ending([heard("open Mail", phraseEnd: true)], last)
+            XCTAssertEqual(result, SpokenText(text: "open Mail", isFinal: false))
+            result = await ending([], last)
+            XCTAssertEqual(result, SpokenText(text: "", isFinal: false))
+        }
         // The end is missing.
-        for last in [heard("", final: true), error, nil] {
+        for last in [heard("", final: true), error, otherError, nil] {
             result = await ending([heard("delete the")], last)
             XCTAssertEqual(result, SpokenText(text: "delete the", isFinal: false))
         }
@@ -110,7 +118,11 @@ final class LongTranscriptTests: XCTestCase {
             if let last { transcript.applyLast(last, at: at(1.2 + pause)) }
             return await transcript.result(timeout: .milliseconds(5)).isFinal
         }
-        for last in [heard("", final: true), .failed(domain: "example", code: 1110), nil] {
+        var isLateFinal = await ending(nil, after: 2)
+        XCTAssertFalse(isLateFinal)
+        isLateFinal = await ending(.failed(domain: "example", code: 1), after: 2)
+        XCTAssertFalse(isLateFinal)
+        for last in [heard("", final: true), .failed(domain: "kAFAssistantErrorDomain", code: 1110)] {
             var isFinal = await ending(last, after: 2)
             XCTAssertTrue(isFinal)
             // Too soon to know.
@@ -119,6 +131,18 @@ final class LongTranscriptTests: XCTestCase {
             // Speech was behind: there was more.
             isFinal = await ending(last, after: 2, adding: "open Mail and delete")
             XCTAssertFalse(isFinal)
+        }
+    }
+
+    func testAFailureAlongTheWayLeavesADoubt() async {
+        for (code, isFinal) in [(1110, true), (203, false)] {
+            let transcript = make()
+            _ = transcript.apply(.failed(domain: "kAFAssistantErrorDomain", code: code), at: at(5))
+            transcript.startAgain(at: at(5.3))
+            _ = transcript.apply(heard("open Mail"), at: at(6))
+            transcript.applyLast(heard("open Mail", final: true), at: at(7))
+            let result = await transcript.result(timeout: .seconds(5))
+            XCTAssertEqual(result, SpokenText(text: "open Mail", isFinal: isFinal))
         }
     }
 

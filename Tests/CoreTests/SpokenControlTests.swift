@@ -55,15 +55,34 @@ final class SpokenControlTests: XCTestCase {
     func testStopAfterAPauseCountsWhateverCameBefore() {
         let row = HeardWords("play some music stop", pauses: [3])
         XCTAssertEqual(CommandSplitter.last(row), .control(.stop, words: 4))
-        // Not in the user's own text.
-        let dictated = HeardWords("tell Sam I said stop", pauses: [4])
-        guard case .cut(let cut) = CommandSplitter.last(dictated) else { return XCTFail("a message is not a control") }
-        XCTAssertEqual(cut.text, "tell Sam I said stop")
+        // Even after a message: a lost message is better than a "stop" that does nothing.
+        let dictated = HeardWords("tell Sam I am late stop", pauses: [5])
+        XCTAssertEqual(CommandSplitter.last(dictated), .control(.stop, words: 6))
+        XCTAssertEqual(CommandSplitter.read(dictated, unchangedFor: .milliseconds(500)), .control(.stop, words: 6))
+        // Without a pause, or as all of the message, it is what the user wants to say.
+        for heard in [HeardWords("tell Sam to stop"), HeardWords("say stop", pauses: [1])] {
+            guard case .cut(let cut) = CommandSplitter.last(heard) else { return XCTFail("a message is not a control") }
+            XCTAssertEqual(cut.text, heard.text)
+        }
+    }
+
+    func testHowTakingBackBegins() {
+        let rows: [(String, SpokenControl.Opening?)] = [
+            ("no", .no), ("um no", .no), ("no the second one", .no), ("and no", .no), ("actually no", .no), ("nope", .no),
+            ("don\u{2019}t", .refusal), ("do not click", .refusal), ("never", .refusal), ("okay stop, that's wrong", .refusal),
+            ("cancel the meeting", .refusal), ("no don't click that", .refusal), ("and then don't close it", .refusal),
+            ("and then stop", .refusal), ("stop", .refusal), ("stop it", .refusal), ("I mean stop", .refusal),
+            ("wait", .wait), ("no wait", .wait), ("um wait a bit", .wait), ("and wait", .wait),
+            ("", nil), ("um", nil), ("do", nil), ("note this", nil), ("open Mail", nil), ("actually open Mail", nil),
+            ("and then stop the music", nil), ("then wait for the page", nil), ("and cancel my order", nil),
+            ("don't stop", nil), ("do not cancel that", nil), ("stop listening", nil), ("continue", nil),
+        ]
+        for (text, opening) in rows { XCTAssertEqual(SpokenControl.opening(of: HeardWords(text)), opening, text) }
     }
 
     func testOnlyHarmlessControlsAreReadFromUnsureWords() {
         let rows: [(String, String)] = [
-            ("stop", "stop 1"), ("wait", "hold 1"), ("no don't", "callOff 2"), ("stop listening", "stopListening 2"),
+            ("stop", "stop 1"), ("wait", "hold 1"), ("no don't", "wait"), ("stop listening", "stopListening 2"),
             ("continue", "wait"), ("no the second one", "wait"), ("open Mail", "wait"), ("open Mail stop", "stop 3"),
         ]
         for (text, expected) in rows {
