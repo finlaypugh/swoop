@@ -2,6 +2,7 @@ import Foundation
 import SwoopActing
 import SwoopBrain
 import SwoopCore
+import SwoopInterface
 import SwoopSeeing
 import SwoopShared
 
@@ -74,6 +75,11 @@ final class TaskCoordinator: AssistantControlling {
         var answer = false
         /// The loop, waiting for an answer or for Resume. False when the task is over.
         var waiter: CheckedContinuation<Bool, Never>?
+        /// The commands this one is part of, when the user keeps talking. Nil for a task of its own.
+        var batch: Batch?
+        /// The loop, waiting until the user has finished talking. False when the task is over.
+        var quietWaiter: CheckedContinuation<Bool, Never>?
+        var pauseReason = ""
         var watch = Stopwatch()
 
         init(request: String, practice: Bool, gate: StepGate) {
@@ -132,8 +138,20 @@ final class TaskCoordinator: AssistantControlling {
     var unsent: (text: String, listening: Listening, until: ContinuousClock.Instant)?
     var router = ModelRouter()
     var isPracticeMode = false
-    private var isMonitoring = false
+    private(set) var isMonitoring = false
     var current: Run?
+    /// The commands of a user who keeps talking. Always nil while that is switched off.
+    var batch: Batch?
+    /// Whether Speech starts its text again after a pause, as learned from earlier recordings.
+    var speechStartsAgain: Bool?
+    /// The microphone and the list of commands, while the user keeps talking.
+    weak var talk: (any TalkControlling)?
+    /// Whether the user clicked, scrolled or pressed a key outside Swoop within this time. Yes when in doubt.
+    var hasFirmInput: (Duration) -> Bool = { _ in true }
+    /// Told when the talk key goes down before anything watches the keyboard.
+    var talkKeyWentDown: () -> Void = {}
+    /// Whether the talk key's modifiers are up. A click or key sent before that would mean something else.
+    var isTalkKeyUp: () -> Bool = { true }
     var cleanup: Task<Void, Never>?
     /// The latest task's work, so that tests can wait for it.
     private(set) var work: Task<Void, Never>?
@@ -173,6 +191,10 @@ final class TaskCoordinator: AssistantControlling {
     // MARK: From the user
 
     func submit(_ text: String) {
+        if let batch {
+            add(text, to: batch)
+            return
+        }
         if let old = current {
             // A card on screen is never answered or changed by words.
             if old.isPaused, old.question == nil, listening == nil, Correction.isOne(text) {
@@ -230,18 +252,8 @@ final class TaskCoordinator: AssistantControlling {
             presenter?.show(status: .failed(problem))
             return
         }
-        let run = Run(request: text, practice: old.practice || isPracticeMode, gate: old.gate)
-        run.words = old.words + [text]
-        run.earlier = old.earlier
-        run.note = Self.amendedNote
+        let run = amended(old, with: text)
         run.mark = mark
-        run.steps = old.steps
-        run.practised = old.practised
-        run.rounds = old.rounds
-        run.lacksPicture = old.lacksPicture
-        run.watch = Stopwatch(releasedAt: releasedAt, textAt: now())
-        releasedAt = nil
-        remember(text)
         do {
             run.session = try hands.begin(since: mark)
         } catch {
@@ -249,6 +261,22 @@ final class TaskCoordinator: AssistantControlling {
             return
         }
         start(run)
+    }
+
+    /// The task as it goes on with a change. It has no mark and may not act yet.
+    func amended(_ old: Run, with text: String) -> Run {
+        let run = Run(request: text, practice: old.practice || isPracticeMode, gate: old.gate)
+        run.words = old.words + [text]
+        run.earlier = old.earlier
+        run.note = Self.amendedNote
+        run.steps = old.steps
+        run.practised = old.practised
+        run.rounds = old.rounds
+        run.lacksPicture = old.lacksPicture
+        run.watch = Stopwatch(releasedAt: releasedAt, textAt: now())
+        releasedAt = nil
+        remember(text)
+        return run
     }
 
     /// Keeps a request for follow-ups. Text to be typed is not kept: it may be private.
@@ -295,6 +323,9 @@ final class TaskCoordinator: AssistantControlling {
         listening?.stopTimer()
         if let run = current {
             end(run, with: .finished("Stopped."))
+        } else if let batch {
+            hands.stop()
+            finish(batch, with: .finished("Stopped."))
         } else {
             hands.stop()
             presenter?.show(status: .idle)
@@ -302,6 +333,11 @@ final class TaskCoordinator: AssistantControlling {
     }
 
     func talkOver() {
+        if current == nil, let batch, batch.hasWaiting {
+            hands.pause()
+            hold(batch, Self.talkingText)
+            return
+        }
         guard let run = current, run.question == nil else { return }
         // Before anything else: what is under way must send nothing more while the talk key's modifiers are down.
         hands.pause()
@@ -310,6 +346,10 @@ final class TaskCoordinator: AssistantControlling {
 
     func resume() {
         guard let run = current, run.isPaused, let mark = run.resumeMark else {
+            if current == nil, let batch, batch.hold != nil {
+                release(batch)
+                return
+            }
             if current == nil { presenter?.show(status: .idle) }
             return
         }
@@ -320,6 +360,7 @@ final class TaskCoordinator: AssistantControlling {
             return
         }
         run.isPaused = false
+        run.batch?.forgetHold()
         presenter?.show(status: .thinking)
         let waiter = run.waiter
         run.waiter = nil
@@ -334,7 +375,10 @@ final class TaskCoordinator: AssistantControlling {
     func setPracticeMode(_ on: Bool) {
         isPracticeMode = on
         // A task that was ever practised stays practised: its earlier steps never happened.
-        if on { current?.practice = true }
+        if on {
+            current?.practice = true
+            batch?.practice = true
+        }
         hands.setPracticeMode(on)
     }
 
@@ -355,7 +399,10 @@ final class TaskCoordinator: AssistantControlling {
                 presenter?.show(status: .finished("Stopped."))
             }
         }
-        guard let run = current else { return }
+        guard let run = current else {
+            if let batch { interrupted(batch, interrupt) }
+            return
+        }
         switch interrupt {
         case .stop:
             end(run, with: .finished("Stopped."))
@@ -363,7 +410,13 @@ final class TaskCoordinator: AssistantControlling {
             end(run, with: .failed("Swoop can no longer see double Escape, so it stopped."))
         case .userInput:
             // Moving to the question's buttons is how it gets answered, and nothing runs meanwhile.
-            if run.question == nil { pause(run) }
+            guard run.question == nil else { return }
+            if let batch = run.batch {
+                // The next command may just have opened the gate again.
+                hands.pause()
+                batch.touched(at: now())
+            }
+            pause(run)
         }
     }
 
@@ -387,7 +440,9 @@ final class TaskCoordinator: AssistantControlling {
         run.pauses += 1
         run.resumeMark = hands.mark
         run.session = nil
+        run.pauseReason = reason
         presenter?.show(status: .paused(reason))
+        if let batch = run.batch { showCommands(batch) }
     }
 
     // MARK: Ending
@@ -395,14 +450,42 @@ final class TaskCoordinator: AssistantControlling {
     /// Ends the task, and everything that was to follow it.
     func end(_ run: Run, with status: AssistantStatus) {
         guard current === run else { return }
+        detach(run, stopsHands: true)
+        let shown = Self.outcome(of: run, status)
+        if let batch = run.batch {
+            finish(batch, with: shown)
+        } else {
+            presenter?.show(status: shown)
+        }
+    }
+
+    /// Ends this task alone: it is done, it failed, or the user said no. What was to follow it may still run.
+    /// `isDone` is false when the user said no.
+    func close(_ run: Run, with status: AssistantStatus, isDone: Bool = true) {
+        guard let batch = run.batch else {
+            end(run, with: status)
+            return
+        }
+        guard current === run else { return }
+        batch.session = run.session
+        detach(run, stopsHands: false)
+        closed(run, batch, with: Self.outcome(of: run, status), isDone: isDone)
+    }
+
+    /// Takes a task away from the loop, which then does nothing more. `stopsHands` also ends everything that was allowed
+    /// to act since the user asked.
+    func detach(_ run: Run, stopsHands: Bool) {
         current = nil
         lastTimings = run.watch.timings
         run.session = nil
-        hands.stop()
+        if stopsHands { hands.stop() }
         work?.cancel()
         let waiter = run.waiter
         run.waiter = nil
         waiter?.resume(returning: false)
+        let quietWaiter = run.quietWaiter
+        run.quietWaiter = nil
+        quietWaiter?.resume(returning: false)
         let model = self.model
         let screen = self.screen
         // Waited for, so that nothing can start the capture again after the stop.
@@ -413,12 +496,6 @@ final class TaskCoordinator: AssistantControlling {
             await screen.stop()
         }
         presenter?.hideMarker()
-        presenter?.show(status: Self.outcome(of: run, status))
-    }
-
-    /// Ends this task alone: it is done, it failed, or the user said no. What was to follow it may still run.
-    func close(_ run: Run, with status: AssistantStatus) {
-        end(run, with: status)
     }
 
     /// How a task ended, with what the user should know about missing pictures.
@@ -556,6 +633,13 @@ final class TaskCoordinator: AssistantControlling {
             case .confirmFable:
                 let request = ConfirmationRequest(
                     title: "Use Fable?", detail: "Fable may cost extra on your account.", confirmLabel: "Use Fable")
+                // Asked only once the user has finished talking, and not while the task is paused.
+                while run.batch?.isQuiet == false || (run.batch != nil && run.isPaused) {
+                    if await waitUntilQuiet(run, "Will ask: \(request.title)") == .over { return nil }
+                    if run.isPaused {
+                        guard await wait(run) else { return nil }
+                    }
+                }
                 guard let approved = await ask(request, run) else { return nil }
                 decision = router.answerFable(approved: approved)
             case .choiceChanged, .noneAvailable:
@@ -696,6 +780,13 @@ final class TaskCoordinator: AssistantControlling {
         if case .action(.key(let stroke), _) = command, isHoldKey(stroke) {
             return refused(Self.talkKeyReason, run)
         }
+        if case .action(let action, _) = command, !Self.isOnlyOpening(action) {
+            switch await waitForKeyUp(run) {
+            case .goOn: break
+            case .paused: return .again(Self.resumedText)
+            case .over: return .over
+            }
+        }
         let pauses = run.pauses
         // Only an action is judged on the screen as it is now; the gate reads nothing of it for the other commands.
         let now: ScreenSnapshot
@@ -719,6 +810,14 @@ final class TaskCoordinator: AssistantControlling {
             if run.practice {
                 run.practised.append("ask before: \(request.title)")
                 return .carryOn
+            }
+            if run.batch?.isQuiet == false {
+                // The question comes once the user has finished talking, and about the screen as it is then.
+                switch await waitUntilQuiet(run, "Will ask: \(request.title)") {
+                case .goOn: return await handle(command, seen: seen, image: image, run)
+                case .paused: return .again(Self.resumedText)
+                case .over: return .over
+                }
             }
             return await confirmThenAct(action, request, marker, run)
         case .refused(let reason):
@@ -756,7 +855,7 @@ final class TaskCoordinator: AssistantControlling {
         guard let approved = await ask(request, run) else { return .over }
         presenter?.hideMarker()
         guard approved else {
-            close(run, with: .finished("You said no, so Swoop did not do that."))
+            close(run, with: .finished("You said no, so Swoop did not do that."), isDone: false)
             return .over
         }
         // Time for the app behind the card to have the keyboard again.
@@ -795,6 +894,10 @@ final class TaskCoordinator: AssistantControlling {
     private func act(
         _ action: Action, _ resolved: ResolvedAction, now: ScreenSnapshot, _ run: Run, settles: Bool = true
     ) async -> Outcome {
+        // The last look before anything is sent: the talk key may have gone down again since it was asked for.
+        if !Self.isOnlyOpening(action), let batch = run.batch, batch.source == .key, !batch.isQuiet {
+            return .again(Self.resumedText)
+        }
         let point: ScreenPoint?
         switch resolved {
         case .click(let place, _, _): point = place
@@ -878,7 +981,7 @@ final class TaskCoordinator: AssistantControlling {
             case .forTheModel:
                 let done = openedEarly(run) + opens[..<index]
                 if !done.isEmpty {
-                    run.note = Self.openedNote(run.request, done)
+                    run.note = Self.openedNote(run.request, done) + run.note
                     run.request = opens[index...].map { $0.verb + " " + $0.name }.joined(separator: " and ")
                 }
                 return false
@@ -890,6 +993,8 @@ final class TaskCoordinator: AssistantControlling {
 
     /// One action that needs no model: looked at, checked by the gate, asked about if need be, then done.
     private func carryOut(_ action: Action, _ run: Run) async -> Simple {
+        // A pause meanwhile is seen below.
+        if !Self.isOnlyOpening(action), await waitForKeyUp(run) == .over { return .over }
         let now = await look(for: action)
         guard isAlive(run) else { return .over }
         if run.isPaused {
@@ -906,6 +1011,10 @@ final class TaskCoordinator: AssistantControlling {
             if run.practice {
                 run.practised.append("ask before: \(request.title)")
                 outcome = .carryOn
+            } else if run.batch?.isQuiet == false {
+                // Asked later, about the screen as it is then.
+                guard await waitUntilQuiet(run, "Will ask: \(request.title)") != .over else { return .over }
+                return await carryOut(action, run)
             } else {
                 outcome = await confirmThenAct(action, request, marker, run, settles: false)
             }
@@ -941,6 +1050,14 @@ final class TaskCoordinator: AssistantControlling {
     }
 
     // MARK: Words
+
+    /// Opening sends no clicks or keys, so it does no harm while the talk key is held.
+    private static func isOnlyOpening(_ action: Action) -> Bool {
+        switch action {
+        case .openApp, .openSite, .wait: return true
+        case .click, .type, .key, .scroll, .quitApp: return false
+        }
+    }
 
     /// The model must never press the talk key, which would turn the microphone on.
     private func isHoldKey(_ stroke: KeyStroke) -> Bool {

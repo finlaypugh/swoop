@@ -179,7 +179,8 @@ public enum CommandSplitter {
         return text.hasSuffix(",") ? String(text.dropLast()) : text
     }
 
-    static func wait(for text: String) -> Wait? {
+    /// Why this command must wait for the end of talking. Nil when it need not.
+    public static func wait(for text: String) -> Wait? {
         let words = SpokenLine(HeardWords(text)).words
         let phrase = words.filter { !CommandWords.closing.contains($0) }.joined(separator: " ")
         if CommandWords.harmless.contains(phrase) { return nil }
