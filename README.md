@@ -69,8 +69,34 @@ Without the certificate from the install steps, macOS may ask for these again af
 - Stop: press **Escape twice**. This also turns off a microphone that you clicked on, and drops what you said.
 - Using the mouse or keyboard pauses a task. **Resume** carries on.
 - The menu has the model choice, **Practice mode** (still reads the screen and asks Claude, but
-  only shows what it would do) and spoken replies.
+  only shows what it would do), spoken replies and **Keep talking** (see below).
   These are not saved: **practice mode is off each time Swoop starts**.
+
+### Keep talking
+
+New, and not yet tried with a real microphone. It is off until you choose **Keep talking** in the menu, and off again
+each time Swoop starts. Then you can give one command after another without stopping: Swoop cuts what you say into
+commands and carries them out one at a time, in order, while it listens on. The command bar lists them.
+
+- Use the microphone button for this. While you **hold the key, only apps and websites are opened**; clicks, typing and
+  scrolling wait until you have let go, because Control and Shift would change what they do.
+- Say "and then", or pause, between commands. "Scratch that" drops the last one, "no, the second one" changes it,
+  "wait" and "continue" hold and go on, and "stop" ends what was asked so far. **Escape twice** ends everything and
+  turns the microphone off.
+- Commands that look like they delete, send, pay, close and so on, unclear ones, and everything after them wait until you
+  have finished talking. So does every question: none is shown, and none can be answered by voice, while the
+  microphone is on. With the button, 4 seconds of silence are the end when only such a command is left.
+- When a command fails, or you answer no, the rest waits for "continue" or **Resume**, unless it only opens something.
+- All commands of one recording together have the 40 steps of one task.
+- The microphone goes off after 5 minutes with the button and 3 with the key, or after 30 seconds without words and
+  with nothing under way. When Swoop is not sure of the end, what may be risky or incomplete goes to the text field and
+  is not carried out.
+
+What this changes for your privacy: each command, with what is in the front window at that moment, **goes to Claude
+while you are still talking**, not when you let go. Swoop also hears other people and sound from the speakers, and may take
+that for a command.
+
+It knows English commands only. A pause in the middle of a sentence can cut it in two.
 
 ## Safety
 
