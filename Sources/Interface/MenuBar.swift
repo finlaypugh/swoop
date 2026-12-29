@@ -20,6 +20,7 @@ enum MenuCommand: Equatable {
     case choose(ModelChoice)
     case practiceMode(Bool)
     case spokenReplies(Bool)
+    case keepTalking(Bool)
     case permissions
     case update
     case quit
@@ -38,12 +39,19 @@ struct MenuEntry: Equatable {
     @MainActor
     static func menu(
         for model: AssistantViewModel, permissionsTitle: String, updateTitle: String? = nil,
-        timingTitle: String? = nil
+        timingTitle: String? = nil, offersKeepTalking: Bool = false
     ) -> [MenuEntry] {
         let models = model.modelOptions.map {
             MenuEntry(title: $0.title, command: .choose($0.choice), isOn: $0.choice == model.modelChoice)
         }
         let updates = updateTitle.map { [MenuEntry(title: $0, command: .update)] } ?? []
+        let keepTalking = offersKeepTalking ? [
+            MenuEntry(
+                title: "Keep talking",
+                command: .keepTalking(!model.keepsTalking),
+                isOn: model.keepsTalking
+            ),
+        ] : []
         // No command, so the row is only there to be read.
         let timings = timingTitle.map { [MenuEntry(title: $0)] } ?? []
         return [
@@ -60,6 +68,7 @@ struct MenuEntry: Equatable {
                 command: .spokenReplies(!model.speaksReplies),
                 isOn: model.speaksReplies
             ),
+        ] + keepTalking + [
             .separator,
             MenuEntry(title: permissionsTitle, command: .permissions),
         ] + updates + timings + [

@@ -12,6 +12,8 @@ protocol ViewModelHost: AnyObject {
     func confirmationChanged(_ request: ConfirmationRequest?)
     /// Throw away anything being recorded.
     func cancelVoice()
+    /// A task is running and asks nothing. The same, unless the user keeps talking while commands are carried out.
+    func taskIsRunning()
     /// The microphone button was clicked.
     func toggleMicrophone()
     func spokenRepliesChanged(_ on: Bool)
@@ -49,6 +51,12 @@ public final class AssistantViewModel {
     private(set) var isFinishing = false
     /// Words recognised so far while listening.
     private(set) var heard = ""
+    /// The user can give one command after another without waiting. Off at every start.
+    public private(set) var keepsTalking = false
+    /// What was said while the user keeps talking. Nil when there is nothing to show.
+    private(set) var commands: KeepTalkingView?
+    /// This recording takes one command after another, whatever the switch says by now.
+    var isKeepingTalk = false
     /// What is typed in the command bar.
     var draft = ""
     /// Changes each time the text field should take focus.
@@ -73,11 +81,15 @@ public final class AssistantViewModel {
     var notices: [String] { [passingNotice, holdKeyNotice].compactMap { $0 } }
 
     var statusLine: StatusLine {
-        StatusLine.make(status: status, isListening: isListening, heard: heard, isFinishing: isFinishing)
+        StatusLine.make(
+            status: status, isListening: isListening, heard: isKeepingTalk ? commands?.pending ?? "" : heard,
+            isFinishing: isFinishing)
     }
     var modelOptions: [ModelOption] { ModelPicker.options(available: availableTiers, choice: modelChoice) }
-    var canSubmit: Bool { status.acceptsCommands }
-    var canStop: Bool { status.isTaskRunning }
+    /// Some spoken commands are not done yet.
+    private var hasOpenCommands: Bool { commands?.isOpen == true }
+    var canSubmit: Bool { status.acceptsCommands && !hasOpenCommands }
+    var canStop: Bool { status.isTaskRunning || hasOpenCommands }
     /// Stop also throws away what is being said, with no task running.
     var canPressStop: Bool { canStop || isListening || isFinishing }
     /// While a question is up the microphone stays off, so that nothing said can be taken for an answer.
@@ -97,7 +109,7 @@ public final class AssistantViewModel {
         if isStepFinishing { return "Practice mode is on. A step that had already started may still finish." }
         return "Practice mode is on. Nothing will be sent to your Mac."
     }
-    private var isTaskUnderWay: Bool { isTaskRequested || status.isTaskRunning }
+    private var isTaskUnderWay: Bool { isTaskRequested || canStop || isKeepingTalk }
 
     // MARK: From the App
 
@@ -108,7 +120,12 @@ public final class AssistantViewModel {
         }
         isTaskRequested = false
         self.status = status
-        if status.isTaskRunning { host?.cancelVoice() }
+        // The microphone never stays on for a question, so that nothing said can be taken for an answer.
+        if status.confirmation != nil {
+            host?.cancelVoice()
+        } else if status.isTaskRunning {
+            host?.taskIsRunning()
+        }
         let request = status.confirmation
         setConfirmation(request == answered ? nil : request)
         if status.isBusy { host?.releaseKeyboard() }
@@ -158,12 +175,37 @@ public final class AssistantViewModel {
         notify(canResume ? Self.pausedNotice : Self.runningNotice)
     }
 
+    // MARK: Keep talking
+
+    static let keepTalkingNotice = "While you talk, Swoop already sends finished commands and the screen to Claude and "
+        + "carries them out. Anything risky or unclear waits until you have finished."
+
+    func setKeepsTalking(_ on: Bool) {
+        guard on != keepsTalking else { return }
+        keepsTalking = on
+        if on { notify(Self.keepTalkingNotice) }
+    }
+
+    func apply(commands: KeepTalkingView?) {
+        self.commands = commands
+    }
+
+    /// The microphone is about to come on for new commands. Practice mode that was turned off during a task ends now,
+    /// unless something is still under way, as it does before a typed command.
+    func endPracticeModeIfDue() {
+        guard isPracticeModeEnding, !isTaskUnderWay, let delegate else { return }
+        isPracticeModeEnding = false
+        isPracticeMode = false
+        delegate.setPracticeMode(false)
+    }
+
     // MARK: Voice
 
     func apply(voice: VoiceActivity) {
         switch voice {
         case .off:
             (isListening, isFinishing, heard) = (false, false, "")
+            isKeepingTalk = false
         case .listening(let words):
             // Only at the start: a notice that arrives while listening must stay to be seen.
             if !isListening { passingNotice = nil }
@@ -302,7 +344,7 @@ public final class AssistantViewModel {
 
     func resume() {
         guard canResume, let delegate = readyDelegate() else { return }
-        host?.cancelVoice()
+        host?.taskIsRunning()
         host?.releaseKeyboard()
         delegate.resume()
     }

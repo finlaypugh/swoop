@@ -47,6 +47,8 @@ public final class InterfaceController: AssistantPresenting {
     public var onTalkKeyReleased: (() -> Void)?
     /// Called once what was said has been dealt with, whether or not it was a request.
     public var onSpokenHandled: (() -> Void)?
+    /// Takes in what is said while the user keeps talking. Without it the menu does not offer that. Held weakly.
+    public weak var keepTalking: (any KeepTalkingHandling)?
     private(set) var lockWatcher: LockWatcher?
     private var observers: [(center: NotificationCenter, token: NSObjectProtocol)] = []
     private var isStarted = false
@@ -100,6 +102,11 @@ public final class InterfaceController: AssistantPresenting {
         voice.onNotice = { [weak model] text in model?.notify(text) }
         voice.onBegan = { [weak model] in model?.delegate?.voiceBegan() }
         voice.onHeard = { [weak model] text in model?.delegate?.voiceHeard(text) }
+        voice.keepsTalking = { [weak self] in self?.isKeepTalkingOn ?? false }
+        voice.onTalkBegan = { [weak self] source in self?.keepTalking?.talkBegan(from: source) }
+        voice.onTalkHeard = { [weak self] speech in self?.keepTalking?.talkHeard(speech) }
+        voice.onTalkEnded = { [weak self] end in self?.keepTalking?.talkEnded(end) }
+        voice.isCarryingOutCommands = { [weak self] in self?.keepTalking?.isCarryingOutCommands ?? false }
         voice.onDiscarded = { [weak model] text in model?.delegate?.voiceEnded(unsent: text) }
     }
 
@@ -113,7 +120,8 @@ public final class InterfaceController: AssistantPresenting {
                 guard let self else { return [] }
                 return MenuEntry.menu(
                     for: self.model, permissionsTitle: self.permissions?.title() ?? "Permissions",
-                    updateTitle: self.updateEntry?.title(), timingTitle: self.timingTitle?())
+                    updateTitle: self.updateEntry?.title(), timingTitle: self.timingTitle?(),
+                    offersKeepTalking: self.keepTalking != nil)
             },
             perform: { [weak self] command in self?.perform(command) }
         )
@@ -122,11 +130,11 @@ public final class InterfaceController: AssistantPresenting {
         registerHoldKey()
         // The release event can be lost when the Mac sleeps or the user switches.
         let workspace = NSWorkspace.shared.notificationCenter
-        observe(NSWorkspace.willSleepNotification, in: workspace) { $0.cancelVoice() }
-        observe(NSWorkspace.sessionDidResignActiveNotification, in: workspace) { $0.cancelVoice() }
+        observe(NSWorkspace.willSleepNotification, in: workspace) { $0.nobodyIsThere() }
+        observe(NSWorkspace.sessionDidResignActiveNotification, in: workspace) { $0.nobodyIsThere() }
         // Nobody would see that the button left the microphone on.
-        observe(NSWorkspace.screensDidSleepNotification, in: workspace) { $0.cancelVoice() }
-        lockWatcher = LockWatcher { [weak self] in self?.cancelVoice() }
+        observe(NSWorkspace.screensDidSleepNotification, in: workspace) { $0.nobodyIsThere() }
+        lockWatcher = LockWatcher { [weak self] in self?.nobodyIsThere() }
         observe(NSApplication.didChangeScreenParametersNotification, in: .default) { $0.windows.displaysChanged() }
     }
 
@@ -204,14 +212,29 @@ public final class InterfaceController: AssistantPresenting {
         voice.cancelButton()
     }
 
+    private var isKeepTalkingOn: Bool { model.keepsTalking && keepTalking != nil }
+
+    /// The Mac sleeps, is locked or has changed users. Spoken commands that are still waiting end with the recording.
+    private func nobodyIsThere() {
+        let hasCommands = model.commands?.isOpen == true
+        cancelVoice()
+        if hasCommands { model.stop() }
+    }
+
     private func startTalking(from source: TalkSource) {
         guard !isShutDown, !isShowingConfirmation else { return }
+        let keepsTalking = isKeepTalkingOn
+        if keepsTalking {
+            model.endPracticeModeIfDue()
+            keepTalking?.talkAsked(from: source)
+        }
         // Otherwise the microphone would hear Swoop.
         speaker.stopSpeaking()
         isTalkingOver = model.canStop
         if isTalkingOver {
             // The last words are dropped, so that they cannot resume the task while the key is down.
-            if model.isFinishing { voice.cancel() }
+            // While keeping talking they are commands of their own, and the App holds everything until the key is up.
+            if model.isFinishing, !voice.isKeepingTalk || !keepsTalking { voice.cancel() }
             isHoldingTask = true
             delegate?.talkOver()
             isHoldingTask = false
@@ -226,6 +249,7 @@ public final class InterfaceController: AssistantPresenting {
     }
 
     private func voiceChanged(_ activity: VoiceActivity) {
+        if case .listening = activity { model.isKeepingTalk = voice.isKeepingTalk }
         model.apply(voice: activity)
         menuBar?.showMicrophone(on: model.isListening)
         switch activity {
@@ -258,6 +282,7 @@ public final class InterfaceController: AssistantPresenting {
         case .choose(let choice): model.setModelChoice(choice)
         case .practiceMode(let on): model.setPracticeMode(on)
         case .spokenReplies(let on): model.setSpeaksReplies(on)
+        case .keepTalking(let on): model.setKeepsTalking(on)
         case .permissions: permissions?.open()
         case .update: updateEntry?.open()
         case .quit: NSApplication.shared.terminate(nil)
@@ -345,11 +370,18 @@ extension InterfaceController: ViewModelHost {
         voice.cancel()
     }
 
+    func taskIsRunning() {
+        // The user goes on talking while a command is carried out.
+        if voice.isKeepingTalk, voice.state != .idle { return }
+        voice.cancel()
+    }
+
     func toggleMicrophone() {
         // While the key is held, letting go of it ends the recording.
         guard !voice.isOn(from: .key), !voice.isFinishingAsAsked else { return }
         if voice.isOn(from: .button) {
             onTalkKeyReleased?()
+            if voice.isKeepingTalk, voice.state == .listening { keepTalking?.talkClickedOff() }
             voice.release(from: .button)
         } else {
             // The app in front must have the keyboard back before anything said is done.
@@ -367,5 +399,26 @@ extension InterfaceController: ViewModelHost {
         guard !isShutDown else { return }
         windows.showCommandBar(takingKeyboard: false)
         announce(text)
+    }
+}
+
+extension InterfaceController: TalkControlling {
+    public func finishListening() {
+        if voice.isKeepingTalk { voice.finishAsAsked() }
+    }
+
+    public func stopListening() {
+        if voice.isKeepingTalk { voice.cancel() }
+    }
+
+    public func showCommands(_ view: KeepTalkingView?) {
+        guard !isShutDown else { return }
+        model.apply(commands: view)
+    }
+
+    public func keepForChecking(_ text: String, notice: String) {
+        guard !isShutDown else { return }
+        if !text.isEmpty { model.keepForChecking(text) }
+        model.notify(notice)
     }
 }

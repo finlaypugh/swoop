@@ -248,7 +248,7 @@ private final class Recording {
     private func report(_ update: SpeechUpdate) {
         guard let event = transcript.apply(update) else { return }
         switch event {
-        case .partial: break
+        case .partial, .long: break
         case .ended, .deviceChanged: isOver = true
         }
         onEvent(event)
@@ -316,6 +316,7 @@ private final class Recording {
 final class AppleSpeechRecognizer: SpeechRecognizing {
     private var recognizer: SFSpeechRecognizer?
     private var recording: Recording?
+    private var long: LongRecording?
     private(set) var doubt: String?
 
     var isOnDeviceSupported: Bool { onDeviceRecognizer() != nil }
@@ -335,12 +336,28 @@ final class AppleSpeechRecognizer: SpeechRecognizing {
         self.recording = recording
     }
 
+    func startLong(onEvent: @escaping @MainActor @Sendable (SpeechEvent) -> Void) throws {
+        cancel()
+        guard let recognizer = onDeviceRecognizer(), recognizer.isAvailable else {
+            throw SpeechError.recognitionUnavailable
+        }
+        let recording = LongRecording(recognizer: recognizer, onEvent: onEvent)
+        try recording.start()
+        long = recording
+    }
+
     func waitUntilSteady() async throws {
+        if let long { return try await long.waitUntilSteady() }
         guard let recording else { throw SpeechError.noMicrophone }
         try await recording.waitUntilSteady()
     }
 
     func finish(hurryIf isEnough: @escaping @MainActor @Sendable (String) -> Bool) async -> SpokenText {
+        if let current = long {
+            let result = await current.finish()
+            if long === current { long = nil }
+            return result
+        }
         guard let current = recording else { return SpokenText(text: "", isFinal: false) }
         current.endAudio()
         let result = await current.transcript.result(
@@ -355,6 +372,8 @@ final class AppleSpeechRecognizer: SpeechRecognizing {
     func cancel() {
         recording?.close()
         recording = nil
+        long?.close()
+        long = nil
     }
 
     static func makeRequest() -> SFSpeechAudioBufferRecognitionRequest {
