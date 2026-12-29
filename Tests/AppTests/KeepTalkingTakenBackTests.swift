@@ -57,6 +57,117 @@ final class KeepTalkingTakenBackTests: XCTestCase {
         }
     }
 
+    /// Says it word by word during a task, and checks that the first word holds and nothing goes on in between.
+    private func sayDuringATask(_ words: String) async -> TalkHarness {
+        let talk = await underWay()
+        talk.coordinator.hasFirmInput = { _ in false }
+        for word in words.split(separator: " ") { talk.hear(String(word)) }
+        return talk
+    }
+
+    func testStoppingSomethingElseIsACommandOfItsOwn() async {
+        for words in ["stop the music", "stop recording", "and then stop Spotify", "cancel my meeting",
+                      "wait for the page to load"] {
+            let talk = await sayDuringATask(words)
+            XCTAssertTrue(isPaused(talk), words)
+            talk.clock.advance(.seconds(3))
+            talk.coordinator.talkHeard(.words(talk.talk.text, .phraseEnd))
+            XCTAssertFalse(isPaused(talk), words)
+            XCTAssertTrue(talk.coordinator.isRunning, words)
+            XCTAssertEqual(talk.talk.rows.count, 2, words)
+            XCTAssertEqual(talk.talk.rows.first, "find the report", words)
+            talk.end()
+            talk.model.finishOpenReply([done])
+            await talk.until { talk.isOver() }
+            // The task looked again and went on, and the other one came after it.
+            XCTAssertTrue(talk.model.requests.last?.text.hasPrefix(words.replacingOccurrences(of: "and then ", with: "")) == true, words)
+            XCTAssertEqual(talk.presenter.last, .finished("Done: 2 commands."), words)
+        }
+    }
+
+    func testDontForgetIsACommandOfItsOwn() async {
+        let talk = await sayDuringATask("don't forget to find the letter")
+        XCTAssertFalse(isPaused(talk))
+        talk.end()
+        XCTAssertEqual(talk.talk.rows, ["find the report", "don't forget to find the letter"])
+        talk.model.finishOpenReply([done])
+        await talk.until { talk.isOver() }
+        XCTAssertEqual(talk.presenter.last, .finished("Done: 2 commands."))
+    }
+
+    func testStoppingWhatSwoopDoesStaysAChange() async {
+        for words in ["stop clicking", "stop what you're doing", "stop, that's wrong", "hang on, don't click that",
+                      "hold on, that's wrong", "forget it, I'll do it myself"] {
+            let talk = await sayDuringATask(words)
+            XCTAssertTrue(isPaused(talk), words)
+            talk.clock.advance(.seconds(3))
+            talk.coordinator.talkHeard(.words(talk.talk.text, .phraseEnd))
+            talk.end()
+            talk.model.finishOpenReply([click, done])
+            await talk.settle()
+            XCTAssertTrue(isPaused(talk), words)
+            XCTAssertEqual(talk.talk.rows.count, 1, words)
+            XCTAssertEqual(talk.model.requests.count, 1, words)
+            XCTAssertEqual(talk.hands.performed, [], words)
+        }
+    }
+
+    func testWhatIsUnclearHasItsOwnRowAndStaysHeld() async {
+        for words in ["stop Spotify", "cancel the report", "stop that video", "cancel the email"] {
+            let talk = await sayDuringATask(words)
+            talk.clock.advance(.seconds(3))
+            talk.coordinator.talkHeard(.words(talk.talk.text, .phraseEnd))
+            XCTAssertEqual(talk.talk.rows, ["find the report", words])
+            XCTAssertEqual(talk.talk.view?.note, TaskCoordinator.saidWaitText, words)
+            talk.end()
+            talk.model.finishOpenReply([click, done])
+            await talk.settle()
+            XCTAssertEqual(talk.presenter.last, .paused(TaskCoordinator.saidWaitText), words)
+            XCTAssertEqual(talk.model.requests.count, 1, words)
+            XCTAssertEqual(talk.hands.performed, [], words)
+            talk.coordinator.resume()
+            await talk.until { talk.isOver() }
+            XCTAssertTrue(talk.model.requests.last?.text.hasPrefix(words) == true, words)
+        }
+    }
+
+    func testAnotherThingToStopReleasesATaskThatWasHeldForTalking() async {
+        let talk = TalkHarness([nil, [done], [done]])
+        talk.coordinator.submit("find the report")
+        await talk.until { talk.model.requests.count == 1 }
+        talk.begin(.key)
+        XCTAssertTrue(isPaused(talk))
+        talk.end("stop the music")
+        XCTAssertFalse(isPaused(talk))
+        talk.model.finishOpenReply([done])
+        await talk.until { talk.isOver() }
+        XCTAssertEqual(talk.presenter.last, .finished("Done: 2 commands."))
+    }
+
+    func testAClickWhileItWasHeldKeepsItHeld() async {
+        let talk = await sayDuringATask("stop the music")
+        talk.coordinator.hasFirmInput = { _ in true }
+        talk.clock.advance(.seconds(3))
+        talk.coordinator.talkHeard(.words(talk.talk.text, .phraseEnd))
+        XCTAssertTrue(isPaused(talk))
+        XCTAssertEqual(talk.talk.rows.count, 2)
+    }
+
+    func testStopAfterAnUnmarkedSilenceCounts() async {
+        for word in ["stop", "never mind"] {
+            let talk = await underWay()
+            talk.hear("reply to Sam that I am late")
+            talk.clock.advance(.seconds(3))
+            talk.hear(word)
+            talk.clock.advance(.milliseconds(600))
+            talk.coordinator.talkHeard(.words(talk.talk.text, .partial))
+            XCTAssertFalse(talk.coordinator.isRunning, word)
+            talk.end()
+            await talk.until { talk.isOver() }
+            XCTAssertEqual(talk.model.requests.count, 1, word)
+        }
+    }
+
     func testDontDoesNotReleaseATaskThatWasHeldForTalking() async {
         for source in [TalkSource.key, .button] {
             let talk = TalkHarness([nil, [done]])
