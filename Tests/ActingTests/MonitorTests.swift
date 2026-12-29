@@ -84,6 +84,42 @@ final class MonitorTests: XCTestCase {
         InterruptEvent(kind: kind, time: time, location: point)
     }
 
+    // MARK: Input elsewhere
+
+    func testFirmInputIsAClickScrollOrKeyElsewhereAndNeverAMovement() throws {
+        let setup = Setup()
+        let monitor = setup.monitor()
+        XCTAssertTrue(monitor.hasFirmInput(since: 0), "nothing is watching")
+        try setup.start(monitor)
+        setup.gate.reset()
+        XCTAssertFalse(monitor.hasFirmInput(since: 0))
+
+        // Moving pauses, but says nothing about what the user did.
+        setup.source.send(mouse(.mouseMoved(x: 0, y: 0), at: 1))
+        setup.source.send(mouse(.mouseMoved(x: 90, y: 0), at: 1.1))
+        XCTAssertEqual(setup.interrupts, [.userInput])
+        XCTAssertFalse(monitor.hasFirmInput(since: 0))
+
+        // A click on Swoop's own window.
+        setup.windows.set(true)
+        setup.source.send(mouse(.mouseDown, at: 2))
+        XCTAssertFalse(monitor.hasFirmInput(since: 0))
+
+        // Counted although the gate is already closed.
+        setup.windows.set(false)
+        for (offset, kind) in [
+            InterruptEvent.Kind.mouseDown, .scroll, .keyDown(code: 0, modifiers: [], isRepeat: false),
+        ].enumerated() {
+            let time = 3 + Double(offset)
+            setup.source.send(mouse(kind, at: time))
+            XCTAssertTrue(monitor.hasFirmInput(since: time))
+            XCTAssertFalse(monitor.hasFirmInput(since: time + 0.1))
+        }
+        // Swoop's own input is not the user's.
+        setup.source.send(InterruptEvent(kind: .mouseDown, time: 9, tag: SwoopEventTag.value, location: point))
+        XCTAssertFalse(monitor.hasFirmInput(since: 8))
+    }
+
     // MARK: Losing sight of the user
 
     func testLostPermissionClosesTheGateAndIsReportedOnce() throws {
