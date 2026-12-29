@@ -55,6 +55,8 @@ public final class InterruptMonitor: InterruptMonitoring, Sendable {
         var classifier = InterruptClassifier()
         var handler: (@Sendable (UserInterrupt) -> Void)?
         var run: Run?
+        /// The time of the user's last click, scroll or key outside Swoop's own windows.
+        var lastFirmInput = -Double.infinity
     }
 
     private let gate: StopGate
@@ -143,6 +145,12 @@ public final class InterruptMonitor: InterruptMonitoring, Sendable {
         finish()
     }
 
+    /// Whether the user clicked, scrolled or pressed a key outside Swoop's own windows at or after `time`, in seconds
+    /// of system uptime. Moving the pointer does not count, nor does the talk key. True when nothing is watching.
+    public func hasFirmInput(since time: Double) -> Bool {
+        state.withLock { $0.run == nil || $0.lastFirmInput >= time }
+    }
+
     private func finish() {
         let run = state.withLock { state -> Run? in
             defer {
@@ -213,6 +221,9 @@ public final class InterruptMonitor: InterruptMonitoring, Sendable {
             if let ownWindows, ownWindows.received(event) {
                 state.withLock { $0.classifier.usedOwnWindow(at: event.time) }
                 return
+            }
+            if case .mouseMoved = event.kind {} else {
+                state.withLock { $0.lastFirmInput = max($0.lastFirmInput, event.time) }
             }
             // Report a pause once, and never after a stop. A single Escape while paused is still passed on.
             let changed = gate.pause()
